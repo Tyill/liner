@@ -261,6 +261,7 @@ impl Liner {
         env!("CARGO_PKG_VERSION")
     }
 
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
     pub fn set_log_callback(cb: Option<extern "C" fn(*const i8, *mut libc::c_void)>, udata: *mut libc::c_void) {
         unsafe {
             lnr_set_log_cb(cb, udata);
@@ -1210,7 +1211,12 @@ macro_rules! print_error {
 #[cfg(feature = "liner_debug")]
 #[macro_export]
 macro_rules! print_debug {
-    ($( $args:expr ),*) => { println!("Debug", $( $args ),* ) }
+    ($arg:expr) => {
+        println!("Debug {}:{}: {}", file!(), line!(), $arg)
+    };
+    ($fmt:expr, $( $args:expr ),+ $(,)?) => {
+        println!("Debug {}:{}: {}", file!(), line!(), format!($fmt, $( $args ),+))
+    };
 }
 
 // Non-debug version

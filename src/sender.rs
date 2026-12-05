@@ -1560,6 +1560,7 @@ mod tests {
         assert_eq!(slot, vec![1, 2], "unacked go back ahead of unsent for check_streams_close");
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn close_streams_waits_for_blocked_write_and_saves_its_messages() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
