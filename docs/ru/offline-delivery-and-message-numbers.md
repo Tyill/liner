@@ -52,16 +52,16 @@
 
 ## Слоты accept на listener (привязка индекса)
 
-На **listener** каждый принятый пир живёт под одним индексом `ix`, общим для параллельных векторов в `src/listener.rs`:
+На **listener** каждый принятый пир представлен объектом `Arc<PeerSlot>` в `PeerList` и индексирован по `connection_key` в `Slots::entries` (`HashMap<i32, SlotEntry>`) в `src/listener.rs`:
 
-- `senders[ix]` — `connection_key`, `last_mess_num*`, эпоха  
-- `mempools[ix]` — mempool этого пира  
-- `messages[ix]` — очередь в receive callback  
-- `Slots::cursor[ix]` — курсор повторов (поток stream)  
+- `PeerSlot::connection_key` — постоянный ключ пира  
+- `PeerSlot::mempool` — mempool этого пира  
+- `PeerSlot::state` (`Mutex<PeerState>`) — очередь `messages` в receive callback, `sender_topic`, `last_mess_num*`, `epoch`, `store_reset`  
+- `SlotEntry::cursor` — курсор повторов (поток stream)  
 
-Новый TCP привязывается к слоту по **`connection_key` из заголовка первого кадра** (sender подключается с эфемерного порта, адрес ничего не говорит). Карта **`connection_key → ix`** живёт всё время listener’а; закрытие TCP убирает только это соединение. Reconnect занимает тот же слот, старый TCP дочитывается до EOF рядом с новым. **Нельзя** отдавать `ix` **другому** ключу — смешаются mempool и ACK.
+Новый TCP привязывается к слоту по **`connection_key` из заголовка первого кадра** (sender подключается с эфемерного порта, адрес ничего не говорит). Карта **`Slots::entries`** (`connection_key → SlotEntry`) живёт всё время listener’а; закрытие TCP убирает только это соединение. Reconnect занимает тот же `Arc<PeerSlot>`, старый TCP дочитывается до EOF рядом с новым. **Нельзя** отдавать слот **другому** ключу — смешаются mempool и ACK.
 
-Новые ключи всегда **дописывают** слот (`push`). Не «оптимизировать» общим free-list между пирами.
+Новые ключи всегда **дописывают** новый `PeerSlot` (`push`). Не «оптимизировать» общим free-list между пирами.
 
 ## Как sender и listener синхронизируются с хранилищем
 

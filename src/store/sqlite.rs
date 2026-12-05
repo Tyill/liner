@@ -20,6 +20,38 @@ fn map_sql<T>(r: rusqlite::Result<T>) -> DbResult<T> {
     r.map_err(|e| DbError::new(e.to_string()))
 }
 
+/// Old files keyed sender_listener by (sender_key, addr): one topic per peer. SQLite cannot
+/// change a primary key in place, so the table is rebuilt.
+fn migrate_sender_listener_pk(conn: &Connection) -> DbResult<()> {
+    let pk_cols: i64 = map_sql(conn.query_row(
+        "SELECT count(*) FROM pragma_table_info('sender_listener') WHERE pk > 0",
+        [],
+        |r| r.get(0),
+    ))?;
+    if pk_cols == 3 {
+        return Ok(());
+    }
+    let res = map_sql(conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE sender_listener_new (
+             sender_key TEXT NOT NULL,
+             addr TEXT NOT NULL,
+             listener_topic TEXT NOT NULL,
+             client_name TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY (sender_key, addr, listener_topic)
+         );
+         INSERT OR IGNORE INTO sender_listener_new (sender_key, addr, listener_topic, client_name)
+             SELECT sender_key, addr, listener_topic, client_name FROM sender_listener;
+         DROP TABLE sender_listener;
+         ALTER TABLE sender_listener_new RENAME TO sender_listener;
+         COMMIT;",
+    ));
+    if res.is_err() && !conn.is_autocommit() {
+        let _ = conn.execute_batch("ROLLBACK");
+    }
+    res
+}
+
 fn sender_key(unique_name: &str, source_topic: &str) -> String {
     format!("{}:{}", unique_name, source_topic)
 }
@@ -80,7 +112,7 @@ impl Sqlite {
                 addr TEXT NOT NULL,
                 listener_topic TEXT NOT NULL,
                 client_name TEXT NOT NULL DEFAULT '',
-                PRIMARY KEY (sender_key, addr)
+                PRIMARY KEY (sender_key, addr, listener_topic)
             );
 
             CREATE TABLE IF NOT EXISTS conn_key_map (
@@ -118,6 +150,7 @@ impl Sqlite {
             "ALTER TABLE sender_listener ADD COLUMN client_name TEXT NOT NULL DEFAULT ''",
             [],
         );
+        migrate_sender_listener_pk(&conn)?;
 
         Ok(Sqlite {
             unique_name: unique_name.to_string(),
@@ -874,5 +907,55 @@ mod tests {
             ("127.0.0.1:2".to_string(), "news".to_string()),
             ("127.0.0.1:3".to_string(), "other".to_string()),
         ]);
+    }
+
+    #[test]
+    fn sqlite_sender_listener_keeps_every_topic_of_addr() {
+        let mut db = Sqlite::new("me", ":memory:").unwrap();
+        db.set_source_topic("me");
+        db.save_listener_for_sender("127.0.0.1:1", "__#internal_channel", "peer1").unwrap();
+        db.save_listener_for_sender("127.0.0.1:1", "news", "peer1").unwrap();
+        db.save_listener_for_sender("127.0.0.1:1", "news", "peer1").unwrap();
+        let mut rows = db.get_listeners_of_sender().unwrap();
+        rows.sort();
+        assert_eq!(rows, vec![
+            ("127.0.0.1:1".to_string(), "__#internal_channel".to_string()),
+            ("127.0.0.1:1".to_string(), "news".to_string()),
+        ]);
+        assert_eq!(db.get_listener_unique_name("news", "127.0.0.1:1").unwrap(), "peer1");
+    }
+
+    #[test]
+    fn sqlite_migrates_sender_listener_pk_from_addr_only() {
+        let path = std::env::temp_dir().join(format!(
+            "liner_sl_pk_{}_{}.sqlite",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sender_listener (
+                     sender_key TEXT NOT NULL, addr TEXT NOT NULL, listener_topic TEXT NOT NULL,
+                     client_name TEXT NOT NULL DEFAULT '', PRIMARY KEY (sender_key, addr));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO sender_listener VALUES (?1, '127.0.0.1:1', 'news', 'peer1')",
+                params![sender_key("me", "me")],
+            )
+            .unwrap();
+        }
+        let mut db = Sqlite::new("me", path.to_str().unwrap()).unwrap();
+        db.set_source_topic("me");
+        db.save_listener_for_sender("127.0.0.1:1", "__#internal_channel", "peer1").unwrap();
+        let mut rows = db.get_listeners_of_sender().unwrap();
+        rows.sort();
+        assert_eq!(rows, vec![
+            ("127.0.0.1:1".to_string(), "__#internal_channel".to_string()),
+            ("127.0.0.1:1".to_string(), "news".to_string()),
+        ]);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
     }
 }

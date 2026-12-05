@@ -52,16 +52,16 @@ Not detected: a clear before this listener saved any ack for the slot, and **iso
 
 ## Listener accept slots (index affinity)
 
-On the **listener**, each accepted peer is tracked by a single slot index `ix` shared across parallel vectors in `src/listener.rs`:
+On the **listener**, each accepted peer is represented by an `Arc<PeerSlot>` stored in `PeerList` and indexed by `connection_key` in `Slots::entries` (`HashMap<i32, SlotEntry>`) in `src/listener.rs`:
 
-- `senders[ix]` — `connection_key`, `last_mess_num*`, epoch  
-- `mempools[ix]` — that peer’s mempool  
-- `messages[ix]` — queued messages for the receive callback  
-- `Slots::cursor[ix]` — replay cursor (stream thread)  
+- `PeerSlot::connection_key` — sticky peer key  
+- `PeerSlot::mempool` — that peer’s mempool  
+- `PeerSlot::state` (`Mutex<PeerState>`) — queued `messages` for the receive callback, `sender_topic`, `last_mess_num*`, `epoch`, `store_reset`  
+- `SlotEntry::cursor` — replay cursor (stream thread)  
 
-A new TCP is bound to a slot by the **`connection_key` in its first frame header** (the sender connects from an ephemeral port, so the address says nothing). The map **`connection_key → ix`** lives as long as the listener; closing a TCP only drops that connection. A reconnect reuses the slot while the old TCP drains to EOF next to the new one. Never hand `ix` to a **different** key: that would mix mempools and ACK state.
+A new TCP is bound to a slot by the **`connection_key` in its first frame header** (the sender connects from an ephemeral port, so the address says nothing). The map **`Slots::entries`** (`connection_key → SlotEntry`) lives as long as the listener; closing a TCP only drops that connection. A reconnect reuses the same `Arc<PeerSlot>` while the old TCP drains to EOF next to the new one. Never hand a slot to a **different** key: that would mix mempools and ACK state.
 
-New keys always **append** a new slot (`push`). Do not “optimize” with a cross-peer free-list.
+New keys always **append** a new `PeerSlot` (`push`). Do not “optimize” with a cross-peer free-list.
 
 ## How sender and listener stay in sync with the store
 

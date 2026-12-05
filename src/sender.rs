@@ -17,11 +17,23 @@ use std::thread;
 use std::io::{BufWriter, Write};
 use std::net::TcpStream;
 
+/// Topic reported in status callbacks for a peer slot. Shared by the slot's `Address` /
+/// `WriteStream` so a later user route can replace the internal one (see `ensure_send_route`).
+type RouteTopic = Arc<Mutex<String>>;
+
+fn route_topic(topic: &str) -> RouteTopic {
+    Arc::new(Mutex::new(topic.to_string()))
+}
+
+fn route_label(topic: &RouteTopic) -> String {
+    topic.lock().map(|t| t.clone()).unwrap_or_default()
+}
+
 struct WriteStream{
     ix: usize,
     connection_key: i32,
     address: String,
-    topic: String,
+    topic: RouteTopic,
     stream: Arc<Option<TcpStream>>,
     last_send_mess_number: u64,
     last_mess_number: u64,
@@ -39,7 +51,7 @@ impl WriteStream {
             ix: 0,
             connection_key: 0,
             address: "".to_string(),
-            topic: "".to_string(),
+            topic: route_topic(""),
             stream: Arc::new(None),
             last_send_mess_number: 0,
             last_mess_number: 0,
@@ -62,7 +74,7 @@ struct Address{
     ix: usize,
     connection_key: i32,
     address: String,
-    topic: String,
+    topic: RouteTopic,
 }
 
 type MempoolList = Vec<Arc<Mutex<Mempool>>>;
@@ -71,6 +83,8 @@ type WriteStreamList = Vec<Arc<Mutex<WriteStream>>>;
 
 pub struct Sender{
     addrs_for: HashMap<String, usize>, // key addr, value addr_index
+    route_topics: Vec<RouteTopic>, // by addr_index
+    saved_routes: HashSet<(String, String)>, // (addr, listener_topic) in sender_listener
     addrs_new: Arc<Mutex<Vec<Address>>>,
     messages: Arc<Mutex<MessList>>, 
     mempools: Arc<Mutex<MempoolList>>, 
@@ -202,6 +216,8 @@ impl Sender {
         });
         Self{
             addrs_for,
+            route_topics: Vec::new(),
+            saved_routes: HashSet::new(),
             addrs_new,
             messages,
             mempools,
@@ -278,14 +294,26 @@ impl Sender {
         addr_to: &str,
         listener_topic: &str,
     ) -> bool {
-        if !self.addrs_for.contains_key(addr_to) {
+        if let Some(&ix) = self.addrs_for.get(addr_to) {
+            // Known peer reached under another topic (e.g. internal events came first):
+            // persist this topic too, otherwise the offline fallback cannot find it.
+            if !self.saved_routes.contains(&(addr_to.to_string(), listener_topic.to_string())) {
+                match db.get_listener_unique_name(listener_topic, addr_to) {
+                    Ok(name) => match db.save_listener_for_sender(addr_to, listener_topic, &name) {
+                        Ok(()) => self.note_route(ix, addr_to, listener_topic),
+                        Err(err) => print_error!(&format!("db.save_listener_for_sender {}", err)),
+                    },
+                    Err(_) => print_error!(format!("couldn't db.get_listener_unique_name {}", addr_to)),
+                }
+            }
+        } else {
             if !self.append_new_state(db, addr_to, listener_topic) {
                 return false;
             }
             let ix = self.addrs_for.len();
-            let connection_key = match self.connection_key.get(ix) {
-                Some(&ck) => ck,
-                None => {
+            let (connection_key, topic) = match (self.connection_key.get(ix), self.route_topics.get(ix)) {
+                (Some(&ck), Some(topic)) => (ck, topic.clone()),
+                _ => {
                     print_error!(&format!(
                         "ensure_send_route: connection_key missing after append, addr={}",
                         addr_to
@@ -298,7 +326,7 @@ impl Sender {
                 ix,
                 connection_key,
                 address: addr_to.to_string(),
-                topic: listener_topic.to_string(),
+                topic,
             });
             self.is_new_addr.store(true, Ordering::Relaxed);
         }
@@ -474,9 +502,13 @@ impl Sender {
         } else {
             print_error!("db.load_last_message_for_sender");
         }
-        if let Err(err) = db.save_listener_for_sender(addr_to, listener_topic, &listener_name) {
-            print_error!(&format!("db.save_listener_for_sender {}", err));
-        }
+        let is_saved = match db.save_listener_for_sender(addr_to, listener_topic, &listener_name) {
+            Ok(()) => true,
+            Err(err) => {
+                print_error!(&format!("db.save_listener_for_sender {}", err));
+                false
+            }
+        };
         if let Err(err) = db.set_sender_topic_by_connection_key_from_sender(connection_key) {
             print_error!(&format!("db.set_sender_topic_by_connection_key_from_sender {}", err));
         }
@@ -506,20 +538,48 @@ impl Sender {
             }
             return false;
         }
+        self.route_topics.push(route_topic(listener_topic));
+        if is_saved {
+            self.saved_routes.insert((addr_to.to_string(), listener_topic.to_string()));
+        }
         true
+    }
+
+    /// Record a persisted (addr, topic) route of slot `ix`; a user topic replaces the internal
+    /// one in status labels.
+    fn note_route(&mut self, ix: usize, addr: &str, listener_topic: &str) {
+        self.saved_routes.insert((addr.to_string(), listener_topic.to_string()));
+        if listener_topic == settings::INTERNAL_CHANNEL_TOPIC {
+            return;
+        }
+        if let Some(topic) = self.route_topics.get(ix) {
+            if let Ok(mut topic) = topic.lock() {
+                if topic.as_str() == settings::INTERNAL_CHANNEL_TOPIC {
+                    *topic = listener_topic.to_string();
+                }
+            }
+        }
+    }
+
+    /// After rows of `listener_topic` were removed from sender_listener.
+    pub fn forget_routes_of_topic(&mut self, listener_topic: &str) {
+        self.saved_routes.retain(|(_, topic)| topic != listener_topic);
     }
 
     pub fn load_prev_connects(&mut self, db: &mut dyn Store){
         match db.get_listeners_of_sender() {
             Ok(addr_topic) => {
+                // One row per (addr, topic): the peer gets one slot, other topics are routes.
                 for t in addr_topic{
-                    if self.append_new_state(db, &t.0, &t.1){
+                    if let Some(&ix) = self.addrs_for.get(&t.0) {
+                        self.note_route(ix, &t.0, &t.1);
+                    } else if self.append_new_state(db, &t.0, &t.1){
                         let ix = self.addrs_for.len();
                         let connection_key = self.connection_key[ix];
-                        self.addrs_new.lock().unwrap().push(Address{ix, 
+                        self.addrs_new.lock().unwrap().push(Address{ix,
                                                                     connection_key,
                                                                     address: t.0.clone(),
-                                                                    topic: t.1.clone()});
+                                                                    topic: self.route_topics[ix].clone()});
                         self.addrs_for.insert(t.0, ix);
                     }
                 }
@@ -750,7 +810,7 @@ fn append_streams(streams: &mut WriteStreamList,
                             let err_s = err.to_string();
                             status_emitter.emit_msg(
                                 LNR_SENDER_STORE_ERROR,
-                                &addr.topic,
+                                &route_label(&addr.topic),
                                 "",
                                 StatusMsg::LoadMessagesForSender,
                                 &[&addr.address, &err_s],
@@ -809,7 +869,7 @@ fn append_streams(streams: &mut WriteStreamList,
                     let err_s = _err.to_string();
                     status_emitter.emit_msg(
                         LNR_SENDER_ROUTE_LOST,
-                        &addr.topic,
+                        &route_label(&addr.topic),
                         "",
                         StatusMsg::TcpConnectFailed,
                         &[&err_s, &addr.address],
@@ -1008,7 +1068,7 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
 
 fn write_stream_route_labels(stream: &Arc<Mutex<WriteStream>>) -> (String, String) {
     match stream.lock() {
-        Ok(s) => (s.topic.clone(), s.address.clone()),
+        Ok(s) => (route_label(&s.topic), s.address.clone()),
         Err(_) => (String::new(), String::new()),
     }
 }
@@ -1047,7 +1107,7 @@ fn check_streams_close(streams: &mut WriteStreamList,
                 }
                 status_emitter.emit_msg(
                     LNR_SENDER_ROUTE_LOST,
-                    &topic,
+                    &route_label(&topic),
                     "",
                     StatusMsg::StreamClosed,
                     &[&address],
@@ -1263,7 +1323,7 @@ mod tests {
             ix: 0,
             connection_key: 777,
             address: addr.to_string(),
-            topic: "test_topic".to_string(),
+            topic: route_topic("test_topic"),
             stream: Arc::new(Some(server)),
             last_send_mess_number: 0,
             last_mess_number: 0,
@@ -1327,7 +1387,7 @@ mod tests {
             ix: 0,
             connection_key: 888,
             address: addr.to_string(),
-            topic: "test_topic".to_string(),
+            topic: route_topic("test_topic"),
             stream: Arc::new(Some(server)),
             last_send_mess_number: 0,
             // Not yet confirmed by receiver (db update would set this later).
@@ -1385,7 +1445,7 @@ mod tests {
             ix: 0,
             connection_key: 999,
             address: addr.to_string(),
-            topic: "test_topic".to_string(),
+            topic: route_topic("test_topic"),
             stream: Arc::new(Some(server)),
             last_send_mess_number: 0,
             last_mess_number: 0,
@@ -1459,7 +1519,7 @@ mod tests {
             ix: 0,
             connection_key: 5,
             address: addr.to_string(),
-            topic: "test_topic".to_string(),
+            topic: route_topic("test_topic"),
             stream: Arc::new(Some(server)),
             last_send_mess_number: 1,
             last_mess_number: 0,
@@ -1545,7 +1605,7 @@ mod tests {
             ix: 0,
             connection_key: 0,
             address: "127.0.0.1:0".to_string(),
-            topic: String::new(),
+            topic: route_topic(""),
             stream: Arc::new(None),
             last_send_mess_number: 0,
             last_mess_number: 0,

@@ -37,6 +37,15 @@ fn cache_name_key(topic: &str, address: &str) -> String {
     format!("{topic}\x1f{address}")
 }
 
+/// Field of `lnr_sender:{key}:listener`: one per (addr, topic). Legacy fields are the bare addr.
+fn listener_field(address: &str, topic: &str) -> String {
+    format!("{address}\x1f{topic}")
+}
+
+fn listener_field_addr(field: &str) -> &str {
+    field.split('\x1f').next().unwrap_or(field)
+}
+
 pub struct Redis {
     unique_name: String,
     source_topic: String,
@@ -115,7 +124,9 @@ impl Redis {
                 .split_once('\x1f')
                 .map(|(_, n)| n.to_string())
                 .filter(|n| !n.is_empty())
-                .or_else(|| self.get_listener_unique_name(listener_topic, &t.0).ok());
+                .or_else(|| {
+                    self.get_listener_unique_name(listener_topic, listener_field_addr(&t.0)).ok()
+                });
             if let Some(listener_name) = listener_name {
                 if let Ok(connection_key) = self.get_connection_key_for_sender(&listener_name) {
                     connection_keys.push(connection_key);
@@ -157,12 +168,16 @@ impl Redis {
     ) -> RedisResult<()> {
         let key = format!("{}:{}", redis_safe(&self.unique_name), redis_safe(&self.source_topic));
         let dbconn = self.get_dbconn()?;
+        let hash_key = format!("lnr_sender:{key}:listener");
         let value = format!("{listener_topic}\x1f{listener_name}");
-        let () = dbconn.hset(
-            &format!("lnr_sender:{key}:listener"),
-            listener_addr,
-            value,
-        )?;
+        let () = dbconn.hset(&hash_key, listener_field(listener_addr, listener_topic), value)?;
+        // Legacy field (addr only) of the same route is superseded.
+        let legacy: Option<String> = dbconn.hget(&hash_key, listener_addr)?;
+        if let Some(legacy) = legacy {
+            if legacy.split('\x1f').next() == Some(listener_topic) {
+                let () = dbconn.hdel(&hash_key, listener_addr)?;
+            }
+        }
         Ok(())
     }
     pub fn get_listeners_of_sender(&mut self) -> RedisResult<Vec<(String, String)>> {
@@ -171,12 +186,12 @@ impl Redis {
         let raw: Vec<(String, String)> =
             dbconn.hgetall(&format!("lnr_sender:{key}:listener"))?;
         let mut addr_topic = Vec::new();
-        for (addr, value) in raw {
+        for (field, value) in raw {
             let listener_topic = value
                 .split_once('\x1f')
                 .map(|(t, _)| t.to_string())
                 .unwrap_or(value);
-            addr_topic.push((addr, listener_topic));
+            addr_topic.push((listener_field_addr(&field).to_string(), listener_topic));
         }
         Ok(addr_topic)
     }
@@ -250,10 +265,11 @@ impl Redis {
         }
         let key = format!("{}:{}", redis_safe(&self.unique_name), redis_safe(&self.source_topic));
         let dbconn = self.get_dbconn()?;
-        let value: Option<String> = dbconn.hget(
-            &format!("lnr_sender:{key}:listener"),
-            address,
-        )?;
+        let hash_key = format!("lnr_sender:{key}:listener");
+        let mut value: Option<String> = dbconn.hget(&hash_key, listener_field(address, topic))?;
+        if value.is_none() {
+            value = dbconn.hget(&hash_key, address)?;
+        }
         if let Some(value) = value {
             if let Some((stored_topic, listener_name)) = value.split_once('\x1f') {
                 if stored_topic == topic && !listener_name.is_empty() {

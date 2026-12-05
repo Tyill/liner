@@ -940,6 +940,7 @@ impl ClientRepr {
             }
         };
         let mut total: u64 = 0;
+        let mut seen = HashSet::new();
         for (addr, listener_topic) in listeners {
             let name = match db.get_listener_unique_name(&listener_topic, &addr) {
                 Ok(n) => n,
@@ -954,6 +955,10 @@ impl ClientRepr {
             }) else {
                 continue;
             };
+            // A peer has one queue however many topics route to it.
+            if !seen.insert(ck) {
+                continue;
+            }
             match db.count_pending_messages(ck) {
                 Ok(n) => total = total.saturating_add(n as u64),
                 Err(err) => {
@@ -995,6 +1000,10 @@ impl ClientRepr {
                 return None;
             }
         };
+        let mut listeners = listeners;
+        // One row per peer queue, labelled with a user topic when there is one.
+        listeners.sort_by_key(|(_, topic)| topic == INTERNAL_CHANNEL_TOPIC);
+        let mut seen = HashSet::new();
         let mut rows = Vec::new();
         for (addr, listener_topic) in listeners {
             let name = match db.get_listener_unique_name(&listener_topic, &addr) {
@@ -1010,6 +1019,9 @@ impl ClientRepr {
             }) else {
                 continue;
             };
+            if !seen.insert(ck) {
+                continue;
+            }
             match db.count_pending_messages(ck) {
                 Ok(n) => rows.push((addr, listener_topic, name, n as u64)),
                 Err(err) => {
@@ -1284,6 +1296,10 @@ fn apply_internal_channel_event(client: &mut ClientRepr, data: &[u8]) {
                 .lock()
                 .unwrap()
                 .remove_sender_listener(topic, peer);
+            // Remaining subscribers are saved again on the next send to the topic.
+            if let Some(sender) = client.sender.as_mut() {
+                sender.forget_routes_of_topic(topic);
+            }
         }
     }
     if matches!(event, "client_connected" | "client_disconnected") {
@@ -2564,6 +2580,62 @@ mod tests {
         );
         let sum: u64 = rows.iter().map(|(_, _, _, c)| *c).sum();
         assert_eq!(sum, pending);
+
+        drop(sender);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Listener runs first, so the sender's `client_connected` creates the internal route to
+    /// it before the user send: the user topic must still be persisted and reported.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn shared_sqlite_user_route_saved_after_internal_route() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_route_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shared.sqlite");
+        let db = db_path.to_str().unwrap();
+        let pid = std::process::id();
+        let listener_topic = format!("route_l_{pid}");
+
+        let mut listener =
+            Client::new_sqlite(&format!("route_listener_{pid}"), &listener_topic, "127.0.0.1:0", db, "")
+                .expect("listener");
+        assert!(listener.run(recv_noop, UData::null()));
+        let peer_addr = listener.bound_listen_addr().unwrap().to_string();
+
+        let mut sender =
+            Client::new_sqlite(&format!("route_sender_{pid}"), &format!("route_s_{pid}"), "127.0.0.1:0", db, "")
+                .expect("sender");
+        assert!(sender.run(recv_noop, UData::null()));
+        let routes = sender.db.lock().unwrap().get_listeners_of_sender().unwrap();
+        assert!(
+            routes.contains(&(peer_addr.clone(), INTERNAL_CHANNEL_TOPIC.to_string())),
+            "internal route first, got {routes:?}"
+        );
+        assert!(sender.send_to(&listener_topic, b"warm", true));
+        let routes = sender.db.lock().unwrap().get_listeners_of_sender().unwrap();
+        assert!(
+            routes.contains(&(peer_addr.clone(), listener_topic.clone())),
+            "user route saved next to internal, got {routes:?}"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+
+        drop(listener);
+        sender.address_topic.remove(&listener_topic);
+        // Catalog has no address any more: the at-least-once fallback finds the saved route.
+        assert!(sender.send_to(&listener_topic, b"offline", true));
+        assert!(sender.stop());
+
+        let rows = sender.pending_by_peer().expect("by peer");
+        assert_eq!(rows.len(), 1, "one row per peer queue, got {rows:?}");
+        assert_eq!(rows[0].1, listener_topic);
+        assert!(rows[0].3 > 0, "offline message queued, got {rows:?}");
+        assert_eq!(sender.pending_count(), Some(rows[0].3));
 
         drop(sender);
         let _ = std::fs::remove_dir_all(&dir);

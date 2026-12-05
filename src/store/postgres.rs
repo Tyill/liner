@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS sender_listener (
     addr TEXT NOT NULL,
     listener_topic TEXT NOT NULL,
     client_name TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (sender_key, addr)
+    PRIMARY KEY (sender_key, addr, listener_topic)
 );
 
 CREATE TABLE IF NOT EXISTS conn_key_map (
@@ -99,6 +99,18 @@ CREATE INDEX IF NOT EXISTS idx_conn_messages_ck
     ON conn_messages(connection_key, id);
 ";
 
+/// Old schemas keyed sender_listener by (sender_key, addr): one topic per peer.
+const MIGRATE_SENDER_LISTENER_PK: &str = "
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_index
+               WHERE indrelid = 'sender_listener'::regclass AND indisprimary AND indnatts = 2) THEN
+        ALTER TABLE sender_listener DROP CONSTRAINT sender_listener_pkey,
+            ADD PRIMARY KEY (sender_key, addr, listener_topic);
+    END IF;
+END $$;
+";
+
 pub struct Postgres {
     unique_name: String,
     source_topic: String,
@@ -125,11 +137,12 @@ impl Postgres {
         ensure_schema_inner(&mut client)?;
         #[cfg(not(test))]
         map_pg(client.batch_execute(SCHEMA))?;
+        // SET does not accept bind parameters ($1) in PostgreSQL.
+        map_pg(client.batch_execute(&format!("SET lock_timeout = '{LOCK_TIMEOUT}'")))?;
         let _ = client.batch_execute(
             "ALTER TABLE sender_listener ADD COLUMN IF NOT EXISTS client_name TEXT NOT NULL DEFAULT ''",
         );
-        // SET does not accept bind parameters ($1) in PostgreSQL.
-        map_pg(client.batch_execute(&format!("SET lock_timeout = '{LOCK_TIMEOUT}'")))?;
+        map_pg(client.batch_execute(MIGRATE_SENDER_LISTENER_PK))?;
 
         Ok(Postgres {
             unique_name: unique_name.to_string(),
@@ -339,8 +352,7 @@ impl Store for Postgres {
         let sk = sender_key(&self.unique_name, &self.source_topic);
         map_pg(self.client.execute(
             "INSERT INTO sender_listener (sender_key, addr, listener_topic, client_name) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (sender_key, addr) DO UPDATE SET
-                listener_topic = EXCLUDED.listener_topic,
+             ON CONFLICT (sender_key, addr, listener_topic) DO UPDATE SET
                 client_name = EXCLUDED.client_name",
             &[&sk, &listener_addr, &listener_topic, &listener_name],
         ))?;
