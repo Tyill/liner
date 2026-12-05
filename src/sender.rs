@@ -160,6 +160,20 @@ impl Sender {
                         }
                     } 
                 }
+                let ctime = common::current_time_ms();
+                if check_available_stream(&is_new_addr_, ctime, &mut prev_time[0]) {
+                    append_streams(
+                        &mut streams,
+                        &mut addrs_new_,
+                        &db_thread,
+                        &messages_,
+                        &mempools_,
+                        &failed_addrs_,
+                        &has_failed_addrs_,
+                        &status_emitter_thread,
+                    );
+                    can_write = check_writable_messages(&streams, &messages_);
+                }
                 if settings::SENDER_THREAD_IDLE_BACKOFF_MS > 0 && !can_write {
                     std::thread::sleep(Duration::from_millis(settings::SENDER_THREAD_IDLE_BACKOFF_MS));
                     can_write = check_writable_messages(&streams, &messages_);
@@ -171,19 +185,6 @@ impl Sender {
                         &messages_,
                         &mempools_,
                         &delay_write_cvar_,
-                        &status_emitter_thread,
-                    );
-                }
-                let ctime = common::current_time_ms();
-                if check_available_stream(&is_new_addr_, ctime, &mut prev_time[0]) {
-                    append_streams(
-                        &mut streams,
-                        &mut addrs_new_,
-                        &db_thread,
-                        &messages_,
-                        &mempools_,
-                        &failed_addrs_,
-                        &has_failed_addrs_,
                         &status_emitter_thread,
                     );
                 }
@@ -614,10 +615,13 @@ fn send_mess_to_listener(streams: &WriteStreamList,
             if let Some(stream) = streams.get(ix) {
                 if let Some(mess) = mess.as_ref() {
                     if let Some(last) = mess.last() {
-                        let has_mess =
-                            last.number_mess > stream.lock().unwrap().last_send_mess_number;
-                        if has_mess {
-                            out.push(ix);
+                        if let Ok(stream) = stream.lock() {
+                            if !stream.is_active
+                                && !stream.has_close_request
+                                && last.number_mess > stream.last_send_mess_number
+                            {
+                                out.push(ix);
+                            }
                         }
                     }
                 }
@@ -641,7 +645,9 @@ fn check_writable_messages(streams: &WriteStreamList, messages: &Arc<Mutex<MessL
                     continue;
                 };
                 if let Ok(stream) = stream.lock(){
-                    has_mess = !stream.is_active && last.number_mess > stream.last_send_mess_number;
+                    has_mess = !stream.is_active
+                        && !stream.has_close_request
+                        && last.number_mess > stream.last_send_mess_number;
                     if has_mess{
                         break;
                     }
@@ -678,23 +684,26 @@ fn update_last_mess_number(streams: &mut WriteStreamList,
                            messages: &Arc<Mutex<MessList>>,
                            mempools: &Arc<Mutex<MempoolList>>,
                            status_emitter: &StatusEmitter){
-    let mut connection_keys: Vec<i32> = Vec::new();
-    for stream_lock in streams.iter(){
-        if let Ok(stream) = stream_lock.lock(){
-            connection_keys.push(stream.connection_key);
+    let mut connection_keys: Vec<(usize, i32)> = Vec::new();
+    for (ix, stream_lock) in streams.iter().enumerate() {
+        if let Ok(stream) = stream_lock.lock() {
+            connection_keys.push((ix, stream.connection_key));
         }
     }
-    let last_numbers: Vec<Result<u64, String>> = {
+    let last_numbers: Vec<(usize, Result<u64, String>)> = {
         let mut db = db.lock().unwrap();
         connection_keys
             .iter()
-            .map(|ck| {
-                db.get_last_mess_number_for_sender(*ck)
-                    .map_err(|err| err.to_string())
+            .map(|(ix, ck)| {
+                (
+                    *ix,
+                    db.get_last_mess_number_for_sender(*ck)
+                        .map_err(|err| err.to_string()),
+                )
             })
             .collect()
     };
-    for (ix, result) in last_numbers.into_iter().enumerate(){
+    for (ix, result) in last_numbers {
         match result{
             Ok(last_mess_number)=>{
                 let mut mess_for_free = Vec::new();
@@ -1082,9 +1091,10 @@ fn check_streams_close(streams: &mut WriteStreamList,
     for stream in streams.iter(){
         if let Ok(mut stream) = stream.lock(){
             if stream.has_close_request && !stream.is_closed && !stream.is_active {
-                if let Some(stream) = stream.stream.as_ref(){
-                    let _ = stream.shutdown(std::net::Shutdown::Write);
+                if let Some(tcp) = stream.stream.as_ref(){
+                    let _ = tcp.shutdown(std::net::Shutdown::Both);
                 }
+                stream.stream = Arc::new(None);
                 let ix = stream.ix;
                 let connection_key = stream.connection_key;
                 let address = stream.address.clone();
@@ -1617,5 +1627,101 @@ mod tests {
         let streams: WriteStreamList = vec![Arc::new(Mutex::new(ws))];
 
         assert!(!check_writable_messages(&streams, &messages));
+    }
+
+    #[test]
+    fn check_writable_messages_skips_closing_stream() {
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let msg = Message::new(mempool, 1, 1, 1, b"hello", true).unwrap();
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![Some(vec![msg])]));
+
+        let mut ws = WriteStream::new();
+        ws.has_close_request = true;
+        let stream = Arc::new(Mutex::new(ws));
+        let streams: WriteStreamList = vec![stream.clone()];
+
+        assert!(!check_writable_messages(&streams, &messages));
+
+        stream.lock().unwrap().has_close_request = false;
+        assert!(check_writable_messages(&streams, &messages));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn check_streams_close_drops_tcp_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool]));
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_drop_fd_test", ":memory:").unwrap(),
+        ));
+
+        let mut ws = WriteStream::new();
+        ws.connection_key = 7;
+        ws.address = addr.to_string();
+        ws.stream = Arc::new(Some(server));
+        ws.has_close_request = true;
+        ws.is_closed = false;
+        ws.is_active = false;
+        let stream = Arc::new(Mutex::new(ws));
+        let mut streams: WriteStreamList = vec![stream.clone()];
+        let addrs_new: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
+
+        check_streams_close(&mut streams, &addrs_new, &db, &messages, &mempools, &StatusEmitter::new());
+
+        let s = stream.lock().unwrap();
+        assert!(s.is_closed);
+        assert!(s.stream.is_none(), "closed WriteStream must release TcpStream FD");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn update_last_mess_number_preserves_indices_on_poisoned_lock() {
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_poison_ix_test", ":memory:").unwrap(),
+        ));
+        assert!(db.lock().unwrap().set_last_mess_number_from_listener(22, 0, 10).unwrap());
+
+        let mp0 = Arc::new(Mutex::new(Mempool::new()));
+        let mp1 = Arc::new(Mutex::new(Mempool::new()));
+        let m0 = Message::new(mp0.clone(), 11, 1, 5, b"keep", true).unwrap();
+        let m1_acked = Message::new(mp1.clone(), 22, 1, 10, b"acked", true).unwrap();
+        let m1_pending = Message::new(mp1.clone(), 22, 1, 11, b"pending", true).unwrap();
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![
+            Some(vec![m0]),
+            Some(vec![m1_acked, m1_pending]),
+        ]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mp0, mp1]));
+
+        let mut ws0 = WriteStream::new();
+        ws0.ix = 0;
+        ws0.connection_key = 11;
+        let s0 = Arc::new(Mutex::new(ws0));
+        let s0_poison = s0.clone();
+        let _ = thread::spawn(move || {
+            let _guard = s0_poison.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(s0.lock().is_err());
+
+        let mut ws1 = WriteStream::new();
+        ws1.ix = 1;
+        ws1.connection_key = 22;
+        let s1 = Arc::new(Mutex::new(ws1));
+
+        let mut streams: WriteStreamList = vec![s0, s1.clone()];
+        update_last_mess_number(&mut streams, &db, &messages, &mempools, &StatusEmitter::new());
+
+        assert_eq!(s1.lock().unwrap().last_mess_number, 10);
+        let ml = messages.lock().unwrap();
+        assert_eq!(ml[0].as_ref().unwrap().len(), 1, "slot 0 must not be touched by slot 1 ack");
+        let nums1: Vec<u64> = ml[1].as_ref().unwrap().iter().map(|m| m.number_mess).collect();
+        assert_eq!(nums1, vec![11]);
     }
 }
