@@ -37,15 +37,15 @@ After this call, other clients may still have **cached** old addresses until the
 
 | Backend | Effect |
 |---------|--------|
-| **Redis** | Reads **`lnr_sender:{unique}:{source_topic}:listener`**. For each `(addr, listener_topic)`, resolves **`connection_key`**, then **`DEL lnr_connection:{id}:messages`** and **`DEL lnr_connection:{id}:mess_number`**. Finally **`DEL`** the **`lnr_sender:…:listener`** hash. |
-| **SQLite / PostgreSQL** | Same flow via **`sender_listener`** → **`connection_key`** → **`DELETE FROM conn_messages`** and **`DELETE FROM conn_mess_number`** for those keys, then **`DELETE FROM sender_listener`** for this **`sender_key`**. |
+| **Redis** | Reads **`lnr_sender:{unique}:{source_topic}:listener`** and **`SCAN MATCH lnr_connection:{unique}:{source_topic}:*:key`** (including orphaned keys after crash). For each resolved **`connection_key`**, runs **`DEL lnr_connection:{id}:messages`** and **`DEL lnr_connection:{id}:mess_number`**. Finally **`DEL`** the **`lnr_sender:…:listener`** hash. |
+| **SQLite / PostgreSQL** | Collects **`connection_key`** from **`conn_key_map`** for this `(unique_name, source_topic)` (covering orphaned keys created on the current schema, plus **`sender_listener`** fallback for pre-migration or manually seeded rows), runs **`DELETE FROM conn_messages`** and **`DELETE FROM conn_mess_number`** for those keys, then **`DELETE FROM sender_listener`** for this **`sender_key`**. |
 
 **Does not remove:**
 
-- **Redis:** `lnr_connection:{composite}:key` (string composite → id), `lnr_connection:{id}:sender`, `lnr_topic:*:addr`, `lnr_topic:*:key`, `lnr_unique_key`, other clients’ `lnr_sender:*` hashes, or queues for **connection keys** not reachable from this sender’s listener list (for example after manual key edits).
-- **SQLite:** rows in **`conn_key_map`**, **`conn_sender`**, **`topic_key`**, **`topic_addr`**, or **`seq`**.
+- **Redis:** `lnr_connection:{composite}:key` (string composite → id), `lnr_connection:{id}:sender`, `lnr_topic:*:addr`, `lnr_topic:*:key`, `lnr_unique_key`, or other clients’ `lnr_sender:*` hashes and queues.
+- **SQLite / PostgreSQL:** rows in **`conn_key_map`**, **`conn_sender`**, **`topic_key`**, **`topic_addr`**, or **`seq`**.
 
-So **`clear_stored_messages`** is **not** a full “wipe all liner state from the server”; it clears **persisted message queues and last-ack numbers** tied to this sender’s saved listener set, plus that listener map.
+So **`clear_stored_messages`** is **not** a full “wipe all liner state from the server”; it clears **persisted message queues and last-ack numbers** for this sender identity (including orphaned keys), plus its listener map.
 
 ---
 

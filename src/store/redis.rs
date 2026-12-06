@@ -33,6 +33,21 @@ fn redis_safe(s: &str) -> String {
     out
 }
 
+/// Escape Redis glob metacharacters (`\`, `*`, `?`, `[`, `]`) for `SCAN MATCH`.
+fn redis_glob_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '*' | '?' | '[' | ']' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn cache_name_key(topic: &str, address: &str) -> String {
     format!("{topic}\x1f{address}")
 }
@@ -108,8 +123,8 @@ impl Redis {
         let addr_topic: Vec<(String, String)>;
         let conn_key_pattern = format!(
             "lnr_connection:{}:{}:*:key",
-            redis_safe(&self.unique_name),
-            redis_safe(&self.source_topic)
+            redis_glob_escape(&redis_safe(&self.unique_name)),
+            redis_glob_escape(&redis_safe(&self.source_topic)),
         );
         {
             let dbconn = self.get_dbconn()?;
@@ -128,7 +143,7 @@ impl Redis {
                     self.get_listener_unique_name(listener_topic, listener_field_addr(&t.0)).ok()
                 });
             if let Some(listener_name) = listener_name {
-                if let Ok(connection_key) = self.get_connection_key_for_sender(&listener_name) {
+                if let Ok(Some(connection_key)) = self.find_connection_key_for_sender(&listener_name) {
                     connection_keys.push(connection_key);
                 }
             }
@@ -137,7 +152,22 @@ impl Redis {
         // left after kill -9 when listener-hash lookup fails.
         {
             let dbconn = self.get_dbconn()?;
-            let mapped: Vec<String> = dbconn.keys(&conn_key_pattern)?;
+            let mut cursor: u64 = 0;
+            let mut mapped: Vec<String> = Vec::new();
+            loop {
+                let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+                    .arg(cursor)
+                    .arg("MATCH")
+                    .arg(&conn_key_pattern)
+                    .arg("COUNT")
+                    .arg(100)
+                    .query(dbconn)?;
+                mapped.extend(batch);
+                if next_cursor == 0 {
+                    break;
+                }
+                cursor = next_cursor;
+            }
             for map_key in mapped {
                 let res: Option<String> = dbconn.get(&map_key)?;
                 if let Some(res) = res {
@@ -195,17 +225,29 @@ impl Redis {
         }
         Ok(addr_topic)
     }
-    pub fn remove_sender_listener(&mut self, listener_topic: &str, listener_name: &str) -> RedisResult<()> {
+    pub fn remove_sender_listener(
+        &mut self,
+        listener_topic: &str,
+        listener_name: &str,
+        listener_addr: &str,
+    ) -> RedisResult<()> {
         let key = format!("{}:{}", redis_safe(&self.unique_name), redis_safe(&self.source_topic));
         let dbconn = self.get_dbconn()?;
         let hash_key = format!("lnr_sender:{key}:listener");
         let raw: Vec<(String, String)> = dbconn.hgetall(&hash_key)?;
-        for (addr, value) in raw {
+        for (field, value) in raw {
             let (stored_topic, stored_name) = value
                 .split_once('\x1f')
                 .unwrap_or((value.as_str(), ""));
-            if stored_topic == listener_topic && stored_name == listener_name {
-                let () = dbconn.hdel(&hash_key, addr)?;
+            if stored_topic != listener_topic {
+                continue;
+            }
+            let matches = stored_name == listener_name
+                || (stored_name.is_empty()
+                    && !listener_addr.is_empty()
+                    && listener_field_addr(&field) == listener_addr);
+            if matches {
+                let () = dbconn.hdel(&hash_key, field)?;
             }
         }
         Ok(())
@@ -510,8 +552,18 @@ impl Store for Redis {
         map_db(Redis::get_listeners_of_sender(self))
     }
 
-    fn remove_sender_listener(&mut self, listener_topic: &str, listener_name: &str) -> DbResult<()> {
-        map_db(Redis::remove_sender_listener(self, listener_topic, listener_name))
+    fn remove_sender_listener(
+        &mut self,
+        listener_topic: &str,
+        listener_name: &str,
+        listener_addr: &str,
+    ) -> DbResult<()> {
+        map_db(Redis::remove_sender_listener(
+            self,
+            listener_topic,
+            listener_name,
+            listener_addr,
+        ))
     }
 
     fn get_addresses_of_topic(&mut self, without_cache: bool, topic: &str) -> DbResult<Vec<String>> {
@@ -727,5 +779,77 @@ mod tests {
         assert!(!shutdown);
         assert_eq!(decoded.number_mess, 1);
         assert_eq!(decoded.listener_topic_key, 10);
+    }
+
+    #[test]
+    fn redis_glob_escape_escapes_metacharacters() {
+        assert_eq!(redis_glob_escape("plain_name-1"), "plain_name-1");
+        assert_eq!(redis_glob_escape(r"a*b?c[d]e\f"), r"a\*b\?c\[d\]e\\f");
+    }
+
+    #[test]
+    #[ignore]
+    fn redis_remove_sender_listener_and_clear_stored_messages_via_real_redis() {
+        let redis_url =
+            std::env::var("LINER_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        );
+        let sender_name = format!("it_r*?[1]_{suffix}");
+        let sender_topic = format!("it_t*?[1]_{suffix}");
+        let other_name = format!("it_rXY1_{suffix}");
+        let other_topic = format!("it_tXY1_{suffix}");
+
+        let mut s1 = Redis::new(&sender_name, &redis_url).expect("redis connect s1");
+        s1.set_source_topic(&sender_topic);
+        s1.set_source_localhost("127.0.0.1:0");
+
+        let mut s2 = Redis::new(&other_name, &redis_url).expect("redis connect s2");
+        s2.set_source_topic(&other_topic);
+        s2.set_source_localhost("127.0.0.1:0");
+
+        // 1) remove_sender_listener: unnamed rows removed only for matching peer addr;
+        //    empty listener_addr removes named rows only.
+        s1.save_listener_for_sender("127.0.0.1:1", "news", "").unwrap();
+        s1.save_listener_for_sender("127.0.0.1:2", "news", "").unwrap();
+        s1.save_listener_for_sender("127.0.0.1:3", "news", "peer2").unwrap();
+
+        s1.remove_sender_listener("news", "peer1", "127.0.0.1:1").unwrap();
+        let mut left = s1.get_listeners_of_sender().unwrap();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                ("127.0.0.1:2".to_string(), "news".to_string()),
+                ("127.0.0.1:3".to_string(), "news".to_string()),
+            ]
+        );
+
+        s1.remove_sender_listener("news", "peer2", "").unwrap();
+        let left2 = s1.get_listeners_of_sender().unwrap();
+        assert_eq!(left2, vec![("127.0.0.1:2".to_string(), "news".to_string())]);
+
+        // 2) clear_stored_messages: escapes glob metacharacters and does not touch s2's queue.
+        let pool = Arc::new(Mutex::new(Mempool::new()));
+        let ck1 = s1.get_connection_key_for_sender("peer_a").unwrap();
+        let ck2 = s2.get_connection_key_for_sender("peer_a").unwrap();
+        let m1 = Message::new(pool.clone(), ck1, 1, 1, b"one", true).unwrap();
+        let m2 = Message::new(pool.clone(), ck2, 1, 1, b"two", true).unwrap();
+        s1.save_messages_from_sender(&pool, ck1, vec![m1]).unwrap();
+        s2.save_messages_from_sender(&pool, ck2, vec![m2]).unwrap();
+
+        s1.clear_stored_messages().unwrap();
+
+        assert_eq!(s1.count_pending_messages(ck1).unwrap(), 0);
+        assert_eq!(s2.count_pending_messages(ck2).unwrap(), 1);
+
+        // Cleanup created test keys.
+        s2.clear_stored_messages().unwrap();
+        let conn_key1 = format!("lnr_connection:{sender_name}:{sender_topic}:peer_a:key");
+        let conn_key2 = format!("lnr_connection:{other_name}:{other_topic}:peer_a:key");
+        let db = s1.get_dbconn().unwrap();
+        let _: () = db.del(&[conn_key1, conn_key2]).unwrap();
     }
 }

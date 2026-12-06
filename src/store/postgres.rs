@@ -72,7 +72,9 @@ CREATE TABLE IF NOT EXISTS sender_listener (
 
 CREATE TABLE IF NOT EXISTS conn_key_map (
     composite TEXT PRIMARY KEY,
-    connection_key INTEGER NOT NULL UNIQUE
+    connection_key INTEGER NOT NULL UNIQUE,
+    sender_name TEXT NOT NULL DEFAULT '',
+    source_topic TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS topic_key (
@@ -124,9 +126,15 @@ pub struct Postgres {
 #[cfg(test)]
 fn ensure_schema_inner(client: &mut Client) -> DbResult<()> {
     map_pg(client.batch_execute(SCHEMA))?;
-    let _ = client.batch_execute(
+    map_pg(client.batch_execute(
         "ALTER TABLE sender_listener ADD COLUMN IF NOT EXISTS client_name TEXT NOT NULL DEFAULT ''",
-    );
+    ))?;
+    map_pg(client.batch_execute(
+        "ALTER TABLE conn_key_map ADD COLUMN IF NOT EXISTS sender_name TEXT NOT NULL DEFAULT ''",
+    ))?;
+    map_pg(client.batch_execute(
+        "ALTER TABLE conn_key_map ADD COLUMN IF NOT EXISTS source_topic TEXT NOT NULL DEFAULT ''",
+    ))?;
     Ok(())
 }
 
@@ -139,9 +147,15 @@ impl Postgres {
         map_pg(client.batch_execute(SCHEMA))?;
         // SET does not accept bind parameters ($1) in PostgreSQL.
         map_pg(client.batch_execute(&format!("SET lock_timeout = '{LOCK_TIMEOUT}'")))?;
-        let _ = client.batch_execute(
+        map_pg(client.batch_execute(
             "ALTER TABLE sender_listener ADD COLUMN IF NOT EXISTS client_name TEXT NOT NULL DEFAULT ''",
-        );
+        ))?;
+        map_pg(client.batch_execute(
+            "ALTER TABLE conn_key_map ADD COLUMN IF NOT EXISTS sender_name TEXT NOT NULL DEFAULT ''",
+        ))?;
+        map_pg(client.batch_execute(
+            "ALTER TABLE conn_key_map ADD COLUMN IF NOT EXISTS source_topic TEXT NOT NULL DEFAULT ''",
+        ))?;
         map_pg(client.batch_execute(MIGRATE_SENDER_LISTENER_PK))?;
 
         Ok(Postgres {
@@ -239,9 +253,12 @@ impl Postgres {
                     connection_composite(&self.unique_name, &self.source_topic, &e.client_name);
                 let conn_key = FIRST_ISOLATED_CONNECTION_KEY;
                 map_pg(tx.execute(
-                    "INSERT INTO conn_key_map (composite, connection_key) VALUES ($1, $2)
-                     ON CONFLICT (composite) DO UPDATE SET connection_key = EXCLUDED.connection_key",
-                    &[&composite, &conn_key],
+                    "INSERT INTO conn_key_map (composite, connection_key, sender_name, source_topic) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (composite) DO UPDATE SET
+                        connection_key = EXCLUDED.connection_key,
+                        sender_name = EXCLUDED.sender_name,
+                        source_topic = EXCLUDED.source_topic",
+                    &[&composite, &conn_key, &self.unique_name, &self.source_topic],
                 ))?;
                 map_pg(tx.execute(
                     "INSERT INTO conn_sender (connection_key, sender_topic) VALUES ($1, $2)
@@ -317,24 +334,46 @@ impl Store for Postgres {
     fn clear_stored_messages(&mut self) -> DbResult<()> {
         let sk = sender_key(&self.unique_name, &self.source_topic);
         let rows = map_pg(self.client.query(
-            "SELECT addr, listener_topic FROM sender_listener WHERE sender_key = $1",
+            "SELECT addr, listener_topic, client_name FROM sender_listener WHERE sender_key = $1",
             &[&sk],
         ))?;
+        let mut connection_keys: Vec<i32> = Vec::new();
+        // Direct lookup by (sender_name, source_topic) covers all keys created on the
+        // current schema, including orphans after kill -9, without ':' prefix ambiguity.
+        let direct_rows = map_pg(self.client.query(
+            "SELECT connection_key FROM conn_key_map WHERE sender_name = $1 AND source_topic = $2",
+            &[&self.unique_name, &self.source_topic],
+        ))?;
+        for row in direct_rows {
+            connection_keys.push(map_pg(row.try_get(0))?);
+        }
+        // Fallback for rows created before conn_key_map stored sender_name/source_topic.
         for row in rows {
             let addr: String = map_pg(row.try_get(0))?;
             let listener_topic: String = map_pg(row.try_get(1))?;
-            if let Ok(listener_name) = self.get_listener_unique_name(&listener_topic, &addr) {
-                if let Ok(connection_key) = self.get_connection_key_for_sender(&listener_name) {
-                    map_pg(self.client.execute(
-                        "DELETE FROM conn_messages WHERE connection_key = $1",
-                        &[&connection_key],
-                    ))?;
-                    map_pg(self.client.execute(
-                        "DELETE FROM conn_mess_number WHERE connection_key = $1",
-                        &[&connection_key],
-                    ))?;
+            let client_name: String = map_pg(row.try_get(2))?;
+            let listener_name = if !client_name.is_empty() {
+                Some(client_name)
+            } else {
+                self.get_listener_unique_name(&listener_topic, &addr).ok()
+            };
+            if let Some(listener_name) = listener_name {
+                if let Ok(Some(connection_key)) = self.find_connection_key_for_sender(&listener_name) {
+                    connection_keys.push(connection_key);
                 }
             }
+        }
+        connection_keys.sort_unstable();
+        connection_keys.dedup();
+        for connection_key in connection_keys {
+            map_pg(self.client.execute(
+                "DELETE FROM conn_messages WHERE connection_key = $1",
+                &[&connection_key],
+            ))?;
+            map_pg(self.client.execute(
+                "DELETE FROM conn_mess_number WHERE connection_key = $1",
+                &[&connection_key],
+            ))?;
         }
         map_pg(
             self.client
@@ -359,11 +398,22 @@ impl Store for Postgres {
         Ok(())
     }
 
-    fn remove_sender_listener(&mut self, listener_topic: &str, listener_name: &str) -> DbResult<()> {
+    fn remove_sender_listener(
+        &mut self,
+        listener_topic: &str,
+        listener_name: &str,
+        listener_addr: &str,
+    ) -> DbResult<()> {
         let sk = sender_key(&self.unique_name, &self.source_topic);
         map_pg(self.client.execute(
-            "DELETE FROM sender_listener WHERE sender_key = $1 AND listener_topic = $2 AND client_name = $3",
-            &[&sk, &listener_topic, &listener_name],
+            "DELETE FROM sender_listener
+             WHERE sender_key = $1
+               AND listener_topic = $2
+               AND (
+                 client_name = $3
+                 OR (client_name = '' AND $4 != '' AND addr = $4)
+               )",
+            &[&sk, &listener_topic, &listener_name, &listener_addr],
         ))?;
         Ok(())
     }
@@ -460,8 +510,8 @@ impl Store for Postgres {
         }
         let id = self.next_connection_id()?;
         map_pg(self.client.execute(
-            "INSERT INTO conn_key_map (composite, connection_key) VALUES ($1, $2)",
-            &[&composite, &id],
+            "INSERT INTO conn_key_map (composite, connection_key, sender_name, source_topic) VALUES ($1, $2, $3, $4)",
+            &[&composite, &id, &self.unique_name, &self.source_topic],
         ))?;
         Ok(id)
     }
@@ -571,25 +621,17 @@ impl Store for Postgres {
         connection_key: i32,
     ) -> DbResult<Vec<Message>> {
         let rows = map_pg(self.client.query(
-            "SELECT id, payload FROM conn_messages WHERE connection_key = $1 ORDER BY id ASC",
+            "WITH deleted AS (
+                 DELETE FROM conn_messages
+                 WHERE connection_key = $1
+                 RETURNING id, payload
+             )
+             SELECT payload FROM deleted ORDER BY id ASC",
             &[&connection_key],
         ))?;
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let pairs: Vec<(i64, Vec<u8>)> = rows
-            .into_iter()
-            .map(|row| Ok((map_pg(row.try_get(0))?, map_pg(row.try_get(1))?)))
-            .collect::<DbResult<_>>()?;
-        let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
-        let mut tx = map_pg(self.client.transaction())?;
-        for id in &ids {
-            map_pg(tx.execute("DELETE FROM conn_messages WHERE id = $1", &[&id]))?;
-        }
-        map_pg(tx.commit())?;
-
         let mut out = Vec::new();
-        for (_, b) in pairs {
+        for row in rows {
+            let b: Vec<u8> = map_pg(row.try_get(0))?;
             let mut is_shutdown = false;
             if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
                 out.push(mess);
@@ -822,5 +864,57 @@ mod tests {
         db.regist_topic("t").unwrap();
         let addrs = db.get_addresses_of_topic(true, "t").unwrap();
         assert_eq!(addrs.len(), 1);
+    }
+
+    #[test]
+    fn postgres_remove_sender_listener_drops_unnamed_only_for_peer_addr() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        let mut db = fresh_db("me", &url);
+        db.set_source_topic("me");
+        db.save_listener_for_sender("127.0.0.1:1", "news", "").unwrap();
+        db.save_listener_for_sender("127.0.0.1:2", "news", "").unwrap();
+        db.save_listener_for_sender("127.0.0.1:3", "news", "peer2").unwrap();
+
+        db.remove_sender_listener("news", "peer1", "127.0.0.1:1").unwrap();
+        let mut left = db.get_listeners_of_sender().unwrap();
+        left.sort();
+        assert_eq!(
+            left,
+            vec![
+                ("127.0.0.1:2".to_string(), "news".to_string()),
+                ("127.0.0.1:3".to_string(), "news".to_string()),
+            ]
+        );
+
+        // Empty listener_addr (older peer) deletes named rows only and preserves unnamed rows.
+        db.remove_sender_listener("news", "peer2", "").unwrap();
+        let left2 = db.get_listeners_of_sender().unwrap();
+        assert_eq!(left2, vec![("127.0.0.1:2".to_string(), "news".to_string())]);
+    }
+
+    #[test]
+    fn postgres_clear_stored_messages_does_not_cross_colon_prefix() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        test_reset_tables_inner(&url);
+        let pool = Arc::new(Mutex::new(Mempool::new()));
+
+        let mut s1 = Postgres::new("a", &url).unwrap();
+        s1.set_source_topic("b");
+        let mut s2 = Postgres::new("a:b", &url).unwrap();
+        s2.set_source_topic("c");
+
+        let ck1 = s1.get_connection_key_for_sender("peer").unwrap();
+        let ck2 = s2.get_connection_key_for_sender("peer").unwrap();
+        let m1 = Message::new(pool.clone(), ck1, 1, 1, b"one", true).unwrap();
+        let m2 = Message::new(pool.clone(), ck2, 1, 1, b"two", true).unwrap();
+        s1.save_messages_from_sender(&pool, ck1, vec![m1]).unwrap();
+        s2.save_messages_from_sender(&pool, ck2, vec![m2]).unwrap();
+
+        s1.clear_stored_messages().unwrap();
+
+        assert_eq!(s1.count_pending_messages(ck1).unwrap(), 0);
+        assert_eq!(s2.count_pending_messages(ck2).unwrap(), 1);
     }
 }

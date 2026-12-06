@@ -117,7 +117,9 @@ impl Sqlite {
 
             CREATE TABLE IF NOT EXISTS conn_key_map (
                 composite TEXT PRIMARY KEY,
-                connection_key INTEGER NOT NULL UNIQUE
+                connection_key INTEGER NOT NULL UNIQUE,
+                sender_name TEXT NOT NULL DEFAULT '',
+                source_topic TEXT NOT NULL DEFAULT ''
             );
 
             CREATE TABLE IF NOT EXISTS topic_key (
@@ -146,10 +148,59 @@ impl Sqlite {
         )
         .map_err(|e| DbError::new(e.to_string()))?;
 
-        let _ = conn.execute(
-            "ALTER TABLE sender_listener ADD COLUMN client_name TEXT NOT NULL DEFAULT ''",
-            [],
-        );
+        fn table_has_column(conn: &Connection, table: &str, column: &str) -> DbResult<bool> {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .map_err(|e| DbError::new(e.to_string()))?;
+            let cols = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(|e| DbError::new(e.to_string()))?;
+            for col in cols {
+                if col.map_err(|e| DbError::new(e.to_string()))? == column {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        fn add_column_if_missing(
+            conn: &Connection,
+            table: &str,
+            column: &str,
+            col_def: &str,
+        ) -> DbResult<()> {
+            if table_has_column(conn, table, column)? {
+                return Ok(());
+            }
+            let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {col_def}");
+            match conn.execute(&sql, []) {
+                Ok(_) => Ok(()),
+                Err(err) => {
+                    if table_has_column(conn, table, column)? {
+                        Ok(())
+                    } else {
+                        Err(DbError::new(err.to_string()))
+                    }
+                }
+            }
+        }
+        add_column_if_missing(
+            &conn,
+            "sender_listener",
+            "client_name",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "conn_key_map",
+            "sender_name",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        add_column_if_missing(
+            &conn,
+            "conn_key_map",
+            "source_topic",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
         migrate_sender_listener_pk(&conn)?;
 
         Ok(Sqlite {
@@ -252,8 +303,8 @@ impl Sqlite {
                 let composite =
                     connection_composite(&self.unique_name, &self.source_topic, &e.client_name);
                 map_sql(tx.execute(
-                    "INSERT OR REPLACE INTO conn_key_map (composite, connection_key) VALUES (?1, ?2)",
-                    params![composite, FIRST_ISOLATED_CONNECTION_KEY],
+                    "INSERT OR REPLACE INTO conn_key_map (composite, connection_key, sender_name, source_topic) VALUES (?1, ?2, ?3, ?4)",
+                    params![composite, FIRST_ISOLATED_CONNECTION_KEY, self.unique_name, self.source_topic],
                 ))?;
                 map_sql(tx.execute(
                     "INSERT OR REPLACE INTO conn_sender (connection_key, sender_topic) VALUES (?1, ?2)",
@@ -325,12 +376,16 @@ impl Store for Sqlite {
 
     fn clear_stored_messages(&mut self) -> DbResult<()> {
         let sk = sender_key(&self.unique_name, &self.source_topic);
-        let listeners: Vec<(String, String)> = {
+        let listeners: Vec<(String, String, String)> = {
             let mut stmt = map_sql(self.conn.prepare(
-                "SELECT addr, listener_topic FROM sender_listener WHERE sender_key = ?1",
+                "SELECT addr, listener_topic, client_name FROM sender_listener WHERE sender_key = ?1",
             ))?;
             let rows = map_sql(stmt.query_map(params![sk.as_str()], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             }))?;
             let mut v = Vec::new();
             for row in rows {
@@ -338,19 +393,45 @@ impl Store for Sqlite {
             }
             v
         };
-        for (addr, listener_topic) in listeners {
-            if let Ok(listener_name) = self.get_listener_unique_name(&listener_topic, &addr) {
-                if let Ok(connection_key) = self.get_connection_key_for_sender(&listener_name) {
-                    map_sql(self.conn.execute(
-                        "DELETE FROM conn_messages WHERE connection_key = ?1",
-                        params![connection_key],
-                    ))?;
-                    map_sql(self.conn.execute(
-                        "DELETE FROM conn_mess_number WHERE connection_key = ?1",
-                        params![connection_key],
-                    ))?;
+        let mut connection_keys: Vec<i32> = Vec::new();
+        // Direct lookup by (sender_name, source_topic) covers all keys created on the
+        // current schema, including orphans after kill -9, without ':' prefix ambiguity.
+        {
+            let mut stmt = map_sql(self.conn.prepare(
+                "SELECT connection_key FROM conn_key_map WHERE sender_name = ?1 AND source_topic = ?2",
+            ))?;
+            let rows = map_sql(stmt.query_map(
+                params![self.unique_name.as_str(), self.source_topic.as_str()],
+                |r| r.get::<_, i32>(0),
+            ))?;
+            for row in rows {
+                connection_keys.push(map_sql(row)?);
+            }
+        }
+        // Fallback for rows created before conn_key_map stored sender_name/source_topic.
+        for (addr, listener_topic, client_name) in listeners {
+            let listener_name = if !client_name.is_empty() {
+                Some(client_name)
+            } else {
+                self.get_listener_unique_name(&listener_topic, &addr).ok()
+            };
+            if let Some(listener_name) = listener_name {
+                if let Ok(Some(connection_key)) = self.find_connection_key_for_sender(&listener_name) {
+                    connection_keys.push(connection_key);
                 }
             }
+        }
+        connection_keys.sort_unstable();
+        connection_keys.dedup();
+        for connection_key in connection_keys {
+            map_sql(self.conn.execute(
+                "DELETE FROM conn_messages WHERE connection_key = ?1",
+                params![connection_key],
+            ))?;
+            map_sql(self.conn.execute(
+                "DELETE FROM conn_mess_number WHERE connection_key = ?1",
+                params![connection_key],
+            ))?;
         }
         map_sql(
             self.conn
@@ -373,11 +454,22 @@ impl Store for Sqlite {
         Ok(())
     }
 
-    fn remove_sender_listener(&mut self, listener_topic: &str, listener_name: &str) -> DbResult<()> {
+    fn remove_sender_listener(
+        &mut self,
+        listener_topic: &str,
+        listener_name: &str,
+        listener_addr: &str,
+    ) -> DbResult<()> {
         let sk = sender_key(&self.unique_name, &self.source_topic);
         map_sql(self.conn.execute(
-            "DELETE FROM sender_listener WHERE sender_key = ?1 AND listener_topic = ?2 AND client_name = ?3",
-            params![sk, listener_topic, listener_name],
+            "DELETE FROM sender_listener
+             WHERE sender_key = ?1
+               AND listener_topic = ?2
+               AND (
+                 client_name = ?3
+                 OR (client_name = '' AND ?4 != '' AND addr = ?4)
+               )",
+            params![sk, listener_topic, listener_name, listener_addr],
         ))?;
         Ok(())
     }
@@ -486,8 +578,8 @@ impl Store for Sqlite {
         }
         let id = self.next_connection_id()?;
         map_sql(self.conn.execute(
-            "INSERT INTO conn_key_map (composite, connection_key) VALUES (?1, ?2)",
-            params![composite, id],
+            "INSERT INTO conn_key_map (composite, connection_key, sender_name, source_topic) VALUES (?1, ?2, ?3, ?4)",
+            params![composite, id, self.unique_name, self.source_topic],
         ))?;
         Ok(id)
     }
@@ -601,8 +693,14 @@ impl Store for Sqlite {
         mempool: &Arc<Mutex<Mempool>>,
         connection_key: i32,
     ) -> DbResult<Vec<Message>> {
+        // BEGIN IMMEDIATE acquires the write lock up front so WAL busy_timeout applies
+        // instead of failing immediately on a DEFERRED read->write upgrade.
+        let tx = map_sql(
+            self.conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
+        )?;
         let pairs: Vec<(i64, Vec<u8>)> = {
-            let mut stmt = map_sql(self.conn.prepare(
+            let mut stmt = map_sql(tx.prepare(
                 "SELECT id, payload FROM conn_messages WHERE connection_key = ?1 ORDER BY id ASC",
             ))?;
             let rows = map_sql(stmt.query_map(params![connection_key], |r| {
@@ -617,11 +715,11 @@ impl Store for Sqlite {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
-        let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
-        let tx = map_sql(self.conn.transaction())?;
-        for id in &ids {
-            map_sql(tx.execute("DELETE FROM conn_messages WHERE id = ?1", params![id]))?;
-        }
+        let max_id = pairs.last().unwrap().0;
+        map_sql(tx.execute(
+            "DELETE FROM conn_messages WHERE connection_key = ?1 AND id <= ?2",
+            params![connection_key, max_id],
+        ))?;
         map_sql(tx.commit())?;
 
         let mut out = Vec::new();
@@ -900,13 +998,173 @@ mod tests {
         db.save_listener_for_sender("127.0.0.1:1", "news", "peer1").unwrap();
         db.save_listener_for_sender("127.0.0.1:2", "news", "peer2").unwrap();
         db.save_listener_for_sender("127.0.0.1:3", "other", "peer1").unwrap();
-        db.remove_sender_listener("news", "peer1").unwrap();
+        db.remove_sender_listener("news", "peer1", "127.0.0.1:1").unwrap();
         let mut left = db.get_listeners_of_sender().unwrap();
         left.sort();
         assert_eq!(left, vec![
             ("127.0.0.1:2".to_string(), "news".to_string()),
             ("127.0.0.1:3".to_string(), "other".to_string()),
         ]);
+    }
+
+    #[test]
+    fn sqlite_remove_sender_listener_drops_empty_client_name_rows_only_for_peer_addr() {
+        let mut db = Sqlite::new("me", ":memory:").unwrap();
+        db.set_source_topic("me");
+        // Catalog row for peer1 is already gone by the time unsubscribed is processed.
+        db.save_listener_for_sender("127.0.0.1:1", "news", "").unwrap();
+        db.save_listener_for_sender("127.0.0.1:2", "news", "").unwrap();
+        db.remove_sender_listener("news", "peer1", "127.0.0.1:1").unwrap();
+        let left = db.get_listeners_of_sender().unwrap();
+        assert_eq!(left, vec![("127.0.0.1:2".to_string(), "news".to_string())]);
+    }
+
+    #[test]
+    fn sqlite_remove_sender_listener_empty_addr_keeps_unnamed_rows() {
+        let mut db = Sqlite::new("me", ":memory:").unwrap();
+        db.set_source_topic("me");
+        db.save_listener_for_sender("127.0.0.1:1", "news", "peer1").unwrap();
+        db.save_listener_for_sender("127.0.0.1:2", "news", "").unwrap();
+        db.remove_sender_listener("news", "peer1", "").unwrap();
+        let left = db.get_listeners_of_sender().unwrap();
+        assert_eq!(left, vec![("127.0.0.1:2".to_string(), "news".to_string())]);
+    }
+
+    #[test]
+    fn sqlite_clear_stored_messages_does_not_cross_colon_prefix() {
+        let path = std::env::temp_dir().join(format!(
+            "liner_clear_colon_{}_{}.sqlite",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let path_str = path.to_str().unwrap();
+        let mp = Arc::new(Mutex::new(Mempool::new()));
+
+        let mut s1 = Sqlite::new("a", path_str).unwrap();
+        s1.set_source_topic("b");
+        let mut s2 = Sqlite::new("a:b", path_str).unwrap();
+        s2.set_source_topic("c");
+
+        let ck1 = s1.get_connection_key_for_sender("peer").unwrap();
+        let ck2 = s2.get_connection_key_for_sender("peer").unwrap();
+        let m1 = Message::new(mp.clone(), ck1, 1, 1, b"one", true).unwrap();
+        let m2 = Message::new(mp.clone(), ck2, 1, 1, b"two", true).unwrap();
+        s1.save_messages_from_sender(&mp, ck1, vec![m1]).unwrap();
+        s2.save_messages_from_sender(&mp, ck2, vec![m2]).unwrap();
+
+        s1.clear_stored_messages().unwrap();
+
+        assert_eq!(s1.count_pending_messages(ck1).unwrap(), 0);
+        assert_eq!(s2.count_pending_messages(ck2).unwrap(), 1);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path_str}-wal"));
+        let _ = std::fs::remove_file(format!("{path_str}-shm"));
+    }
+
+    #[test]
+    fn sqlite_load_messages_for_sender_handles_concurrent_wal_write() {
+        let path = std::env::temp_dir().join(format!(
+            "liner_load_wal_{}_{}.sqlite",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let path_str = path.to_str().unwrap().to_string();
+        let mp = Arc::new(Mutex::new(Mempool::new()));
+
+        let mut writer = Sqlite::new("s", &path_str).unwrap();
+        writer.set_source_topic("s");
+        let ck = writer.get_connection_key_for_sender("p").unwrap();
+        let batch: Vec<Message> = (1..=5u64)
+            .map(|n| Message::new(mp.clone(), ck, 1, n, b"payload", true).unwrap())
+            .collect();
+        writer.save_messages_from_sender(&mp, ck, batch).unwrap();
+
+        // Hold an active WAL write transaction on another connection before calling
+        // load_messages_for_sender: a DEFERRED transaction fails immediately with
+        // SQLITE_BUSY on read->write upgrade, whereas BEGIN IMMEDIATE waits via busy_timeout.
+        let (tx_locked, rx_locked) = std::sync::mpsc::channel();
+        let path_bg = path_str.clone();
+        let h = std::thread::spawn(move || {
+            let conn = Connection::open(&path_bg).unwrap();
+            conn.busy_timeout(std::time::Duration::from_millis(5000)).unwrap();
+            conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO conn_mess_number (connection_key, v) VALUES (?1, ?2)",
+                params![ck + 100, 1i64],
+            )
+            .unwrap();
+            tx_locked.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            conn.execute_batch("COMMIT;").unwrap();
+        });
+
+        rx_locked.recv().unwrap();
+        let loaded = writer.load_messages_for_sender(&mp, ck).unwrap();
+        h.join().unwrap();
+
+        let nums: Vec<u64> = loaded.iter().map(|m| m.number_mess).collect();
+        assert_eq!(nums, vec![1, 2, 3, 4, 5]);
+        assert_eq!(writer.count_pending_messages(ck).unwrap(), 0);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path_str}-wal"));
+        let _ = std::fs::remove_file(format!("{path_str}-shm"));
+    }
+
+    #[test]
+    fn sqlite_migrates_old_conn_key_map_without_reallocating() {
+        let path = std::env::temp_dir().join(format!(
+            "liner_ckm_mig_{}_{}.sqlite",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let path_str = path.to_str().unwrap().to_string();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE conn_key_map (
+                     composite TEXT PRIMARY KEY,
+                     connection_key INTEGER NOT NULL UNIQUE
+                 );
+                 INSERT INTO conn_key_map (composite, connection_key) VALUES ('me:me:peer1', 42);",
+            )
+            .unwrap();
+        }
+        let mut db = Sqlite::new("me", &path_str).unwrap();
+        db.set_source_topic("me");
+        assert_eq!(db.find_connection_key_for_sender("peer1").unwrap(), Some(42));
+        assert_eq!(db.get_connection_key_for_sender("peer1").unwrap(), 42);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path_str}-wal"));
+        let _ = std::fs::remove_file(format!("{path_str}-shm"));
+    }
+
+    #[test]
+    fn sqlite_clear_stored_messages_cleans_orphans_without_allocating_keys() {
+        let mut db = Sqlite::new("me", ":memory:").unwrap();
+        db.set_source_topic("me");
+        let mp = Arc::new(Mutex::new(Mempool::new()));
+
+        // Orphaned connection key in conn_key_map (no sender_listener / topic_addr entry).
+        let orphan_ck = db.get_connection_key_for_sender("gone_peer").unwrap();
+        let msg = Message::new(mp.clone(), orphan_ck, 1, 1, b"orphan", true).unwrap();
+        db.save_messages_from_sender(&mp, orphan_ck, vec![msg]).unwrap();
+        assert!(db.set_last_mess_number_from_listener(orphan_ck, 0, 1).unwrap());
+
+        // Route whose peer has never had a connection_key allocated.
+        db.save_listener_for_sender("127.0.0.1:9", "news", "fresh_peer").unwrap();
+
+        db.clear_stored_messages().unwrap();
+
+        assert_eq!(db.count_pending_messages(orphan_ck).unwrap(), 0);
+        assert_eq!(db.get_last_mess_number_for_sender(orphan_ck).unwrap(), 0);
+        assert!(db.get_listeners_of_sender().unwrap().is_empty());
+        assert_eq!(
+            db.find_connection_key_for_sender("fresh_peer").unwrap(),
+            None,
+            "clear_stored_messages must not allocate a new connection_key"
+        );
     }
 
     #[test]

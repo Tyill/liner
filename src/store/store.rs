@@ -60,8 +60,14 @@ pub trait Store: Send {
         listener_topic: &str,
         listener_name: &str,
     ) -> DbResult<()>;
-    /// Drop the route to one listener (`listener_name`) on `listener_topic`; other subscribers keep theirs.
-    fn remove_sender_listener(&mut self, listener_topic: &str, listener_name: &str) -> DbResult<()>;
+    /// Drop the route to one listener (`listener_name`, optional `listener_addr` for legacy empty-name rows)
+    /// on `listener_topic`; other subscribers keep theirs.
+    fn remove_sender_listener(
+        &mut self,
+        listener_topic: &str,
+        listener_name: &str,
+        listener_addr: &str,
+    ) -> DbResult<()>;
     fn get_listeners_of_sender(&mut self) -> DbResult<Vec<(String, String)>>;
     fn get_addresses_of_topic(&mut self, without_cache: bool, topic: &str) -> DbResult<Vec<String>>;
     fn get_listener_unique_name(&mut self, topic: &str, address: &str) -> DbResult<String>;

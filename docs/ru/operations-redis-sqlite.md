@@ -37,15 +37,15 @@
 
 | Бэкенд | Эффект |
 |--------|--------|
-| **Redis** | Читает **`lnr_sender:{unique}:{source_topic}:listener`**. Для каждой пары `(addr, listener_topic)` находит **`connection_key`**, затем **`DEL lnr_connection:{id}:messages`** и **`DEL lnr_connection:{id}:mess_number`**. В конце **`DEL`** hash **`lnr_sender:…:listener`**. |
-| **SQLite** | Тот же поток через **`sender_listener`** → **`connection_key`** → **`DELETE FROM conn_messages`** и **`DELETE FROM conn_mess_number`** для этих ключей, затем **`DELETE FROM sender_listener`** для этого **`sender_key`**. |
+| **Redis** | Читает **`lnr_sender:{unique}:{source_topic}:listener`** и **`SCAN MATCH lnr_connection:{unique}:{source_topic}:*:key`** (включая осиротевшие ключи после краша). Для каждого найденного **`connection_key`** выполняет **`DEL lnr_connection:{id}:messages`** и **`DEL lnr_connection:{id}:mess_number`**. В конце **`DEL`** hash **`lnr_sender:…:listener`**. |
+| **SQLite / PostgreSQL** | Собирает **`connection_key`** из **`conn_key_map`** для этой пары `(unique_name, source_topic)` (покрывая осиротевшие ключи новой схемы, плюс fallback по **`sender_listener`** для строк до миграции и ручного seeding), выполняет **`DELETE FROM conn_messages`** и **`DELETE FROM conn_mess_number`** для этих ключей, затем **`DELETE FROM sender_listener`** для этого **`sender_key`**. |
 
 **Не удаляет:**
 
-- **Redis:** `lnr_connection:{composite}:key`, `lnr_connection:{id}:sender`, `lnr_topic:*:addr`, `lnr_topic:*:key`, `lnr_unique_key`, `lnr_sender:*` других клиентов или очереди для **ключей соединения**, недостижимых из списка listener’ов этого sender’а (например после ручного редактирования ключей).
-- **SQLite:** строки в **`conn_key_map`**, **`conn_sender`**, **`topic_key`**, **`topic_addr`** или **`seq`**.
+- **Redis:** `lnr_connection:{composite}:key`, `lnr_connection:{id}:sender`, `lnr_topic:*:addr`, `lnr_topic:*:key`, `lnr_unique_key`, а также `lnr_sender:*` и очереди других клиентов.
+- **SQLite / PostgreSQL:** строки в **`conn_key_map`**, **`conn_sender`**, **`topic_key`**, **`topic_addr`** или **`seq`**.
 
-То есть **`clear_stored_messages`** — **не** полное «стереть всё состояние liner с сервера»; очищаются **персистентные очереди сообщений и последние номера ack**, привязанные к сохранённому набору listener’ов этого sender’а, плюс эта карта listener’ов.
+То есть **`clear_stored_messages`** — **не** полное «стереть всё состояние liner с сервера»; очищаются **персистентные очереди сообщений и последние номера ack** этой идентичности sender’а (включая осиротевшие ключи), плюс его карта listener’ов.
 
 ---
 

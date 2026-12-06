@@ -1174,7 +1174,8 @@ fn emit_internal_event(
     is_run: bool,
     unique_name: &str,
     source_topic: &str,
-    bound_listen_addr: Option<&str>,
+    // Must be the published (advertised) listen address stored in topic_addr / sender_listener.
+    published_listen_addr: Option<&str>,
     address_topic: &mut HashMap<String, Vec<String>>,
     db: &Arc<Mutex<dyn Store>>,
     sender: &mut Sender,
@@ -1190,8 +1191,8 @@ fn emit_internal_event(
         "client": unique_name,
         "topic": topic_field,
     });
-    if event == "client_connected" {
-        let addr = bound_listen_addr.unwrap_or("");
+    if matches!(event, "client_connected" | "unsubscribed") {
+        let addr = published_listen_addr.unwrap_or("");
         value["addr"] = serde_json::Value::String(addr.to_string());
     }
     let Ok(bytes) = serde_json::to_vec(&value) else {
@@ -1282,6 +1283,10 @@ fn apply_internal_channel_event(client: &mut ClientRepr, data: &[u8]) {
         .get("client")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let peer_addr = value
+        .get("addr")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let related = is_related_topic(topic, &client.related_topics);
     if !topic.is_empty() && topic != INTERNAL_CHANNEL_TOPIC {
         let _ = refresh_address_topic_cache(
@@ -1295,7 +1300,7 @@ fn apply_internal_channel_event(client: &mut ClientRepr, data: &[u8]) {
                 .db
                 .lock()
                 .unwrap()
-                .remove_sender_listener(topic, peer);
+                .remove_sender_listener(topic, peer, peer_addr);
             // Remaining subscribers are saved again on the next send to the topic.
             if let Some(sender) = client.sender.as_mut() {
                 sender.forget_routes_of_topic(topic);
@@ -2079,6 +2084,57 @@ mod tests {
         assert!(client.run(recv_noop, UData::null()));
         apply_internal_channel_event(&mut *client, b"not-json");
         apply_internal_channel_event(&mut *client, br#"{"topic":"x"}"#);
+        drop(client);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn apply_internal_channel_event_unsubscribed_passes_peer_addr_to_store() {
+        let _run_lock = client_run_test_lock();
+        let pid = std::process::id();
+        let topic = format!("int_unsub_{pid}");
+        let mut client = Client::new_sqlite(
+            &format!("int_unsub_{pid}"),
+            &topic,
+            "127.0.0.1:0",
+            ":memory:",
+            "",
+        )
+        .expect("client");
+        assert!(client.run(recv_noop, UData::null()));
+
+        {
+            let mut db = client.db.lock().unwrap();
+            db.save_listener_for_sender("127.0.0.1:1001", "news", "").unwrap();
+            db.save_listener_for_sender("127.0.0.1:1002", "news", "").unwrap();
+            db.save_listener_for_sender("127.0.0.1:1003", "news", "peer2").unwrap();
+        }
+
+        // Event with addr removes only the matching peer's unnamed row.
+        apply_internal_channel_event(
+            &mut *client,
+            br#"{"event":"unsubscribed","client":"peer1","topic":"news","addr":"127.0.0.1:1001"}"#,
+        );
+        let after_first = client.db.lock().unwrap().get_listeners_of_sender().unwrap();
+        assert_eq!(
+            after_first,
+            vec![
+                ("127.0.0.1:1002".to_string(), "news".to_string()),
+                ("127.0.0.1:1003".to_string(), "news".to_string()),
+            ]
+        );
+
+        // Older peer event without addr removes named rows only and preserves unnamed rows.
+        apply_internal_channel_event(
+            &mut *client,
+            br#"{"event":"unsubscribed","client":"peer2","topic":"news"}"#,
+        );
+        let after_second = client.db.lock().unwrap().get_listeners_of_sender().unwrap();
+        assert_eq!(
+            after_second,
+            vec![("127.0.0.1:1002".to_string(), "news".to_string())]
+        );
+
         drop(client);
     }
 
