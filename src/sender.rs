@@ -766,6 +766,29 @@ fn update_last_mess_number(streams: &mut WriteStreamList,
     }
 }
 
+fn connect_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+    use std::io::{Error, ErrorKind};
+    use std::net::ToSocketAddrs;
+    use std::time::Instant;
+
+    if timeout.is_zero() {
+        return Err(Error::new(ErrorKind::TimedOut, "connect timeout"));
+    }
+    let deadline = Instant::now() + timeout;
+    let mut last_err: Option<Error> = None;
+    for sock_addr in addr.to_socket_addrs()? {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(last_err.unwrap_or_else(|| Error::new(ErrorKind::TimedOut, "connect timeout")));
+        }
+        match TcpStream::connect_timeout(&sock_addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "could not resolve address")))
+}
+
 fn append_streams(streams: &mut WriteStreamList, 
                   addrs: &mut Arc<Mutex<Vec<Address>>>,
                   db: &Arc<Mutex<dyn Store>>,
@@ -777,8 +800,9 @@ fn append_streams(streams: &mut WriteStreamList,
     // Take the queue so we don't hold `addrs` across connect/db (ensure_send_route also pushes here).
     let pending: Vec<Address> = std::mem::take(&mut *addrs.lock().unwrap());
     let mut addrs_lost: Vec<Address> = Vec::new();
+    let connect_timeout = Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
     for addr in pending {
-        match TcpStream::connect(&addr.address){
+        match connect_with_timeout(&addr.address, connect_timeout){
             Ok(stream)=>{
                 // Use blocking sockets for the sender side.
                 // Our bytestream writer expects blocking semantics (no WouldBlock on write/flush).
@@ -1286,10 +1310,15 @@ fn wait_streams_idle(streams: &WriteStreamList) {
 
 impl Drop for Sender {
     fn drop(&mut self) {                
-        self.is_close.store(true, Ordering::Relaxed);
+        self.is_close.store(true, Ordering::Release);
         wdelay_thread_notify(&self.delay_write_cvar);
-        if let Err(err) = self.wdelay_thread.take().unwrap().join(){
-            print_error!(&format!("wdelay_thread.join, {:?}", err));
+        if let Some(handle) = self.wdelay_thread.take() {
+            // Skip self-join if dropped from within the writer thread itself.
+            if handle.thread().id() != thread::current().id() {
+                if let Err(err) = handle.join() {
+                    print_error!(&format!("wdelay_thread.join, {:?}", err));
+                }
+            }
         }
     }
 }
@@ -1724,5 +1753,19 @@ mod tests {
         assert_eq!(ml[0].as_ref().unwrap().len(), 1, "slot 0 must not be touched by slot 1 ack");
         let nums1: Vec<u64> = ml[1].as_ref().unwrap().iter().map(|m| m.number_mess).collect();
         assert_eq!(nums1, vec![11]);
+    }
+
+    #[test]
+    fn connect_with_timeout_succeeds_and_rejects_zero_or_bad_addr() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let stream = connect_with_timeout(&addr, Duration::from_millis(500)).unwrap();
+        drop(stream);
+
+        let err_zero = connect_with_timeout(&addr, Duration::ZERO).unwrap_err();
+        assert_eq!(err_zero.kind(), std::io::ErrorKind::TimedOut);
+
+        assert!(connect_with_timeout("not-a-valid-addr", Duration::from_millis(100)).is_err());
     }
 }

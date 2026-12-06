@@ -181,6 +181,7 @@ impl Listener {
             Waker::new(poll.registry(), WAKER).map_err(|e| format!("couldn't create Waker: {}", e))?,
         );
         let internal_topic_key_stream = internal_topic_key.clone();
+        let internal_topic_key_recv = internal_topic_key.clone();
         let stream_thread = thread::spawn(move|| {
             let ctx = ReadCtx {
                 peers,
@@ -228,7 +229,7 @@ impl Listener {
             let mut prev_time: [u64; 1] = [common::current_time_ms(); 1];
             let mut buff_data: Vec<u8> = vec![0; 4086];
             let mut decomp_scratch: Vec<u8> = Vec::new();
-            while !is_close_.load(Ordering::Relaxed){
+            while !is_close_.load(Ordering::Acquire){
                 let (lock, cvar) = &*receive_thread_cvar_;
                 let mut has_new_mess = false;
                 if let Ok(mut _started) = lock.lock(){
@@ -239,8 +240,8 @@ impl Listener {
                         has_new_mess = *_started || has_pending_messages(&peers_recv);
                     }
                 }
-                if has_new_mess{
-                    do_receive_cb(&peers_recv, &listener_topic_, receive_cb, &mut buff_data, &mut decomp_scratch, &udata);
+                if has_new_mess && !is_close_.load(Ordering::Acquire){
+                    do_receive_cb(&peers_recv, &listener_topic_, &internal_topic_key_recv, &is_close_, receive_cb, &mut buff_data, &mut decomp_scratch, &udata);
                 } 
                 let ctime = common::current_time_ms();
                 if timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
@@ -310,12 +311,33 @@ fn has_pending_messages(peers: &PeerList) -> bool {
         .any(|slot| slot.state.lock().map(|s| !s.messages.is_empty()).unwrap_or(false))
 }
 
+#[inline]
+fn is_internal_message(mess: &Message, internal_topic_key: &Arc<AtomicI32>) -> bool {
+    let ik = internal_topic_key.load(Ordering::Relaxed);
+    ik >= 0 && mess.listener_topic_key == ik
+}
+
+/// Best-effort internal events do not advance the peer's ack cursor, whereas
+/// durable internal events (`at_least_once_delivery() == true`, e.g.
+/// `subscribed`/`unsubscribed`) must advance it so the sender can ack and
+/// evict them from `unacked` / persistent store.
+#[inline]
+fn advances_ack_cursor(mess: &Message, internal_topic_key: &Arc<AtomicI32>) -> bool {
+    !is_internal_message(mess, internal_topic_key) || mess.at_least_once_delivery()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn do_receive_cb(peers: &PeerList,
                  listener_topic: &Arc<Mutex<HashMap<i32, Arc<CString>>>>,
+                 internal_topic_key: &Arc<AtomicI32>,
+                 is_close: &Arc<AtomicBool>,
                  receive_cb: UCbackIntern,
                  buff_data: &mut Vec<u8>,
                  decomp_scratch: &mut Vec<u8>,
                  udata: &UData){
+    if is_close.load(Ordering::Acquire) {
+        return;
+    }
     let snapshot: Vec<Arc<PeerSlot>> = match peers.lock() {
         Ok(p) => p.clone(),
         Err(_) => {
@@ -325,6 +347,9 @@ fn do_receive_cb(peers: &PeerList,
     };
     let mut topic_cstr_cache: HashMap<i32, Arc<CString>> = HashMap::new();
     for slot in snapshot {
+        if is_close.load(Ordering::Acquire) {
+            break;
+        }
         let (mess, epoch, topic_from) = match slot.state.lock() {
             Ok(mut state) => {
                 if state.messages.is_empty() {
@@ -343,6 +368,14 @@ fn do_receive_cb(peers: &PeerList,
         };
         let mut last_mess_num = 0;
         for m in mess {
+            // Stop delivering remaining frames if a prior callback stopped or dropped
+            // the listener/client, while still freeing their mempool allocations.
+            if is_close.load(Ordering::Acquire) {
+                m.free(&slot.mempool);
+                continue;
+            }
+            let should_advance = advances_ack_cursor(&m, internal_topic_key);
+            let m_num = m.number_mess;
             // Important: don't hold the `listener_topic` lock while calling `receive_cb`:
             // callback can be slow, and we don't want to block subscribe/unsubscribe.
             if !topic_cstr_cache.contains_key(&m.listener_topic_key) {
@@ -372,8 +405,8 @@ fn do_receive_cb(peers: &PeerList,
                 // Important: always free the message, even if it won't be delivered.
                 m.free(&slot.mempool);
             }
-            if m.number_mess > last_mess_num {
-                last_mess_num = m.number_mess;
+            if should_advance && m_num > last_mess_num {
+                last_mess_num = m_num;
             }
         }
         // `topic_from` must live until after `for m in mess` (as_ptr in receive_cb).
@@ -595,13 +628,12 @@ fn read_conn(tcp: &mut TcpStream,
                         is_shutdown = true;
                         break;
                     };
-                    let ik = internal_topic_key.load(Ordering::Relaxed);
-                    let internal = ik >= 0 && mess.listener_topic_key == ik;
+                    let internal = is_internal_message(&mess, internal_topic_key);
                     // Replay filter is for application payloads. Internal subscribe/unsubscribe
                     // events must still run after a peer restarts (message numbers reset to 1)
                     // or the same peer reconnects with a new TCP session.
                     if internal || mess.number_mess > *last_mess_num {
-                        if mess.number_mess > *last_mess_num {
+                        if advances_ack_cursor(&mess, internal_topic_key) && mess.number_mess > *last_mess_num {
                             *last_mess_num = mess.number_mess;
                         }
                         mess_buff.push(mess);
@@ -815,13 +847,23 @@ impl Drop for Listener {
         if let Err(err) = self.waker.wake() {
             print_error!(&format!("unable to wake stream thread: {}", err));
         }
-        if let Err(err) = self.stream_thread.take().unwrap().join(){
-            print_error!(&format!("stream_thread.join, {:?}", err));
+        if let Some(handle) = self.stream_thread.take() {
+            // Skip self-join if dropped from within the thread itself.
+            if handle.thread().id() != thread::current().id() {
+                if let Err(err) = handle.join() {
+                    print_error!(&format!("stream_thread.join, {:?}", err));
+                }
+            }
         }
-        self.is_close.store(true, Ordering::Relaxed);
+        self.is_close.store(true, Ordering::Release);
         receive_thread_notify(&self.receive_thread_cvar);
-        if let Err(err) = self.receive_thread.take().unwrap().join(){
-            print_error!(&format!("receive_thread.join, {:?}", err));
+        if let Some(handle) = self.receive_thread.take() {
+            // Skip self-join if stopped/dropped from inside `receive_cb`.
+            if handle.thread().id() != thread::current().id() {
+                if let Err(err) = handle.join() {
+                    print_error!(&format!("receive_thread.join, {:?}", err));
+                }
+            }
         }
     }
 }
@@ -951,9 +993,13 @@ mod tests {
         udata: &UData,
     ) {
         let mut scratch = Vec::new();
+        let no_internal = Arc::new(AtomicI32::new(-1));
+        let is_close = Arc::new(AtomicBool::new(false));
         do_receive_cb(
             peers,
             listener_topic,
+            &no_internal,
+            &is_close,
             test_receive_cb,
             buff,
             &mut scratch,
@@ -1081,9 +1127,13 @@ mod tests {
                 *started = false;
                 drop(started);
 
+                let no_internal = Arc::new(AtomicI32::new(-1));
+                let is_close = Arc::new(AtomicBool::new(false));
                 do_receive_cb(
                     &peers_c,
                     &listener_topic_c,
+                    &no_internal,
+                    &is_close,
                     test_receive_cb,
                     &mut buff,
                     &mut scratch,
@@ -1426,5 +1476,207 @@ mod tests {
         drop(client);
         h.pump_until(|h| h.conns.map.is_empty());
         assert!(h.ctx.peers.lock().unwrap().is_empty(), "no slot for an unidentified peer");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn internal_channel_messages_do_not_advance_last_mess_num() {
+        use std::io::Write;
+        let mut h = Harness::new();
+        let internal_key = 99;
+        h.ctx.internal_topic_key.store(internal_key, Ordering::Relaxed);
+
+        let make_frame = |ck: i32, topic_key: i32, number: u64, at_least_once: bool| {
+            let mempool = Arc::new(Mutex::new(Mempool::new()));
+            let msg = Message::new(mempool.clone(), ck, topic_key, number, b"p", at_least_once).unwrap();
+            let mut wire = Vec::new();
+            assert!(msg.to_stream(&mempool, &mut wire));
+            wire
+        };
+
+        let mut peer = std::net::TcpStream::connect(h.addr()).unwrap();
+        // Best-effort internal event with a high number must not advance the ack cursor
+        // or cause a subsequent lower-numbered app message to be dropped.
+        peer.write_all(&make_frame(10, internal_key, 100, false)).unwrap();
+        peer.write_all(&make_frame(10, 1, 5, false)).unwrap();
+        h.pump_until(|h| h.received(10) == vec![100, 5]);
+
+        let mut topics: HashMap<i32, Arc<CString>> = HashMap::new();
+        topics.insert(internal_key, Arc::new(CString::new("__#internal_channel").unwrap()));
+        topics.insert(1, Arc::new(CString::new("app").unwrap()));
+        let listener_topic = Arc::new(Mutex::new(topics));
+
+        extern "C" fn noop_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            _udata: *mut libc::c_void,
+        ) {}
+
+        let is_close = Arc::new(AtomicBool::new(false));
+        let mut buff_data = Vec::new();
+        let mut decomp_scratch = Vec::new();
+        do_receive_cb(
+            &h.ctx.peers,
+            &listener_topic,
+            &h.ctx.internal_topic_key,
+            &is_close,
+            noop_cb,
+            &mut buff_data,
+            &mut decomp_scratch,
+            &UData::null(),
+        );
+
+        let slot = h.ctx.peers.lock().unwrap()[0].clone();
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 5);
+
+        // Durable internal event (e.g. subscribed/unsubscribed, at_least_once = true)
+        // must advance the ack cursor so the sender can ack and evict it.
+        peer.write_all(&make_frame(10, internal_key, 100, true)).unwrap();
+        h.pump_until(|h| h.received(10) == vec![100]);
+        do_receive_cb(
+            &h.ctx.peers,
+            &listener_topic,
+            &h.ctx.internal_topic_key,
+            &is_close,
+            noop_cb,
+            &mut buff_data,
+            &mut decomp_scratch,
+            &UData::null(),
+        );
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 100);
+    }
+
+    #[test]
+    fn do_receive_cb_stops_mid_batch_when_closed_in_callback() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct StopCtx {
+            is_close: Arc<AtomicBool>,
+            calls: AtomicUsize,
+        }
+
+        extern "C" fn stop_on_first_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const StopCtx) };
+            ctx.calls.fetch_add(1, Ordering::SeqCst);
+            ctx.is_close.store(true, Ordering::Release);
+        }
+
+        let slot = test_peer_slot("peer");
+        {
+            let mut st = slot.state.lock().unwrap();
+            for num in 1..=3 {
+                let m = Message::new(slot.mempool.clone(), 1, 7, num, b"payload", true).unwrap();
+                st.messages.push(m);
+            }
+        }
+        let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
+        let mut topics = HashMap::new();
+        topics.insert(7, topic_cstring("app"));
+        let listener_topic = Arc::new(Mutex::new(topics));
+        let no_internal = Arc::new(AtomicI32::new(-1));
+        let is_close = Arc::new(AtomicBool::new(false));
+        let ctx = StopCtx {
+            is_close: is_close.clone(),
+            calls: AtomicUsize::new(0),
+        };
+        let udata = unsafe { udata_from_ptr(&ctx as *const StopCtx as *mut libc::c_void) };
+        let mut buff = Vec::new();
+        let mut scratch = Vec::new();
+
+        do_receive_cb(
+            &peers,
+            &listener_topic,
+            &no_internal,
+            &is_close,
+            stop_on_first_cb,
+            &mut buff,
+            &mut scratch,
+            &udata,
+        );
+
+        assert_eq!(ctx.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 1);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn listener_drop_from_receive_cb_does_not_panic_self_join() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use crate::store::sqlite::Sqlite;
+
+        struct Ctx {
+            listener: Mutex<Option<Listener>>,
+            done: AtomicBool,
+            calls: AtomicUsize,
+        }
+
+        extern "C" fn drop_self_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            ctx.calls.fetch_add(1, Ordering::SeqCst);
+            let l = ctx.listener.lock().unwrap().take();
+            drop(l);
+            ctx.done.store(true, Ordering::SeqCst);
+        }
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            Sqlite::new("drop_self_test", ":memory:").unwrap(),
+        ));
+        let topic_key = db.lock().unwrap().get_topic_key("app").unwrap();
+        let mut subs = HashMap::new();
+        subs.insert(topic_key, "app".to_string());
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+
+        let ctx = Arc::new(Ctx {
+            listener: Mutex::new(None),
+            done: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        let udata = UData(Arc::as_ptr(&ctx) as *mut libc::c_void);
+        let listener = Listener::new(
+            tcp_listener,
+            db,
+            "drop_self_src",
+            &subs,
+            drop_self_cb,
+            udata,
+            StatusEmitter::new(),
+        )
+        .unwrap();
+        *ctx.listener.lock().unwrap() = Some(listener);
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let mut wire = Vec::new();
+        for num in 1..=3 {
+            let msg = Message::new(mempool.clone(), 77, topic_key, num, b"hi", false).unwrap();
+            assert!(msg.to_stream(&mempool, &mut wire));
+        }
+        let mut peer = std::net::TcpStream::connect(addr).unwrap();
+        peer.write_all(&wire).unwrap();
+
+        let start = std::time::Instant::now();
+        while !ctx.done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(ctx.done.load(Ordering::SeqCst), "receive_cb should complete without self-join panic");
+        assert_eq!(ctx.calls.load(Ordering::SeqCst), 1, "remaining frames in batch must not be delivered after drop");
+        assert!(ctx.listener.lock().unwrap().is_none());
     }
 }
