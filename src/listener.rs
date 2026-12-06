@@ -244,13 +244,14 @@ impl Listener {
                     do_receive_cb(&peers_recv, &listener_topic_, &internal_topic_key_recv, &is_close_, receive_cb, &mut buff_data, &mut decomp_scratch, &udata);
                 } 
                 let ctime = common::current_time_ms();
-                if timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
-                    update_last_mess_number(&peers_recv, &db_, &status_emitter_recv);
+                if !is_close_.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
+                    update_last_mess_number(&peers_recv, &db_, &status_emitter_recv, &is_close_);
                 }
             }
             // Persist acks for batches already delivered to `receive_cb`; unread frames
             // stay unacked and are resent on reconnect for at-least-once deliveries.
-            update_last_mess_number(&peers_recv, &db_, &status_emitter_recv);
+            // `is_close_` is true here, so store errors won't invoke a possibly-freed status callback.
+            update_last_mess_number(&peers_recv, &db_, &status_emitter_recv, &is_close_);
         });        
         Ok(Self{            
             stream_thread: Some(stream_thread),
@@ -722,7 +723,8 @@ fn timeout_update_last_mess_number(ctime: u64, prev_time: &mut u64)->bool{
 
 fn update_last_mess_number(peers: &PeerList,
                            db: &Arc<Mutex<dyn Store>>,
-                           status_emitter: &StatusEmitter){
+                           status_emitter: &StatusEmitter,
+                           is_close: &Arc<AtomicBool>){
     let snapshot: Vec<Arc<PeerSlot>> = match peers.lock() {
         Ok(p) => p.clone(),
         Err(_) => {
@@ -760,7 +762,7 @@ fn update_last_mess_number(peers: &PeerList,
                 Ok(written) => succeeded.push((slot, epoch, written.then_some(last_mess_num))),
                 Err(err) => {
                     print_error!(&format!("couldn't db.set_last_mess_number: {}", err));
-                    if status_emitter.is_enabled() {
+                    if !is_close.load(Ordering::Acquire) && status_emitter.is_enabled() {
                         let ck = connection_key.to_string();
                         let err_s = err.to_string();
                         status_emitter.emit_msg(
@@ -1442,7 +1444,8 @@ mod tests {
             s.last_mess_num_saved = 5;
         }
         ctx.peers.lock().unwrap().push(slot.clone());
-        update_last_mess_number(&ctx.peers, &ctx.db, &ctx.status_emitter);
+        let is_close = Arc::new(AtomicBool::new(false));
+        update_last_mess_number(&ctx.peers, &ctx.db, &ctx.status_emitter, &is_close);
         assert!(slot.state.lock().unwrap().store_reset);
         assert_eq!(ctx.db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap(), 3);
     }
@@ -1532,7 +1535,7 @@ mod tests {
         assert_eq!(slot.state.lock().unwrap().last_mess_num, 5);
 
         // Durable internal event (e.g. subscribed/unsubscribed, at_least_once = true)
-        // must advance the ack cursor so the sender can ack and evict it.
+        // must advance the ack cursor in both read_conn (replay filter) and do_receive_cb.
         peer.write_all(&make_frame(10, internal_key, 100, true)).unwrap();
         h.pump_until(|h| h.received(10) == vec![100]);
         do_receive_cb(
@@ -1546,6 +1549,71 @@ mod tests {
             &UData::null(),
         );
         assert_eq!(slot.state.lock().unwrap().last_mess_num, 100);
+
+        // Verify read_conn's replay cursor also advanced to 100: #50 is dropped, #101 passes.
+        peer.write_all(&make_frame(10, 1, 50, false)).unwrap();
+        peer.write_all(&make_frame(10, 1, 101, false)).unwrap();
+        h.pump_until(|h| h.received(10) == vec![101]);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn update_last_mess_number_skips_status_callback_when_closed() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::store::sqlite::Sqlite;
+
+        extern "C" fn count_status_cb(
+            _kind: libc::c_int,
+            _topic: *const libc::c_char,
+            _peer: *const libc::c_char,
+            _message: *const libc::c_char,
+            udata: *mut libc::c_void,
+        ) {
+            let calls = unsafe { &*(udata as *const AtomicUsize) };
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_status_close_test_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let db_str = db_path.to_str().unwrap().to_string();
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            Sqlite::new("status_close_test", &db_str).unwrap(),
+        ));
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("DROP TABLE conn_mess_number", []).unwrap();
+        }
+
+        let slot = PeerSlot::new(42);
+        {
+            let mut s = slot.state.lock().unwrap();
+            s.sender_topic = topic_cstring("s");
+            s.last_mess_num = 7;
+            s.last_mess_num_saved = 5;
+        }
+        let peers: PeerList = Arc::new(Mutex::new(vec![slot]));
+
+        let calls = AtomicUsize::new(0);
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(
+            Some(count_status_cb),
+            UData(&calls as *const AtomicUsize as *mut libc::c_void),
+        );
+
+        let closed = Arc::new(AtomicBool::new(true));
+        update_last_mess_number(&peers, &db, &emitter, &closed);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let open = Arc::new(AtomicBool::new(false));
+        update_last_mess_number(&peers, &db, &emitter, &open);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_str));
+        let _ = std::fs::remove_file(format!("{}-shm", db_str));
     }
 
     #[test]
@@ -1678,5 +1746,135 @@ mod tests {
         assert!(ctx.done.load(Ordering::SeqCst), "receive_cb should complete without self-join panic");
         assert_eq!(ctx.calls.load(Ordering::SeqCst), 1, "remaining frames in batch must not be delivered after drop");
         assert!(ctx.listener.lock().unwrap().is_none());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn listener_drop_from_callback_skips_status_callback_on_final_flush_error() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+        use crate::store::sqlite::Sqlite;
+
+        struct TempDbGuard(String);
+        impl Drop for TempDbGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(format!("{}-wal", self.0));
+                let _ = std::fs::remove_file(format!("{}-shm", self.0));
+            }
+        }
+
+        struct Ctx {
+            listener: Mutex<Option<Listener>>,
+            status_after_close: AtomicUsize,
+            receive: AtomicUsize,
+            closing: AtomicBool,
+            done: AtomicBool,
+            db_path: String,
+        }
+
+        extern "C" fn status_cb(
+            _kind: libc::c_int,
+            _topic: *const libc::c_char,
+            _peer: *const libc::c_char,
+            _message: *const libc::c_char,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            if ctx.closing.load(Ordering::SeqCst) {
+                ctx.status_after_close.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        extern "C" fn receive_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            ctx.receive.fetch_add(1, Ordering::SeqCst);
+            if let Ok(conn) = rusqlite::Connection::open(&ctx.db_path) {
+                let _ = conn.execute("DROP TABLE conn_mess_number", []);
+            }
+            ctx.closing.store(true, Ordering::SeqCst);
+            let l = ctx.listener.lock().unwrap().take();
+            drop(l);
+            ctx.done.store(true, Ordering::SeqCst);
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_listener_drop_final_flush_status_{}.sqlite",
+            std::process::id()
+        ));
+        let db_str = db_path.to_str().unwrap().to_string();
+        let _cleanup = TempDbGuard(db_str.clone());
+        let _ = std::fs::remove_file(&db_path);
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            Sqlite::new("drop_flush_status", &db_str).unwrap(),
+        ));
+        let topic_key = db.lock().unwrap().get_topic_key("app").unwrap();
+        let mut subs = HashMap::new();
+        subs.insert(topic_key, "app".to_string());
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+
+        let ctx = Arc::new(Ctx {
+            listener: Mutex::new(None),
+            status_after_close: AtomicUsize::new(0),
+            receive: AtomicUsize::new(0),
+            closing: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            db_path: db_str,
+        });
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(
+            Some(status_cb),
+            UData(Arc::as_ptr(&ctx) as *mut libc::c_void),
+        );
+        let listener = Listener::new(
+            tcp_listener,
+            db.clone(),
+            "drop_flush_status_src",
+            &subs,
+            receive_cb,
+            UData(Arc::as_ptr(&ctx) as *mut libc::c_void),
+            emitter,
+        )
+        .unwrap();
+        *ctx.listener.lock().unwrap() = Some(listener);
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let msg = Message::new(mempool.clone(), 77, topic_key, 1, b"hi", true).unwrap();
+        let mut wire = Vec::new();
+        assert!(msg.to_stream(&mempool, &mut wire));
+        let mut peer = std::net::TcpStream::connect(addr).unwrap();
+        peer.write_all(&wire).unwrap();
+
+        let start = std::time::Instant::now();
+        while !ctx.done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Allow the listener thread to complete its final ack flush and exit.
+        thread::sleep(Duration::from_millis(200));
+
+        assert!(ctx.done.load(Ordering::SeqCst));
+        assert_eq!(ctx.receive.load(Ordering::SeqCst), 1);
+        assert!(ctx.listener.lock().unwrap().is_none());
+        assert!(
+            db.lock()
+                .unwrap()
+                .set_last_mess_number_from_listener(77, 0, 1)
+                .is_err(),
+            "conn_mess_number should be dropped so final flush hits a store error"
+        );
+        assert_eq!(
+            ctx.status_after_close.load(Ordering::SeqCst),
+            0,
+            "final flush error after drop must not invoke status callback"
+        );
     }
 }

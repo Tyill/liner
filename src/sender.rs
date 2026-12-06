@@ -135,7 +135,7 @@ impl Sender {
             let mut streams: WriteStreamList = Vec::new();
             let mut prev_time: [u64; 2] = [common::current_time_ms(); 2];
             let mut ppl_wait = false;
-            while !is_close_.load(Ordering::Relaxed){ // write delay cycle
+            while !is_close_.load(Ordering::Acquire){ // write delay cycle
                 let (lock, cvar) = &*delay_write_cvar_;
                 let mut can_write = false;
                 if let Ok(mut _started) = lock.lock(){
