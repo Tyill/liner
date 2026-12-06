@@ -621,11 +621,16 @@ impl Store for Sqlite {
     }
 
     fn get_sender_topic_by_connection_key(&mut self, connection_key: i32) -> DbResult<String> {
-        map_sql(self.conn.query_row(
-            "SELECT sender_topic FROM conn_sender WHERE connection_key = ?1",
-            params![connection_key],
-            |r| r.get(0),
-        ))
+        let topic: Option<String> = map_sql(
+            self.conn
+                .query_row(
+                    "SELECT sender_topic FROM conn_sender WHERE connection_key = ?1",
+                    params![connection_key],
+                    |r| r.get(0),
+                )
+                .optional(),
+        )?;
+        Ok(topic.unwrap_or_default())
     }
 
     fn set_last_mess_number_from_listener(&mut self, connection_key: i32, prev: u64, val: u64) -> DbResult<bool> {
@@ -822,6 +827,14 @@ mod tests {
             "peer_t"
         );
         assert_eq!(db.get_topic_key("me").unwrap(), FIRST_ISOLATED_TOPIC_KEY);
+    }
+
+    #[test]
+    fn sqlite_get_sender_topic_missing_returns_empty_not_error() {
+        let mut db = Sqlite::new("u", ":memory:").unwrap();
+        assert_eq!(db.get_sender_topic_by_connection_key(42).unwrap(), "");
+        db.conn.execute("DROP TABLE conn_sender", []).unwrap();
+        assert!(db.get_sender_topic_by_connection_key(42).is_err());
     }
 
     #[test]

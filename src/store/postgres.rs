@@ -550,11 +550,14 @@ impl Store for Postgres {
     }
 
     fn get_sender_topic_by_connection_key(&mut self, connection_key: i32) -> DbResult<String> {
-        let row = map_pg(self.client.query_one(
+        let row = map_pg(self.client.query_opt(
             "SELECT sender_topic FROM conn_sender WHERE connection_key = $1",
             &[&connection_key],
         ))?;
-        map_pg(row.try_get(0))
+        match row {
+            Some(r) => map_pg(r.try_get(0)),
+            None => Ok(String::new()),
+        }
     }
 
     fn set_last_mess_number_from_listener(&mut self, connection_key: i32, prev: u64, val: u64) -> DbResult<bool> {

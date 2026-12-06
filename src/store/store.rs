@@ -88,6 +88,7 @@ pub trait Store: Send {
     fn get_topic_key(&mut self, topic: &str) -> DbResult<i32>;
 
     fn set_sender_topic_by_connection_key_from_sender(&mut self, connection_key: i32) -> DbResult<()>;
+    /// Returns the sender topic for `connection_key`, or an empty string if no row exists.
     fn get_sender_topic_by_connection_key(&mut self, connection_key: i32) -> DbResult<String>;
 
     /// Raise the listener ack to `val` if the stored one is still `>= prev` (the last value this

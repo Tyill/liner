@@ -407,7 +407,8 @@ impl Redis {
     }
     pub fn get_sender_topic_by_connection_key(&mut self, connection_key: i32)->RedisResult<String>{
         let dbconn = self.get_dbconn()?;
-        dbconn.get(&format!("lnr_connection:{}:sender", connection_key))
+        let topic: Option<String> = dbconn.get(&format!("lnr_connection:{}:sender", connection_key))?;
+        Ok(topic.unwrap_or_default())
     }
     
     /// Compare-and-set, see [`Store::set_last_mess_number_from_listener`].
