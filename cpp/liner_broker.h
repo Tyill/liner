@@ -12,6 +12,23 @@ public:
   LinerBroker(const std::string& clientName, const std::string& topic, const std::string& addr, const std::string& redisAddr){
       m_hClient = lnr_new_client_redis(clientName.c_str(), topic.c_str(), addr.c_str(), redisAddr.c_str());
   }
+  static LinerBroker createRedis(const std::string& clientName, const std::string& topic, const std::string& addr, const std::string& redisAddr){
+      return LinerBroker(lnr_new_client_redis(clientName.c_str(), topic.c_str(), addr.c_str(), redisAddr.c_str()));
+  }
+  static LinerBroker createSqlite(const std::string& clientName, const std::string& topic, const std::string& addr, const std::string& sqlitePath, const std::string& receiversJson = ""){
+      return LinerBroker(lnr_new_client_sqlite(
+          clientName.c_str(),
+          topic.c_str(),
+          addr.c_str(),
+          sqlitePath.c_str(),
+          receiversJson.empty() ? nullptr : receiversJson.c_str()));
+  }
+  static LinerBroker createPostgres(const std::string& clientName, const std::string& topic, const std::string& addr, const std::string& postgresUrl){
+      return LinerBroker(lnr_new_client_postgres(clientName.c_str(), topic.c_str(), addr.c_str(), postgresUrl.c_str()));
+  }
+  bool isValid() const {
+      return m_hClient != nullptr;
+  }
   // Owns m_hClient: a copy would delete it twice.
   LinerBroker(const LinerBroker&) = delete;
   LinerBroker& operator=(const LinerBroker&) = delete;
@@ -23,6 +40,7 @@ public:
   using ReceiveCBack = std::function<void(const std::string& to, const std::string& from, const std::string& data)>;
   using StatusCBack = std::function<void(int kind, const std::string& topic, const std::string& peer, const std::string& message)>;
   
+  /// Start listener/sender threads. `cb` must not throw C++ exceptions across the FFI boundary.
   bool run(ReceiveCBack cb){
       if (m_hClient){
           m_receiveCBack = cb;
@@ -31,7 +49,37 @@ public:
       return false;
   }
 
-  /// Status / background-error callback. Pass empty function or call with nullptr-equivalent via clear.
+  bool stop(){
+      if (m_hClient){
+          return lnr_stop(m_hClient);
+      }
+      return false;
+  }
+
+  bool isRunning() const {
+      if (m_hClient){
+          return lnr_is_running(m_hClient);
+      }
+      return false;
+  }
+
+  int lastErrorCode() const {
+      if (!m_hClient){
+          return 0;
+      }
+      return lnr_last_error_code(m_hClient);
+  }
+
+  std::string lastErrorMessage() const {
+      if (!m_hClient){
+          return std::string();
+      }
+      const char* msg = lnr_last_error_message(m_hClient);
+      return msg ? std::string(msg) : std::string();
+  }
+
+  /// Status / background-error callback. Pass empty function to clear.
+  /// `cb` must not throw C++ exceptions across the FFI boundary.
   bool setStatusCallback(StatusCBack cb){
       if (!m_hClient){
           return false;
@@ -97,6 +145,7 @@ public:
   }
 
   private:
+    explicit LinerBroker(lnr_hClient h) : m_hClient(h) {}
     static void receiveCb(const char* to, const char* from,  const char* data, size_t data_size, void* udata){
         if (udata){
             auto clt = static_cast<LinerBroker*>(udata);
