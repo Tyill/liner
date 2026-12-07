@@ -34,7 +34,14 @@
 extern "C" {
 #endif /* __cplusplus */
 
-typedef enum BOOL{ FALSE = 0, TRUE = 1}BOOL;
+/// 1-byte boolean matching Rust `bool` FFI ABI (and Python `ctypes.c_bool`).
+typedef unsigned char BOOL;
+#ifndef FALSE
+#define FALSE ((BOOL)0)
+#endif
+#ifndef TRUE
+#define TRUE ((BOOL)1)
+#endif
 
 typedef void* lnr_uData;
 typedef void(*lnr_receive_cb)(const char* to, const char* from, const char* data, size_t data_size, lnr_uData);
@@ -116,7 +123,7 @@ LINER_API BOOL lnr_run(lnr_hClient client, lnr_receive_cb receive_cb, lnr_uData)
 /// Stop listener/sender and unregister from the store (idempotent). Allows `clear_*` / `run` again.
 LINER_API BOOL lnr_stop(lnr_hClient client);
 
-/// Whether the client is currently running (`lnr_run` succeeded and not yet stopped).
+/// Whether the client is currently running (`lnr_run` succeeded, not yet stopped, and worker threads are alive).
 LINER_API BOOL lnr_is_running(lnr_hClient client);
 
 /// Send data to other topic - only to one
@@ -189,9 +196,9 @@ enum {
     LNR_SENDER_ROUTE_LOST = 5,
     /** Sender: background store error (reconnect / persist). */
     LNR_SENDER_STORE_ERROR = 6,
-    /** Sender: write/flush failure after an accepted send. */
+    /** Sender: write/flush failure after an accepted send, or sender worker panic. */
     LNR_SENDER_SEND_ERROR = 7,
-    /** Listener: background store error (ack / lookup). */
+    /** Listener: background store error (ack / lookup), poll.poll failure, or listener worker panic. */
     LNR_LISTENER_STORE_ERROR = 8,
     /** Sender: in-memory send queue full for a peer (`max_send_queue`). */
     LNR_SENDER_BUSY = 9
