@@ -185,7 +185,7 @@ where
 
     // Allocate message buffer in mempool.
     {
-        let mut mp = mempool.lock().unwrap();
+        let mut mp = mempool.lock().unwrap_or_else(|e| e.into_inner());
         (mem_pos, mem_alloc_length) = mp.alloc(msg_len);
         assert_eq!(msg_len, mem_alloc_length);
     }
@@ -197,11 +197,11 @@ where
         match stream.read(&mut buff[..want]) {
             Ok(0) => {
                 // Stream closed mid-message: free and signal shutdown.
-                mempool.lock().unwrap().free(mem_pos, mem_alloc_length);
+                mempool.lock().unwrap_or_else(|e| e.into_inner()).free(mem_pos, mem_alloc_length);
                 return (0, 0, true);
             }
             Ok(n) => {
-                mempool.lock().unwrap().write_data(mem_pos + mem_fill_length, &buff[..n]);
+                mempool.lock().unwrap_or_else(|e| e.into_inner()).write_data(mem_pos + mem_fill_length, &buff[..n]);
                 mem_fill_length += n;
                 payload_wait_start = None;
             }
@@ -214,14 +214,14 @@ where
                     let started = payload_wait_start.get_or_insert_with(Instant::now);
                     if started.elapsed() > would_block_timeout() {
                         print_error!("bytestream payload WouldBlock timeout");
-                        mempool.lock().unwrap().free(mem_pos, mem_alloc_length);
+                        mempool.lock().unwrap_or_else(|e| e.into_inner()).free(mem_pos, mem_alloc_length);
                         return (0, 0, true);
                     }
                     thread::yield_now();
                     continue;
                 }
                 print_error!(&format!("{}", k));
-                mempool.lock().unwrap().free(mem_pos, mem_alloc_length);
+                mempool.lock().unwrap_or_else(|e| e.into_inner()).free(mem_pos, mem_alloc_length);
                 return (0, 0, true);
             }
         }

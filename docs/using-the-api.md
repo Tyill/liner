@@ -22,7 +22,7 @@ Use this sequence for a normal integration:
 5. Optionally install a **process-global log hook** once (`lnr_set_log_cb` / Python `set_log_callback`) if you do not want `print_error!` lines on stderr.
 6. Optionally tune **runtime size limits** (`lnr_set_max_message_size`, `lnr_set_compress_threshold`) before `run`. Prefer setting them early so the first frames already use the intended caps.
 7. Call **`run`** (C: `lnr_run`) to bind TCP, register in the store catalog, and start the internal listener and sender loops.
-   - Until `run` succeeds, **`send_to` / `send_all`** fail with **`LNR_ERR_NOT_RUNNING`**.
+   - Until `run` succeeds, after `stop`, or if a worker thread exits unexpectedly, **`send_to` / `send_all`** fail with **`LNR_ERR_NOT_RUNNING`** (and `lnr_is_running` returns false).
    - Calling **`run` again while already running** is idempotent: it returns **`true`** and sets **`LNR_OK`**.
    - If TCP bind/resolve fails → **`false`** and **`LNR_ERR_BIND`**.
    - If catalog registration fails → **`false`** and **`LNR_ERR_STORE`**.
@@ -118,11 +118,11 @@ Process-global tunables:
 |---------|---------|-------------------|
 | Max framed TCP message size | 1 GiB | `lnr_set_max_message_size` / `lnr_get_max_message_size` |
 | Min payload size before zstd is attempted | 1 MiB | `lnr_set_compress_threshold` / `lnr_get_compress_threshold` |
-| Max in-memory sender messages **per peer** | unlimited (`0`) | `lnr_set_max_send_queue` / `lnr_get_max_send_queue` |
+| Max in-memory **unsent** sender messages **per peer** | unlimited (`0`) | `lnr_set_max_send_queue` / `lnr_get_max_send_queue` |
 
 - Size setters reject **`0`** (`FALSE`), except **`max_send_queue`** where **`0` means unlimited**.
 - Prefer setting values **before** `run`. Changing later is allowed, but only **new** frames / enqueues see the new values.
-- When `max_send_queue > 0` and a peer’s in-memory worklist is full, `send_to` / `send_all` return **`FALSE`** + **`LNR_ERR_BUSY`** (and may emit **`LNR_SENDER_BUSY`**). Other peers are unaffected.
+- When `max_send_queue > 0` and a peer’s in-memory worklist is full, `send_to` / `send_all` return **`FALSE`** + **`LNR_ERR_BUSY`** (and may emit **`LNR_SENDER_BUSY`**). Other peers are unaffected. At-least-once messages already written to TCP and waiting for the peer ACK (≈ `UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS`, 1 s) are not counted.
 - Stream-check / would-block waits stay at **10 s** (crate constants, not public tunables).
 - Details: [capacity-and-limits.md](capacity-and-limits.md).
 
@@ -220,8 +220,8 @@ All string pointers are valid **only during the call**.
 | `LNR_PEER_UNSUBSCRIBED` (4) | Peer `unsubscribe` |
 | `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** TCP connect fail or stream close |
 | `LNR_SENDER_STORE_ERROR` (6) | **Sender:** background store error (reconnect / persist) |
-| `LNR_SENDER_SEND_ERROR` (7) | **Sender:** write/flush failure after an accepted send |
-| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** background store error (ack / lookup) |
+| `LNR_SENDER_SEND_ERROR` (7) | **Sender:** write/flush failure after an accepted send, or sender worker panic |
+| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** background store error (ack / lookup), `poll.poll` failure, or listener worker panic |
 
 **Related-topic filter (peer kinds only):** `LNR_PEER_*` events are delivered only for topics this client has previously **sent to**, **subscribed to**, or **refreshed** via `refresh_address_topic`. The internal channel still fans out control events to all peers for cache refresh; the filter applies only to the user status callback. Local sender/listener error kinds are not filtered that way.
 

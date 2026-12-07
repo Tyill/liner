@@ -73,7 +73,7 @@ Compression is **best-effort**: if encoding fails, the code logs and may still m
 
 The mempool is a bump-style arena backed by **`Vec<Vec<u8>>`** in chunks of **`MEMPOOL_CHUNK_SIZE_BYTE`** (default **256 KiB**). Allocations grow the backing store by whole chunks as needed.
 
-**Listener:** there is **one mempool per accept slot** (`mempools[ix]`), tied to the peer’s sticky `SocketAddr → ix` (see [offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md#listener-accept-slots-index-affinity)). Do not reassign that slot’s mempool to another address.
+**Listener:** there is **one mempool per accept slot** (`PeerSlot::mempool`), tied to the peer’s sticky `connection_key` in `Slots::entries` (see [offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md#listener-accept-slots-index-affinity)). Do not reassign that slot’s mempool to another peer.
 
 | Constant | Default | Role |
 |----------|---------|------|
@@ -111,7 +111,7 @@ These affect syscall batching, not the logical max message size.
 
 ### Send queue and timeouts
 
-- **`max_send_queue`** (default **`0` = unlimited**): max in-memory messages **per peer slot**. Full queue → `LNR_ERR_BUSY` / `LNR_SENDER_BUSY`.
+- **`max_send_queue`** (default **`0` = unlimited**): max in-memory **unsent** messages **per peer slot** (at-least-once messages already on the wire and awaiting ACK are not counted). Full queue → `LNR_ERR_BUSY` / `LNR_SENDER_BUSY`.
 - Stream-check / would-block timeouts default to 10 s (crate constants; not runtime-tunable on the public API).
 
 ---

@@ -1,5 +1,5 @@
 use crate::bytestream::{FeedOutcome, FrameReadState};
-use crate::message::Message;
+use crate::message::{self, Message};
 use crate::mempool::Mempool;
 use crate::store::Store;
 use crate::settings::{self, INTERNAL_CHANNEL_TOPIC};
@@ -18,35 +18,109 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::io;
 use std::ffi::CString;
 
-use std::net::SocketAddr;
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
 
-struct ReadStream{
-    stream: Option<TcpStream>,
-    is_close: bool,
-    frame: FrameReadState,
-    mempool: Arc<Mutex<Mempool>>,
-}
-
-struct Sender{
-    sender_topic: Arc<CString>,
+/// State of one logical sender (`connection_key`), shared between `stream_thread`
+/// and `receive_thread`. Created once on first frame and kept across reconnects.
+struct PeerSlot {
     connection_key: i32,
-    last_mess_num: u64,
-    last_mess_num_preview: u64,
-    last_mess_num_saved: u64,
+    mempool: Arc<Mutex<Mempool>>,
+    state: Mutex<PeerState>,
 }
 
-type MessList = Vec<Option<Vec<Message>>>; 
-type MempoolList = Vec<Arc<Mutex<Mempool>>>; 
-type SenderList = Vec<Sender>;
-type ReadStreamList = Vec<ReadStream>; 
+struct PeerState {
+    sender_topic: Arc<CString>,
+    /// Queued frames waiting for `receive_thread`.
+    messages: Vec<Message>,
+    /// Highest number delivered to the callback: the ack to save.
+    last_mess_num: u64,
+    last_mess_num_saved: u64,
+    /// Bumped on a store reset: a batch taken before it no longer moves `last_mess_num`.
+    epoch: u64,
+    /// The ack write found the stored number gone or lowered; the next session resets the slot.
+    store_reset: bool,
+}
 
-/// Accept/token index `ix` is shared across `streams[ix]`, `senders[ix]`, `mempools[ix]`,
-/// and `messages[ix]`, and is owned by one `SocketAddr` in the accept map for the life of
-/// that peer identity. Do **not** recycle `ix` into a free-list for a different address:
-/// the mempool and `last_mess_num` / `connection_key` on that slot belong to the original peer.
-/// Same `SocketAddr` reconnecting must reuse its own `ix` (see `listener_accept`).
+impl PeerSlot {
+    fn new(connection_key: i32) -> Arc<Self> {
+        Arc::new(Self {
+            connection_key,
+            mempool: Arc::new(Mutex::new(Mempool::new())),
+            state: Mutex::new(PeerState {
+                sender_topic: topic_cstring(""),
+                messages: Vec::new(),
+                last_mess_num: 0,
+                last_mess_num_saved: 0,
+                epoch: 0,
+                store_reset: false,
+            }),
+        })
+    }
+}
+
+type PeerList = Arc<Mutex<Vec<Arc<PeerSlot>>>>;
+
+const SERVER: Token = Token(usize::MAX);
+const WAKER: Token = Token(usize::MAX - 1);
+
+/// One accepted TCP. Starts in `AwaitingKey` until its first frame header names
+/// the sender (`connection_key`), then transitions to `Bound`.
+/// Several TCPs may be bound to the same `PeerSlot`: after a reconnect the old TCP
+/// keeps draining to EOF next to the new one.
+enum Conn {
+    AwaitingKey(TcpStream),
+    Bound {
+        tcp: TcpStream,
+        slot: Arc<PeerSlot>,
+        frame: FrameReadState,
+    },
+}
+
+enum SessionStart {
+    /// Session synced with the store.
+    Ready,
+    /// Store was reset under this peer: drop stale TCPs bound to its slot.
+    StoreReset,
+    /// Transient store error: do not bind this TCP so the sender reconnects and retries.
+    StoreError,
+}
+
+/// Open TCPs by poll token (`0..WAKER`).
+#[derive(Default)]
+struct Conns {
+    map: HashMap<Token, Conn>,
+    seq: usize,
+}
+
+struct SlotEntry {
+    slot: Arc<PeerSlot>,
+    /// Replay filter for this peer: the highest number accepted from any of its TCPs,
+    /// so a resend on a new TCP is not delivered twice while the stored ack lags.
+    /// Lowered only by a store reset.
+    cursor: u64,
+}
+
+/// Stream-thread side of the peer slots, keyed by `connection_key`.
+/// Entries are sticky across TCP close so reconnect reuses the same `PeerSlot`
+/// (mempool, ack state, replay cursor).
+#[derive(Default)]
+struct Slots {
+    entries: HashMap<i32, SlotEntry>,
+}
+
+/// Shared state the stream thread delivers into.
+struct ReadCtx {
+    peers: PeerList,
+    db: Arc<Mutex<dyn Store>>,
+    receive_thread_cvar: Arc<(Mutex<bool>, Condvar)>,
+    internal_topic_key: Arc<AtomicI32>,
+    status_emitter: StatusEmitter,
+}
+
+/// Each `connection_key` owns one `PeerSlot` for the life of the listener.
+/// The sender connects from an ephemeral port, so a reconnect is recognised by the
+/// `connection_key` in its first frame header, not by `SocketAddr` (see [`Conns::on_ready`]).
 pub struct Listener{
     stream_thread: Option<JoinHandle<()>>,
     receive_thread: Option<JoinHandle<()>>,
@@ -54,6 +128,7 @@ pub struct Listener{
     listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>>,
     internal_topic_key: Arc<AtomicI32>,
     is_close: Arc<AtomicBool>,
+    is_alive: Arc<AtomicBool>,
     waker: Arc<Waker>,
 }
 
@@ -70,12 +145,8 @@ impl Listener {
             return Err("test inject: listener new failed".to_string());
         }
         let mut poll = Poll::new().map_err(|e| format!("couldn't create poll queue: {}", e))?;
-        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(Vec::new()));
-        let mut messages_ = messages.clone();
-        let mut mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(Vec::new()));
-        let mempools_= mempools.clone();
-        let mut senders: Arc<Mutex<SenderList>> = Arc::new(Mutex::new(Vec::new()));
-        let senders_ = senders.clone();
+        let peers: PeerList = Arc::new(Mutex::new(Vec::new()));
+        let peers_recv = peers.clone();
         db.lock().map_err(|_| "db lock poisoned".to_string())?.set_source_topic(source_topic);
         let db_ = db.clone();
         let status_emitter_stream = status_emitter.clone();
@@ -103,9 +174,7 @@ impl Listener {
 
         let receive_thread_cvar: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
         let receive_thread_cvar_ = receive_thread_cvar.clone();
-      
-        const SERVER: Token = Token(usize::MAX);
-        const WAKER: Token = Token(usize::MAX - 1);
+
         poll.registry()
             .register(&mut listener, SERVER, Interest::READABLE)
             .map_err(|e| format!("couldn't register listener: {}", e))?;
@@ -113,75 +182,143 @@ impl Listener {
             Waker::new(poll.registry(), WAKER).map_err(|e| format!("couldn't create Waker: {}", e))?,
         );
         let internal_topic_key_stream = internal_topic_key.clone();
-        let stream_thread = thread::spawn(move|| {            
-            let mut streams: ReadStreamList = Vec::new();
-            // Sticky SocketAddr → slot index. Kept across TCP close so reconnect reuses the
-            // same streams/senders/mempools/messages index (never hand a freed ix to another addr).
-            let mut address: HashMap<SocketAddr, usize> = HashMap::new();
-            let mut events = Events::with_capacity(settings::EPOLL_LISTEN_EVENTS_COUNT);
-            loop{ 
-                if let Err(err) = poll.poll(&mut events, None){
-                    if err.kind() != std::io::ErrorKind::Interrupted{
-                        print_error!(&format!("couldn't poll.poll: {}", err));
+        let internal_topic_key_recv = internal_topic_key.clone();
+        let is_close = Arc::new(AtomicBool::new(false));
+        let is_close_stream = is_close.clone();
+        let is_alive = Arc::new(AtomicBool::new(true));
+        let is_alive_stream = is_alive.clone();
+        let stream_thread = thread::spawn(move|| {
+            let status_on_panic = status_emitter_stream.clone();
+            let is_close_on_panic = is_close_stream;
+            let stream_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let ctx = ReadCtx {
+                    peers,
+                    db,
+                    receive_thread_cvar: receive_thread_cvar_,
+                    internal_topic_key: internal_topic_key_stream,
+                    status_emitter: status_emitter_stream,
+                };
+                let mut conns = Conns::default();
+                let mut slots = Slots::default();
+                let mut events = Events::with_capacity(settings::EPOLL_LISTEN_EVENTS_COUNT);
+                let mut poll_err_msg: Option<String> = None;
+                loop{ 
+                    let poll_res = if test_take_err_listener_poll() {
+                        Err(std::io::Error::other("injected poll.poll error"))
+                    } else {
+                        poll.poll(&mut events, None)
+                    };
+                    if let Err(err) = poll_res{
+                        if err.kind() != std::io::ErrorKind::Interrupted{
+                            let msg = format!("couldn't poll.poll: {}", err);
+                            print_error!(&msg);
+                            poll_err_msg = Some(msg);
+                            break;
+                        }
+                    }
+                    let mut has_wake = false;
+                    for ev in &events {
+                        match ev.token() {                    
+                            SERVER => {
+                                if test_take_panic_listener_stream() {
+                                    panic!("injected listener stream panic");
+                                }
+                                conns.accept(&poll, &listener);
+                            }
+                            WAKER => {
+                                has_wake = true;
+                                break;
+                            }
+                            token => {
+                                if test_take_panic_listener_stream() {
+                                    panic!("injected listener stream panic");
+                                }
+                                conns.on_ready(&poll, token, ev.is_read_closed(), &ctx, &mut slots);
+                            }
+                        }
+                    }
+                    if has_wake{
                         break;
                     }
                 }
-                let mut has_wake = false;
-                for ev in &events {
-                    match ev.token() {                    
-                        SERVER => {
-                            listener_accept(&poll, &mut address, &mut streams, &mut senders, &listener, 
-                                &mut mempools, &mut messages_);
-                        }
-                        WAKER => {
-                            has_wake = true;
-                            break;
-                        }
-                        client =>{
-                            if let Some(stream) = streams.get_mut(client.0){
-                                read_stream(client, stream, &senders,
-                                            &db, &messages_, &receive_thread_cvar_,
-                                            &internal_topic_key_stream,
-                                            &status_emitter_stream);
-                            }
-                        }                        
+                poll_err_msg
+            }));
+            match stream_res {
+                Ok(Some(msg)) => {
+                    is_alive_stream.store(false, Ordering::Release);
+                    if !is_close_on_panic.load(Ordering::Acquire) {
+                        status_on_panic.emit(LNR_LISTENER_STORE_ERROR, "", "", &msg);
                     }
                 }
-                cleanup_closed_streams(&poll, &mut streams);
-                if has_wake{
-                    break;
+                Ok(None) => {
+                    if !is_close_on_panic.load(Ordering::Acquire) {
+                        is_alive_stream.store(false, Ordering::Release);
+                    }
+                }
+                Err(payload) => {
+                    is_alive_stream.store(false, Ordering::Release);
+                    let msg = format!(
+                        "listener stream thread panicked: {}",
+                        crate::status::panic_payload_message(payload.as_ref())
+                    );
+                    print_error!(&msg);
+                    if !is_close_on_panic.load(Ordering::Acquire) {
+                        status_on_panic.emit(LNR_LISTENER_STORE_ERROR, "", "", &msg);
+                    }
                 }
             }
-            update_last_mess_number(&senders, &db, &status_emitter_stream);       
         });
 
         let receive_thread_cvar_ = receive_thread_cvar.clone();
-        let is_close = Arc::new(AtomicBool::new(false));
         let is_close_ = is_close.clone();
+        let is_alive_recv = is_alive.clone();
         let listener_topic_ = listener_topic.clone();
         let receive_thread = thread::spawn(move|| {
-            let mut prev_time: [u64; 1] = [common::current_time_ms(); 1];
-            let mut buff_data: Vec<u8> = vec![0; 4086];
-            let mut decomp_scratch: Vec<u8> = Vec::new();
-            let mut mess_from_buff: Vec<Option<Vec<Message>>> = Vec::new();
-            while !is_close_.load(Ordering::Relaxed){
-                let (lock, cvar) = &*receive_thread_cvar_;
-                let mut has_new_mess = false;
-                if let Ok(mut _started) = lock.lock(){
-                    has_new_mess = messages.lock().unwrap().iter().any(|m: &Option<Vec<Message>>| m.is_some());                 
-                    if !has_new_mess{
-                        *_started = false;
-                        _started = cvar.wait_timeout(_started, Duration::from_millis(settings::LISTENER_THREAD_WAIT_TIMEOUT_MS)).unwrap().0;
-                        has_new_mess = *_started || messages.lock().unwrap().iter().any(|m: &Option<Vec<Message>>| m.is_some());
+            let status_on_panic = status_emitter_recv.clone();
+            let is_close_on_panic = is_close_.clone();
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut prev_time: [u64; 1] = [common::current_time_ms(); 1];
+                let mut buff_data: Vec<u8> = vec![0; 4086];
+                let mut decomp_scratch: Vec<u8> = Vec::new();
+                while !is_close_.load(Ordering::Acquire){
+                    let (lock, cvar) = &*receive_thread_cvar_;
+                    let mut has_new_mess = false;
+                    if let Ok(mut _started) = lock.lock(){
+                        has_new_mess = has_pending_messages(&peers_recv);
+                        if !has_new_mess{
+                            *_started = false;
+                            _started = cvar.wait_timeout(_started, Duration::from_millis(settings::LISTENER_THREAD_WAIT_TIMEOUT_MS)).unwrap().0;
+                            has_new_mess = *_started || has_pending_messages(&peers_recv);
+                        }
+                    }
+                    if has_new_mess && !is_close_.load(Ordering::Acquire){
+                        if test_take_panic_listener_recv() {
+                            panic!("injected listener recv panic");
+                        }
+                        do_receive_cb(&peers_recv, &listener_topic_, &internal_topic_key_recv, &is_close_, receive_cb, &mut buff_data, &mut decomp_scratch, &udata);
+                    } 
+                    let ctime = common::current_time_ms();
+                    if !is_close_.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
+                        update_last_mess_number(&peers_recv, &db_, &status_emitter_recv, &is_close_);
                     }
                 }
-                if has_new_mess{
-                    do_receive_cb(&messages, &mempools_, &senders_, &listener_topic_, receive_cb, &mut buff_data, &mut decomp_scratch, &mut mess_from_buff, &udata); 
-                } 
-                let ctime = common::current_time_ms();
-                if timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
-                    update_last_mess_number(&senders_, &db_, &status_emitter_recv);
+                // Persist acks for batches already delivered to `receive_cb`; unread frames
+                // stay unacked and are resent on reconnect for at-least-once deliveries.
+                // `is_close_` is true here, so store errors won't invoke a possibly-freed status callback.
+                update_last_mess_number(&peers_recv, &db_, &status_emitter_recv, &is_close_);
+            })) {
+                is_alive_recv.store(false, Ordering::Release);
+                let msg = format!(
+                    "listener receive thread panicked: {}",
+                    crate::status::panic_payload_message(payload.as_ref())
+                );
+                print_error!(&msg);
+                if !is_close_on_panic.load(Ordering::Acquire) {
+                    status_on_panic.emit(LNR_LISTENER_STORE_ERROR, "", "", &msg);
                 }
+            }
+            if !is_close_on_panic.load(Ordering::Acquire) {
+                is_alive_recv.store(false, Ordering::Release);
             }
         });        
         Ok(Self{            
@@ -191,11 +328,15 @@ impl Listener {
             listener_topic,
             internal_topic_key,
             is_close,
+            is_alive,
             waker
         })
     }
+    pub fn is_alive(&self) -> bool {
+        self.is_alive.load(Ordering::Acquire)
+    }
     pub fn subscribe(&mut self, topic: &str, topic_key: i32){
-        self.listener_topic.lock().unwrap().insert(topic_key, topic_cstring(topic));
+        self.listener_topic.lock().unwrap_or_else(|e| e.into_inner()).insert(topic_key, topic_cstring(topic));
         if topic == INTERNAL_CHANNEL_TOPIC {
             self.internal_topic_key.store(topic_key, Ordering::Relaxed);
         }
@@ -204,12 +345,76 @@ impl Listener {
         if self.internal_topic_key.load(Ordering::Relaxed) == topic_key {
             self.internal_topic_key.store(-1, Ordering::Relaxed);
         }
-        self.listener_topic.lock().unwrap().remove(&topic_key);
+        self.listener_topic.lock().unwrap_or_else(|e| e.into_inner()).remove(&topic_key);
     }
 }
 
 #[cfg(test)]
 static FORCE_LISTENER_NEW_ERR: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static INJECT_LISTENER_STREAM_PANIC: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static INJECT_LISTENER_RECV_PANIC: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static INJECT_LISTENER_POLL_ERR: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn test_take_panic_listener_stream() -> bool {
+    INJECT_LISTENER_STREAM_PANIC.swap(false, Ordering::AcqRel)
+}
+#[cfg(not(test))]
+#[inline]
+fn test_take_panic_listener_stream() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn test_take_panic_listener_recv() -> bool {
+    INJECT_LISTENER_RECV_PANIC.swap(false, Ordering::AcqRel)
+}
+#[cfg(not(test))]
+#[inline]
+fn test_take_panic_listener_recv() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn test_take_err_listener_poll() -> bool {
+    INJECT_LISTENER_POLL_ERR.swap(false, Ordering::AcqRel)
+}
+#[cfg(not(test))]
+#[inline]
+fn test_take_err_listener_poll() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) struct ListenerPanicInjectGuard(&'static AtomicBool);
+
+#[cfg(test)]
+impl Drop for ListenerPanicInjectGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_inject_listener_stream_panic() -> ListenerPanicInjectGuard {
+    INJECT_LISTENER_STREAM_PANIC.store(true, Ordering::Release);
+    ListenerPanicInjectGuard(&INJECT_LISTENER_STREAM_PANIC)
+}
+
+#[cfg(test)]
+pub(crate) fn test_inject_listener_recv_panic() -> ListenerPanicInjectGuard {
+    INJECT_LISTENER_RECV_PANIC.store(true, Ordering::Release);
+    ListenerPanicInjectGuard(&INJECT_LISTENER_RECV_PANIC)
+}
+
+#[cfg(test)]
+pub(crate) fn test_inject_listener_poll_err() -> ListenerPanicInjectGuard {
+    INJECT_LISTENER_POLL_ERR.store(true, Ordering::Release);
+    ListenerPanicInjectGuard(&INJECT_LISTENER_POLL_ERR)
+}
 
 #[cfg(test)]
 fn test_force_listener_new_error_load() -> bool {
@@ -235,233 +440,314 @@ pub fn test_force_listener_new_error() -> ForceListenerNewErrorGuard {
     ForceListenerNewErrorGuard
 }
 
-fn do_receive_cb(message_buffer: &Arc<Mutex<MessList>>,
-                 mempools: &Arc<Mutex<MempoolList>>,
-                 senders: &Arc<Mutex<SenderList>>,
+fn has_pending_messages(peers: &PeerList) -> bool {
+    let Ok(list) = peers.lock() else {
+        return false;
+    };
+    list.iter()
+        .any(|slot| slot.state.lock().map(|s| !s.messages.is_empty()).unwrap_or(false))
+}
+
+#[inline]
+fn is_internal_message(mess: &Message, internal_topic_key: &Arc<AtomicI32>) -> bool {
+    let ik = internal_topic_key.load(Ordering::Relaxed);
+    ik >= 0 && mess.listener_topic_key == ik
+}
+
+/// Best-effort internal events do not advance the peer's ack cursor, whereas
+/// durable internal events (`at_least_once_delivery() == true`, e.g.
+/// `subscribed`/`unsubscribed`) must advance it so the sender can ack and
+/// evict them from `unacked` / persistent store.
+#[inline]
+fn advances_ack_cursor(mess: &Message, internal_topic_key: &Arc<AtomicI32>) -> bool {
+    !is_internal_message(mess, internal_topic_key) || mess.at_least_once_delivery()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn do_receive_cb(peers: &PeerList,
                  listener_topic: &Arc<Mutex<HashMap<i32, Arc<CString>>>>,
+                 internal_topic_key: &Arc<AtomicI32>,
+                 is_close: &Arc<AtomicBool>,
                  receive_cb: UCbackIntern,
                  buff_data: &mut Vec<u8>,
                  decomp_scratch: &mut Vec<u8>,
-                 mess_from_buff: &mut Vec<Option<Vec<Message>>>,
                  udata: &UData){
-
-    mess_from_buff.clear();
-    for m in message_buffer.lock().unwrap().iter_mut(){
-        mess_from_buff.push(m.take());
-    }
-    for (ix, mess) in mess_from_buff.drain(..).enumerate(){
-        if let Some(mess) = mess{
-            let topic_from = match senders.lock() {
-                Ok(s) => match s.get(ix) {
-                    Some(sender) => sender.sender_topic.clone(),
-                    None => {
-                        print_error!(&format!("do_receive_cb: sender index out of bounds: {}", ix));
-                        continue;
-                    }
-                },
-                Err(_) => {
-                    print_error!("do_receive_cb: senders lock poisoned");
-                    continue;
-                }
-            };
-            let mut last_mess_num = 0;
-            let mut topic_cstr_cache: HashMap<i32, Arc<CString>> = HashMap::new();
-            let mempool = match mempools.lock() {
-                Ok(mp) => match mp.get(ix) {
-                    Some(m) => m.clone(),
-                    None => {
-                        print_error!(&format!("do_receive_cb: mempool index out of bounds: {}", ix));
-                        continue;
-                    }
-                },
-                Err(_) => {
-                    print_error!("do_receive_cb: mempools lock poisoned");
-                    continue;
-                }
-            };
-            for m in mess{
-                // Important: don't hold the `listener_topic` lock while calling `receive_cb`:
-                // callback can be slow, and we don't want to block subscribe/unsubscribe.
-                if !topic_cstr_cache.contains_key(&m.listener_topic_key) {
-                    let topic = match listener_topic.lock() {
-                        Ok(lt) => lt.get(&m.listener_topic_key).cloned(),
-                        Err(_) => {
-                            print_error!("do_receive_cb: listener_topic lock poisoned");
-                            None
-                        }
-                    };
-                    if let Some(topic) = topic {
-                        topic_cstr_cache.insert(m.listener_topic_key, topic);
-                    }
-                }
-                if let Some(topic_to) = topic_cstr_cache.get(&m.listener_topic_key) {
-                    let mlen = m.get_data(&mempool, buff_data, decomp_scratch);
-                    m.free(&mempool);
-                    receive_cb(topic_to.as_c_str().as_ptr(), 
-                            topic_from.as_c_str().as_ptr(), 
-                            buff_data[..mlen].as_ptr(), mlen, 
-                            udata.0);
-                } else {
-                    print_debug!(&format!("unsubscribe on topic_key {}", m.listener_topic_key));
-                    // Important: always free the message, even if it won't be delivered.
-                    m.free(&mempool);
-                }
-                if m.number_mess > last_mess_num {
-                    last_mess_num = m.number_mess;
-                }
-            }
-            // `topic_from` must live until after `for m in mess` (as_ptr in receive_cb).
-            drop(topic_from);
-            if let Ok(mut senders) = senders.lock() {
-                if let Some(sender) = senders.get_mut(ix) {
-                    if sender.last_mess_num < last_mess_num {
-                        sender.last_mess_num = last_mess_num;
-                    }
-                } else {
-                    print_error!(&format!("do_receive_cb: sender index out of bounds at update: {}", ix));
-                }
-            } else {
-                print_error!("do_receive_cb: senders lock poisoned at update");
-            }
-        }
-    }
-}
-
-fn listener_accept(poll: &Poll, 
-                   address: &mut HashMap<SocketAddr, usize>,
-                   streams: &mut ReadStreamList,
-                   senders: &mut Arc<Mutex<SenderList>>,
-                   listener: &TcpListener,
-                   mempools: &mut Arc<Mutex<MempoolList>>,
-                   messages: &mut Arc<Mutex<MessList>>){
-    
-    loop {
-        match listener.accept() {
-            Ok((mut stream, addr)) => {
-                let _ = stream.set_nodelay(true);
-                let mut token = Token(address.len());
-                let mut ix = usize::MAX;
-                if address.contains_key(&addr){
-                    ix = *address.get(&addr).unwrap();
-                    token = Token(ix);
-                }          
-                if let Ok(()) = poll.registry().register(&mut stream, token, Interest::READABLE){
-                    if ix == usize::MAX{
-                        let mempool = Arc::new(Mutex::new(Mempool::new()));
-                        streams.push(ReadStream{
-                            stream: Some(stream),
-                            is_close: false,
-                            frame: FrameReadState::new(),
-                            mempool: mempool.clone(),
-                        });    
-                        if let Ok(mut s) = senders.lock() {
-                            s.push(Sender{sender_topic: topic_cstring(""), connection_key: -1, last_mess_num: 0, last_mess_num_preview: 0, last_mess_num_saved: 0});
-                        } else {
-                            print_error!("listener_accept: senders lock poisoned");
-                        }
-                        if let Ok(mut mp) = mempools.lock() {
-                            mp.push(mempool);
-                        } else {
-                            print_error!("listener_accept: mempools lock poisoned");
-                        }
-                        if let Ok(mut mb) = messages.lock() {
-                            mb.push(None);
-                        } else {
-                            print_error!("listener_accept: messages lock poisoned");
-                        }
-                        address.insert(addr, streams.len() - 1);
-                    }else{
-                        // Same SocketAddr reconnects: keep index + mempool. New TCP is a new
-                        // session — reset message-number cursor so a restarted peer (numbers
-                        // from 1) is not treated as a duplicate replay. Internal events
-                        // (unsubscribe) must still be delivered.
-                        let mempool = streams[ix].mempool.clone();
-                        streams[ix].frame.abort(&mempool);
-                        if let Ok(mut s) = senders.lock() {
-                            if let Some(sender) = s.get_mut(ix) {
-                                sender.connection_key = -1;
-                                sender.last_mess_num = 0;
-                                sender.last_mess_num_preview = 0;
-                            }
-                        }
-                        streams[ix] = ReadStream{
-                            stream: Some(stream),
-                            is_close: false,
-                            frame: FrameReadState::new(),
-                            mempool,
-                        };
-                    }
-                }else{
-                    print_error!(format!("couldn't poll.registry() stream"));
-                }                
-            }
-            Err(err) => {
-                if err.kind() != io::ErrorKind::WouldBlock && err.kind() != std::io::ErrorKind::Interrupted {
-                    print_error!(&format!("couldn't listener accept: {}", err));
-                }
-                if err.kind() != std::io::ErrorKind::Interrupted{
-                    break;
-                }
-            } 
-        }
-    }
-}
-
-fn read_stream(token: Token,
-               stream: &mut ReadStream,
-               senders: &Arc<Mutex<SenderList>>,
-               db: &Arc<Mutex<dyn Store>>,
-               messages: &Arc<Mutex<MessList>>,
-               receive_thread_cvar: &Arc<(Mutex<bool>, Condvar)>,
-               internal_topic_key: &AtomicI32,
-               status_emitter: &StatusEmitter){
-    let mempool = stream.mempool.clone();
-    if stream.is_close {
+    if is_close.load(Ordering::Acquire) {
         return;
     }
-
-    let mut mess_buff: Vec<Message> = Vec::with_capacity(settings::LISTENER_RECEIVE_FLUSH_BATCH);
-    let mut last_mess_num = 0;
-    if let Ok(senders) = senders.lock(){
-        if let Some(sender) = senders.get(token.0) {
-            last_mess_num = sender.last_mess_num_preview;
+    let snapshot: Vec<Arc<PeerSlot>> = match peers.lock() {
+        Ok(p) => p.clone(),
+        Err(_) => {
+            print_error!("do_receive_cb: peers lock poisoned");
+            return;
+        }
+    };
+    let mut topic_cstr_cache: HashMap<i32, Arc<CString>> = HashMap::new();
+    for slot in snapshot {
+        if is_close.load(Ordering::Acquire) {
+            break;
+        }
+        let (mess, epoch, topic_from) = match slot.state.lock() {
+            Ok(mut state) => {
+                if state.messages.is_empty() {
+                    continue;
+                }
+                (
+                    std::mem::take(&mut state.messages),
+                    state.epoch,
+                    state.sender_topic.clone(),
+                )
+            }
+            Err(_) => {
+                print_error!("do_receive_cb: slot state lock poisoned");
+                continue;
+            }
+        };
+        let mut last_mess_num = 0;
+        for m in mess {
+            // Stop delivering remaining frames if a prior callback stopped or dropped
+            // the listener/client, while still freeing their mempool allocations.
+            if is_close.load(Ordering::Acquire) {
+                m.free(&slot.mempool);
+                continue;
+            }
+            let should_advance = advances_ack_cursor(&m, internal_topic_key);
+            let m_num = m.number_mess;
+            // Important: don't hold the `listener_topic` lock while calling `receive_cb`:
+            // callback can be slow, and we don't want to block subscribe/unsubscribe.
+            if !topic_cstr_cache.contains_key(&m.listener_topic_key) {
+                let topic = listener_topic
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&m.listener_topic_key)
+                    .cloned();
+                if let Some(topic) = topic {
+                    topic_cstr_cache.insert(m.listener_topic_key, topic);
+                }
+            }
+            if let Some(topic_to) = topic_cstr_cache.get(&m.listener_topic_key) {
+                let mlen = m.get_data(&slot.mempool, buff_data, decomp_scratch);
+                m.free(&slot.mempool);
+                receive_cb(
+                    topic_to.as_c_str().as_ptr(),
+                    topic_from.as_c_str().as_ptr(),
+                    buff_data[..mlen].as_ptr(),
+                    mlen,
+                    udata.0,
+                );
+            } else {
+                print_debug!(&format!("unsubscribe on topic_key {}", m.listener_topic_key));
+                // Important: always free the message, even if it won't be delivered.
+                m.free(&slot.mempool);
+            }
+            if should_advance && m_num > last_mess_num {
+                last_mess_num = m_num;
+            }
+        }
+        // `topic_from` must live until after `for m in mess` (as_ptr in receive_cb).
+        drop(topic_from);
+        if let Ok(mut state) = slot.state.lock() {
+            if state.epoch == epoch && state.last_mess_num < last_mess_num {
+                state.last_mess_num = last_mess_num;
+            }
         } else {
-            print_error!(&format!("read_stream: sender index out of bounds for token {}", token.0));
+            print_error!("do_receive_cb: slot state lock poisoned at update");
+        }
+    }
+}
+
+/// First-header peek of an unbound TCP.
+enum Peek {
+    /// Header not complete yet.
+    Wait,
+    Key(i32),
+    /// EOF, error or invalid frame length.
+    Drop,
+}
+
+/// Peek the first frame header for its `connection_key` (nothing is consumed).
+/// `read_closed` comes from the poll event: a peer that closes after a partial header
+/// leaves those bytes peekable forever.
+fn peek_connection_key(tcp: &TcpStream, read_closed: bool) -> Peek {
+    let mut hdr = [0u8; message::WIRE_CONNECTION_KEY_END];
+    match tcp.peek(&mut hdr) {
+        Ok(n) if n == hdr.len() => match message::connection_key_from_wire(&hdr) {
+            Some(connection_key) => Peek::Key(connection_key),
+            None => {
+                print_error!("invalid first frame header");
+                Peek::Drop
+            }
+        },
+        Ok(0) => Peek::Drop,
+        Ok(_) if read_closed => Peek::Drop,
+        Ok(_) => Peek::Wait,
+        Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => Peek::Wait,
+        Err(err) => {
+            print_error!(&format!("pending stream peek: {}", err));
+            Peek::Drop
+        }
+    }
+}
+
+impl Conns {
+    fn accept(&mut self, poll: &Poll, listener: &TcpListener) {
+        loop {
+            match listener.accept() {
+                Ok((mut tcp, _addr)) => {
+                    let _ = tcp.set_nodelay(true);
+                    // Skip tokens still held by live TCPs once `seq` wraps.
+                    let mut token = Token(self.seq % WAKER.0);
+                    self.seq = self.seq.wrapping_add(1);
+                    while self.map.contains_key(&token) {
+                        token = Token(self.seq % WAKER.0);
+                        self.seq = self.seq.wrapping_add(1);
+                    }
+                    if let Ok(()) = poll.registry().register(&mut tcp, token, Interest::READABLE){
+                        self.map.insert(token, Conn::AwaitingKey(tcp));
+                    }else{
+                        print_error!(format!("couldn't poll.registry() stream"));
+                    }
+                }
+                Err(err) => {
+                    if err.kind() != io::ErrorKind::WouldBlock && err.kind() != std::io::ErrorKind::Interrupted {
+                        print_error!(&format!("couldn't listener accept: {}", err));
+                    }
+                    if err.kind() != std::io::ErrorKind::Interrupted{
+                        break;
+                    }
+                }
+            }
         }
     }
 
+    /// Readiness on a TCP: bind it to its sender's slot on the first complete header,
+    /// then read what arrived. A finished TCP is dropped; its slot stays.
+    fn on_ready(&mut self,
+                poll: &Poll,
+                token: Token,
+                read_closed: bool,
+                ctx: &ReadCtx,
+                slots: &mut Slots) {
+        let Some(mut conn) = self.map.remove(&token) else {
+            return;
+        };
+        if let Conn::AwaitingKey(mut tcp) = conn {
+            match peek_connection_key(&tcp, read_closed) {
+                Peek::Wait => {
+                    self.map.insert(token, Conn::AwaitingKey(tcp));
+                    return;
+                }
+                Peek::Drop => {
+                    let _ = poll.registry().deregister(&mut tcp);
+                    return;
+                }
+                Peek::Key(connection_key) => {
+                    let (slot, start) = slots.attach(connection_key, ctx);
+                    match start {
+                        SessionStart::StoreError => {
+                            let _ = poll.registry().deregister(&mut tcp);
+                            return;
+                        }
+                        SessionStart::StoreReset => {
+                            // The sender cleared its store: TCPs of its old session are stale.
+                            self.close_slot(poll, connection_key);
+                        }
+                        SessionStart::Ready => {}
+                    }
+                    conn = Conn::Bound { tcp, slot, frame: FrameReadState::new() };
+                }
+            }
+        }
+        let Conn::Bound { mut tcp, slot, mut frame } = conn else {
+            unreachable!();
+        };
+        let cursor = slots.cursor_mut(slot.connection_key);
+        let is_open = read_conn(&mut tcp, &slot, &mut frame, cursor, ctx);
+        if is_open {
+            self.map.insert(token, Conn::Bound { tcp, slot, frame });
+        } else {
+            frame.abort(&slot.mempool);
+            let _ = poll.registry().deregister(&mut tcp);
+        }
+    }
+
+    /// Drop every TCP bound to `connection_key`.
+    fn close_slot(&mut self, poll: &Poll, connection_key: i32) {
+        self.map.retain(|_, conn| {
+            let Conn::Bound { tcp, slot, frame } = conn else {
+                return true;
+            };
+            if slot.connection_key != connection_key {
+                return true;
+            }
+            frame.abort(&slot.mempool);
+            let _ = poll.registry().deregister(tcp);
+            false
+        });
+    }
+}
+
+impl Slots {
+    /// Reuse the sticky `PeerSlot` for `connection_key` (creating it on first sight)
+    /// and sync its replay cursor / ack state with the store.
+    fn attach(&mut self, connection_key: i32, ctx: &ReadCtx) -> (Arc<PeerSlot>, SessionStart) {
+        let entry = self.entries.entry(connection_key).or_insert_with(|| {
+            let slot = PeerSlot::new(connection_key);
+            if let Ok(mut peers) = ctx.peers.lock() {
+                peers.push(slot.clone());
+            } else {
+                print_error!("Slots::attach: peers lock poisoned");
+            }
+            SlotEntry { slot, cursor: 0 }
+        });
+        let start = start_session(&entry.slot, &mut entry.cursor, ctx);
+        (entry.slot.clone(), start)
+    }
+
+    fn cursor_mut(&mut self, connection_key: i32) -> &mut u64 {
+        &mut self
+            .entries
+            .get_mut(&connection_key)
+            .expect("bound connection always has a slot entry")
+            .cursor
+    }
+}
+
+/// Read everything available on a bound TCP into its slot. Returns `false` once the TCP is done.
+/// `last_mess_num` is the slot's replay cursor (`SlotEntry::cursor`).
+fn read_conn(tcp: &mut TcpStream,
+             slot: &Arc<PeerSlot>,
+             frame: &mut FrameReadState,
+             last_mess_num: &mut u64,
+             ctx: &ReadCtx) -> bool {
+    let ReadCtx { receive_thread_cvar, internal_topic_key, .. } = ctx;
+    let mempool = &slot.mempool;
+    let mut mess_buff: Vec<Message> = Vec::with_capacity(settings::LISTENER_RECEIVE_FLUSH_BATCH);
     let mut is_shutdown = false;
     let mut scratch = [0u8; settings::BYTESTREAM_READ_BUFFER_SIZE];
     loop {
-        let n = {
-            let Some(tcp) = stream.stream.as_mut() else {
+        let n = match tcp.read(&mut scratch) {
+            Ok(0) => {
+                is_shutdown = true;
                 break;
-            };
-            match tcp.read(&mut scratch) {
-                Ok(0) => {
-                    stream.frame.abort(&mempool);
-                    is_shutdown = true;
+            }
+            Ok(n) => n,
+            Err(err) => {
+                let k = err.kind();
+                if k == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if k == io::ErrorKind::WouldBlock {
                     break;
                 }
-                Ok(n) => n,
-                Err(err) => {
-                    let k = err.kind();
-                    if k == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    if k == io::ErrorKind::WouldBlock {
-                        break;
-                    }
-                    print_error!(&format!("read_stream: {}", k));
-                    stream.frame.abort(&mempool);
-                    is_shutdown = true;
-                    break;
-                }
+                print_error!(&format!("read_conn: {}", k));
+                is_shutdown = true;
+                break;
             }
         };
         let mut off = 0;
         while off < n {
-            let (used, outcome) = stream.frame.feed(&scratch[off..n], &mempool);
+            let (used, outcome) = frame.feed(&scratch[off..n], mempool);
             if used == 0 {
                 break;
             }
@@ -473,58 +759,24 @@ fn read_stream(token: Token,
                     break;
                 }
                 FeedOutcome::Frame { mem_pos, mem_len } => {
-                    let Some(mess) = Message::from_alloc(&mempool, mem_pos, mem_len) else {
+                    let Some(mess) = Message::from_alloc(mempool, mem_pos, mem_len) else {
                         is_shutdown = true;
                         break;
                     };
-                    let ik = internal_topic_key.load(Ordering::Relaxed);
-                    let internal = ik >= 0 && mess.listener_topic_key == ik;
-                    if last_mess_num == 0 {
-                        let mut connection_key = None;
-                        let mut sender_topic: Option<Arc<CString>> = None;
-                        if let Ok(mut senders) = senders.lock() {
-                            if let Some(sender) = senders.get_mut(token.0) {
-                                if sender.connection_key == -1 {
-                                    sender.connection_key = mess.connection_key(&mempool);
-                                    sender.sender_topic = topic_cstring(&get_sender_topic(db, sender.connection_key, status_emitter));
-                                }
-                                connection_key = Some(sender.connection_key);
-                                sender_topic = Some(sender.sender_topic.clone());
-                            } else {
-                                print_error!(&format!("read_stream: sender index out of bounds for token {}", token.0));
-                            }
-                        } else {
-                            print_error!("read_stream: senders lock poisoned (init)");
-                        }
-                        if let Some(connection_key) = connection_key {
-                            last_mess_num = get_last_mess_number(
-                                db,
-                                connection_key,
-                                0,
-                                sender_topic.as_ref().and_then(|t| t.to_str().ok()).unwrap_or(""),
-                                status_emitter,
-                            );
-                        }
-                    }
+                    let internal = is_internal_message(&mess, internal_topic_key);
                     // Replay filter is for application payloads. Internal subscribe/unsubscribe
                     // events must still run after a peer restarts (message numbers reset to 1)
-                    // or the same SocketAddr is reused for a new TCP session.
-                    if internal || mess.number_mess > last_mess_num {
-                        if mess.number_mess > last_mess_num {
-                            last_mess_num = mess.number_mess;
+                    // or the same peer reconnects with a new TCP session.
+                    if internal || mess.number_mess > *last_mess_num {
+                        if advances_ack_cursor(&mess, internal_topic_key) && mess.number_mess > *last_mess_num {
+                            *last_mess_num = mess.number_mess;
                         }
                         mess_buff.push(mess);
                         if mess_buff.len() >= settings::LISTENER_RECEIVE_FLUSH_BATCH {
-                            flush_received_messages(
-                                token.0,
-                                &mut mess_buff,
-                                messages,
-                                receive_thread_cvar,
-                                &mempool,
-                            );
+                            flush_received_messages(slot, &mut mess_buff, receive_thread_cvar);
                         }
                     } else {
-                        mess.free(&mempool);
+                        mess.free(mempool);
                     }
                 }
             }
@@ -533,37 +785,64 @@ fn read_stream(token: Token,
             break;
         }
     }
-    flush_received_messages(
-        token.0,
-        &mut mess_buff,
-        messages,
-        receive_thread_cvar,
-        &mempool,
-    );
-    if let Ok(mut senders) = senders.lock(){
-        if let Some(sender) = senders.get_mut(token.0){
-            sender.last_mess_num_preview = last_mess_num;
-        } else {
-            print_error!(&format!("read_stream: sender index out of bounds for token {}", token.0));
-        }
-    }
-    if is_shutdown {
-        if let Some(tcp) = stream.stream.as_ref() {
-            let _ = tcp.shutdown(std::net::Shutdown::Read);
-        }
-        stream.is_close = true;
-    }
+    flush_received_messages(slot, &mut mess_buff, receive_thread_cvar);
+    !is_shutdown
 }
 
-fn cleanup_closed_streams(poll: &Poll, streams: &mut ReadStreamList) {
-    // Drop the TCP fd only. Leave `address` → index and mempool/sender slots intact so a later
-    // accept from the same SocketAddr reclaims its own index (see module docs on `Listener`).
-    for s in streams.iter_mut() {
-        if s.is_close {
-            if let Some(mut tcp) = s.stream.take() {
-                let _ = poll.registry().deregister(&mut tcp);
+/// A new TCP on `slot`: re-read the stored ack and lift the replay `cursor` to it.
+/// A stored ack below the one this listener saved (or a failed ack write) means the sender ran
+/// `clear_stored_messages` and numbers from the stored ack again: the slot restarts from it,
+/// queued messages are dropped and batches already taken by the receive thread no longer move
+/// the ack. Resolves `sender_topic` on first use and on store reset.
+fn start_session(slot: &PeerSlot, cursor: &mut u64, ctx: &ReadCtx) -> SessionStart {
+    // Lock order: db, then slot.state. The db stays locked through the compare: an ack
+    // written in between would otherwise look like a reset.
+    let Ok(mut db) = ctx.db.lock() else {
+        print_error!("start_session: db lock poisoned");
+        return SessionStart::StoreError;
+    };
+    let Some(stored) = get_last_mess_number(&mut *db, slot, ctx) else {
+        return SessionStart::StoreError;
+    };
+    let (is_reset, need_topic) = {
+        let Ok(mut state) = slot.state.lock() else {
+            print_error!("start_session: slot state lock poisoned");
+            return SessionStart::StoreError;
+        };
+        let is_reset = state.store_reset || stored < state.last_mess_num_saved;
+        let need_topic = is_reset || state.sender_topic.as_bytes().is_empty();
+        if !is_reset {
+            state.last_mess_num_saved = stored;
+            state.last_mess_num = state.last_mess_num.max(stored);
+            *cursor = (*cursor).max(stored);
+        } else {
+            print_debug!(&format!(
+                "store reset for connection_key {}: ack {} -> {}",
+                slot.connection_key, state.last_mess_num_saved, stored
+            ));
+            for m in state.messages.drain(..) {
+                m.free(&slot.mempool);
+            }
+            state.epoch += 1;
+            state.store_reset = false;
+            state.last_mess_num = stored;
+            state.last_mess_num_saved = stored;
+            *cursor = stored;
+        }
+        (is_reset, need_topic)
+    };
+    if need_topic {
+        let topic = get_sender_topic(&mut *db, slot.connection_key, &ctx.status_emitter);
+        if !topic.is_empty() {
+            if let Ok(mut state) = slot.state.lock() {
+                state.sender_topic = topic_cstring(&topic);
             }
         }
+    }
+    if is_reset {
+        SessionStart::StoreReset
+    } else {
+        SessionStart::Ready
     }
 }
 
@@ -576,36 +855,48 @@ fn timeout_update_last_mess_number(ctime: u64, prev_time: &mut u64)->bool{
     }
 }
 
-fn update_last_mess_number(senders: &Arc<Mutex<SenderList>>,
+fn update_last_mess_number(peers: &PeerList,
                            db: &Arc<Mutex<dyn Store>>,
-                           status_emitter: &StatusEmitter){
-    let updates: Vec<(usize, i32, u64, Arc<CString>)> = {
-        let senders = senders.lock().unwrap();
-        let mut out = Vec::new();
-        for (ix, sender) in senders.iter().enumerate() {
-            if sender.connection_key >= 0 && sender.last_mess_num_saved < sender.last_mess_num {
-                out.push((
-                    ix,
-                    sender.connection_key,
-                    sender.last_mess_num,
-                    sender.sender_topic.clone(),
+                           status_emitter: &StatusEmitter,
+                           is_close: &Arc<AtomicBool>){
+    let snapshot: Vec<Arc<PeerSlot>> = match peers.lock() {
+        Ok(p) => p.clone(),
+        Err(_) => {
+            print_error!("update_last_mess_number: peers lock poisoned");
+            return;
+        }
+    };
+    let mut updates: Vec<(Arc<PeerSlot>, u64, u64, u64, Arc<CString>)> = Vec::new();
+    for slot in snapshot {
+        if let Ok(state) = slot.state.lock() {
+            if slot.connection_key >= 0
+                && !state.store_reset
+                && state.last_mess_num_saved < state.last_mess_num
+            {
+                updates.push((
+                    slot.clone(),
+                    state.last_mess_num_saved,
+                    state.last_mess_num,
+                    state.epoch,
+                    state.sender_topic.clone(),
                 ));
             }
         }
-        out
-    };
+    }
     if updates.is_empty() {
         return;
     }
-    let mut succeeded: Vec<(usize, u64)> = Vec::with_capacity(updates.len());
+    // (slot, epoch, written ack or `None` when the store was reset under us)
+    let mut succeeded: Vec<(Arc<PeerSlot>, u64, Option<u64>)> = Vec::with_capacity(updates.len());
     {
-        let mut db = db.lock().unwrap();
-        for (ix, connection_key, last_mess_num, sender_topic) in updates {
-            match db.set_last_mess_number_from_listener(connection_key, last_mess_num) {
-                Ok(()) => succeeded.push((ix, last_mess_num)),
+        let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, saved, last_mess_num, epoch, sender_topic) in updates {
+            let connection_key = slot.connection_key;
+            match db.set_last_mess_number_from_listener(connection_key, saved, last_mess_num) {
+                Ok(written) => succeeded.push((slot, epoch, written.then_some(last_mess_num))),
                 Err(err) => {
                     print_error!(&format!("couldn't db.set_last_mess_number: {}", err));
-                    if status_emitter.is_enabled() {
+                    if !is_close.load(Ordering::Acquire) && status_emitter.is_enabled() {
                         let ck = connection_key.to_string();
                         let err_s = err.to_string();
                         status_emitter.emit_msg(
@@ -620,45 +911,51 @@ fn update_last_mess_number(senders: &Arc<Mutex<SenderList>>,
             }
         }
     }
-    if succeeded.is_empty() {
-        return;
-    }
-    let mut senders = senders.lock().unwrap();
-    for (ix, last_mess_num) in succeeded {
-        if let Some(sender) = senders.get_mut(ix) {
-            if sender.connection_key >= 0 && sender.last_mess_num_saved < last_mess_num {
-                sender.last_mess_num_saved = last_mess_num;
+    for (slot, epoch, written) in succeeded {
+        let Ok(mut state) = slot.state.lock() else {
+            continue;
+        };
+        if state.epoch != epoch {
+            continue;
+        }
+        match written {
+            Some(last_mess_num) => {
+                if state.last_mess_num_saved < last_mess_num {
+                    state.last_mess_num_saved = last_mess_num;
+                }
             }
+            None => state.store_reset = true,
         }
     }
 }
 
-fn get_last_mess_number(db: &Arc<Mutex<dyn Store>>, connection_key: i32, default_mess_number: u64,
-                        sender_topic: &str, status_emitter: &StatusEmitter)->u64{
-    match db.lock().unwrap().get_last_mess_number_for_listener(connection_key){
+/// Stored ack of `slot`, `None` on a store error (reported).
+fn get_last_mess_number(db: &mut dyn Store, slot: &PeerSlot, ctx: &ReadCtx) -> Option<u64> {
+    let sender_topic = slot.state.lock().ok()?.sender_topic.clone();
+    match db.get_last_mess_number_for_listener(slot.connection_key){
         Ok(num)=>{
-            num
+            Some(num)
         },
         Err(err)=>{
             print_error!(&format!("couldn't get_last_mess_number_for_listener: {}", err));
-            if status_emitter.is_enabled() {
+            if ctx.status_emitter.is_enabled() {
                 let err_s = err.to_string();
-                status_emitter.emit_msg(
+                ctx.status_emitter.emit_msg(
                     LNR_LISTENER_STORE_ERROR,
-                    sender_topic,
+                    sender_topic.to_str().unwrap_or(""),
                     "",
                     StatusMsg::GetLastMessNumberForListener,
                     &[&err_s],
                 );
             }
-            default_mess_number
+            None
         }
     }
 }
 
-fn get_sender_topic(db: &Arc<Mutex<dyn Store>>, connection_key: i32,
+fn get_sender_topic(db: &mut dyn Store, connection_key: i32,
                     status_emitter: &StatusEmitter)->String{
-    match db.lock().unwrap().get_sender_topic_by_connection_key(connection_key){
+    match db.get_sender_topic_by_connection_key(connection_key){
         Ok(v)=>{
             v
         },
@@ -681,45 +978,48 @@ fn get_sender_topic(db: &Arc<Mutex<dyn Store>>, connection_key: i32,
 }
 
 impl Drop for Listener {
-    fn drop(&mut self) {        
-        self.is_close.store(true, Ordering::Relaxed);
-        receive_thread_notify(&self.receive_thread_cvar);
-        if let Err(err) = self.receive_thread.take().unwrap().join(){
-            print_error!(&format!("wdelay_thread.join, {:?}", err));
-        }      
+    fn drop(&mut self) {
+        // Stop socket reads first so no new frames arrive after receive_thread exits.
         if let Err(err) = self.waker.wake() {
             print_error!(&format!("unable to wake stream thread: {}", err));
         }
-        if let Err(err) = self.stream_thread.take().unwrap().join(){
-            print_error!(&format!("stream_thread.join, {:?}", err));
+        if let Some(handle) = self.stream_thread.take() {
+            // Skip self-join if dropped from within the thread itself.
+            if handle.thread().id() != thread::current().id() {
+                if let Err(err) = handle.join() {
+                    print_error!(&format!("stream_thread.join, {:?}", err));
+                }
+            }
+        }
+        self.is_close.store(true, Ordering::Release);
+        receive_thread_notify(&self.receive_thread_cvar);
+        if let Some(handle) = self.receive_thread.take() {
+            // Skip self-join if stopped/dropped from inside `receive_cb`.
+            if handle.thread().id() != thread::current().id() {
+                if let Err(err) = handle.join() {
+                    print_error!(&format!("receive_thread.join, {:?}", err));
+                }
+            }
         }
     }
 }
 
 fn flush_received_messages(
-    token: usize,
+    slot: &PeerSlot,
     mess_buff: &mut Vec<Message>,
-    messages: &Arc<Mutex<MessList>>,
     receive_thread_cvar: &Arc<(Mutex<bool>, Condvar)>,
-    mempool: &Arc<Mutex<Mempool>>,
 ) {
     if mess_buff.is_empty() {
         return;
     }
     let (lock, cvar) = &**receive_thread_cvar;
     if let Ok(mut started) = lock.lock() {
-        if let Ok(mut mess_lock) = messages.lock() {
-            if let Some(slot) = mess_lock.get_mut(token) {
-                if let Some(mess_for_receive) = slot.as_mut() {
-                    mess_for_receive.append(mess_buff);
-                } else {
-                    *slot = Some(std::mem::take(mess_buff));
-                }
-            } else {
-                print_error!(&format!("read_stream: messages index out of bounds for token {}", token));
-                for m in mess_buff.drain(..) {
-                    m.free(mempool);
-                }
+        if let Ok(mut state) = slot.state.lock() {
+            state.messages.append(mess_buff);
+        } else {
+            print_error!("flush_received_messages: slot state lock poisoned");
+            for m in mess_buff.drain(..) {
+                m.free(&slot.mempool);
             }
         }
         // Always wake: skipping notify when *started is already true can miss
@@ -731,7 +1031,7 @@ fn flush_received_messages(
 
 fn receive_thread_notify(receive_thread_cvar: &Arc<(Mutex<bool>, Condvar)>){
     let (lock, cvar) = &**receive_thread_cvar;
-    *lock.lock().unwrap() = true;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
     cvar.notify_one();
 }
 
@@ -816,64 +1116,49 @@ mod tests {
         std::mem::transmute::<*mut libc::c_void, UData>(ptr)
     }
 
-    fn test_sender_slot(topic: &str) -> Sender {
-        Sender {
-            sender_topic: topic_cstring(topic),
-            connection_key: 1,
-            last_mess_num: 0,
-            last_mess_num_preview: 0,
-            last_mess_num_saved: 0,
-        }
+    fn test_peer_slot(topic: &str) -> Arc<PeerSlot> {
+        let slot = PeerSlot::new(1);
+        slot.state.lock().unwrap().sender_topic = topic_cstring(topic);
+        slot
     }
 
     fn call_do_receive_cb(
-        messages: &Arc<Mutex<MessList>>,
-        mempools: &Arc<Mutex<MempoolList>>,
-        senders: &Arc<Mutex<SenderList>>,
+        peers: &PeerList,
         listener_topic: &Arc<Mutex<HashMap<i32, Arc<CString>>>>,
         buff: &mut Vec<u8>,
         udata: &UData,
     ) {
         let mut scratch = Vec::new();
-        let mut mess_from_buff = Vec::new();
+        let no_internal = Arc::new(AtomicI32::new(-1));
+        let is_close = Arc::new(AtomicBool::new(false));
         do_receive_cb(
-            messages,
-            mempools,
-            senders,
+            peers,
             listener_topic,
+            &no_internal,
+            &is_close,
             test_receive_cb,
             buff,
             &mut scratch,
-            &mut mess_from_buff,
             udata,
         );
     }
 
     #[test]
     fn do_receive_cb_calls_callback_for_subscribed_topic() {
-        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
-        let mempool: Arc<Mutex<Mempool>> = Arc::new(Mutex::new(Mempool::new()));
-        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
-        let senders: Arc<Mutex<SenderList>> = Arc::new(Mutex::new(vec![test_sender_slot("from_topic")]));
+        let slot = test_peer_slot("from_topic");
+        let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
         let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
             Arc::new(Mutex::new(HashMap::from([(7, topic_cstring("to_topic"))])));
 
         let data = b"hello";
-        let msg = Message::new(mempool.clone(), 1, 7, 1, data, false).unwrap();
-        messages.lock().unwrap()[0] = Some(vec![msg]);
+        let msg = Message::new(slot.mempool.clone(), 1, 7, 1, data, false).unwrap();
+        slot.state.lock().unwrap().messages.push(msg);
 
         let (udata_ptr, raw_mutex) = make_udata_ptr();
         let udata = unsafe { udata_from_ptr(udata_ptr) };
         let mut buff = vec![0u8; 16];
 
-        call_do_receive_cb(
-            &messages,
-            &mempools,
-            &senders,
-            &listener_topic,
-            &mut buff,
-            &udata,
-        );
+        call_do_receive_cb(&peers, &listener_topic, &mut buff, &udata);
 
         let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
         unsafe { drop(Box::from_raw(raw_mutex)); }
@@ -886,28 +1171,19 @@ mod tests {
 
     #[test]
     fn do_receive_cb_does_not_call_callback_for_unsubscribed_topic() {
-        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
-        let mempool: Arc<Mutex<Mempool>> = Arc::new(Mutex::new(Mempool::new()));
-        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
-        let senders: Arc<Mutex<SenderList>> = Arc::new(Mutex::new(vec![test_sender_slot("from_topic")]));
+        let slot = test_peer_slot("from_topic");
+        let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
         let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
-        let msg = Message::new(mempool.clone(), 1, 123, 1, b"hello", false).unwrap();
-        messages.lock().unwrap()[0] = Some(vec![msg]);
+        let msg = Message::new(slot.mempool.clone(), 1, 123, 1, b"hello", false).unwrap();
+        slot.state.lock().unwrap().messages.push(msg);
 
         let (udata_ptr, raw_mutex) = make_udata_ptr();
         let udata = unsafe { udata_from_ptr(udata_ptr) };
         let mut buff = vec![0u8; 16];
 
-        call_do_receive_cb(
-            &messages,
-            &mempools,
-            &senders,
-            &listener_topic,
-            &mut buff,
-            &udata,
-        );
+        call_do_receive_cb(&peers, &listener_topic, &mut buff, &udata);
 
         let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
         unsafe { drop(Box::from_raw(raw_mutex)); }
@@ -917,28 +1193,19 @@ mod tests {
 
     #[test]
     fn do_receive_cb_does_not_panic_on_nul_in_topics() {
-        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
-        let mempool: Arc<Mutex<Mempool>> = Arc::new(Mutex::new(Mempool::new()));
-        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
-        let senders: Arc<Mutex<SenderList>> = Arc::new(Mutex::new(vec![test_sender_slot("from\0topic")]));
+        let slot = test_peer_slot("from\0topic");
+        let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
         let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
             Arc::new(Mutex::new(HashMap::from([(7, topic_cstring("to\0topic"))])));
 
-        let msg = Message::new(mempool.clone(), 1, 7, 1, b"hello", false).unwrap();
-        messages.lock().unwrap()[0] = Some(vec![msg]);
+        let msg = Message::new(slot.mempool.clone(), 1, 7, 1, b"hello", false).unwrap();
+        slot.state.lock().unwrap().messages.push(msg);
 
         let (udata_ptr, raw_mutex) = make_udata_ptr();
         let udata = unsafe { udata_from_ptr(udata_ptr) };
         let mut buff = vec![0u8; 16];
 
-        call_do_receive_cb(
-            &messages,
-            &mempools,
-            &senders,
-            &listener_topic,
-            &mut buff,
-            &udata,
-        );
+        call_do_receive_cb(&peers, &listener_topic, &mut buff, &udata);
 
         let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
         unsafe { drop(Box::from_raw(raw_mutex)); }
@@ -951,10 +1218,8 @@ mod tests {
 
     #[test]
     fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
-        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
-        let mempool: Arc<Mutex<Mempool>> = Arc::new(Mutex::new(Mempool::new()));
-        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
-        let senders: Arc<Mutex<SenderList>> = Arc::new(Mutex::new(vec![test_sender_slot("from_topic")]));
+        let slot = test_peer_slot("from_topic");
+        let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
         let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
             Arc::new(Mutex::new(HashMap::from([(7, topic_cstring("to_topic"))])));
 
@@ -970,15 +1235,12 @@ mod tests {
         let expected = producers * per_producer;
 
         // Consumer thread: wait for notifications and drain via do_receive_cb.
-        let messages_c = messages.clone();
-        let mempools_c = mempools.clone();
-        let senders_c = senders.clone();
+        let peers_c = peers.clone();
         let listener_topic_c = listener_topic.clone();
         let cvar_c = receive_thread_cvar.clone();
         let consumer = std::thread::spawn(move || {
             let mut buff = vec![0u8; 64];
             let mut scratch = Vec::new();
-            let mut mess_from_buff = Vec::new();
             let start = std::time::Instant::now();
             loop {
                 let raw_mutex = raw_mutex_addr as *const Mutex<Vec<CbRecord>>;
@@ -993,11 +1255,7 @@ mod tests {
                 // Wait until we likely have new messages.
                 let (lock, cvar) = &*cvar_c;
                 let mut started = lock.lock().unwrap();
-                let has_pending = messages_c
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|m: &Option<Vec<Message>>| m.is_some());
+                let has_pending = has_pending_messages(&peers_c);
                 if !*started && !has_pending {
                     let (s, _timeout) = cvar.wait_timeout(started, Duration::from_millis(50)).unwrap();
                     started = s;
@@ -1005,15 +1263,16 @@ mod tests {
                 *started = false;
                 drop(started);
 
+                let no_internal = Arc::new(AtomicI32::new(-1));
+                let is_close = Arc::new(AtomicBool::new(false));
                 do_receive_cb(
-                    &messages_c,
-                    &mempools_c,
-                    &senders_c,
+                    &peers_c,
                     &listener_topic_c,
+                    &no_internal,
+                    &is_close,
                     test_receive_cb,
                     &mut buff,
                     &mut scratch,
-                    &mut mess_from_buff,
                     &udata,
                 );
             }
@@ -1022,22 +1281,13 @@ mod tests {
         // Producers: push messages concurrently and notify consumer.
         let mut joins = Vec::new();
         for p in 0..producers {
-            let messages_p = messages.clone();
-            let mempool_p = mempool.clone();
+            let slot_p = slot.clone();
             let cvar_p = receive_thread_cvar.clone();
             joins.push(std::thread::spawn(move || {
                 for i in 0..per_producer {
                     let number = (p * per_producer + i) as u64 + 1;
-                    let msg = Message::new(mempool_p.clone(), 1, 7, number, b"x", false).unwrap();
-                    let mut guard = messages_p.lock().unwrap();
-                    if let Some(slot) = guard.get_mut(0) {
-                        if let Some(v) = slot.as_mut() {
-                            v.push(msg);
-                        } else {
-                            *slot = Some(vec![msg]);
-                        }
-                    }
-                    drop(guard);
+                    let msg = Message::new(slot_p.mempool.clone(), 1, 7, number, b"x", false).unwrap();
+                    slot_p.state.lock().unwrap().messages.push(msg);
 
                     // Notify consumer.
                     let (lock, cvar) = &*cvar_p;
@@ -1088,21 +1338,11 @@ mod tests {
         while start.elapsed() < Duration::from_secs(2) {
             match server.read(&mut scratch) {
                 Ok(0) => panic!("peer closed before split header"),
-                Ok(n) => {
-                    let mut off = 0;
-                    while off < n {
-                        let (used, outcome) = frame.feed(&scratch[off..n], &mempool);
-                        off += used;
-                        match outcome {
-                            FeedOutcome::NeedMore => {
-                                got_partial = true;
-                                break;
-                            }
-                            FeedOutcome::Frame { .. } => panic!("complete frame from header fragment"),
-                            FeedOutcome::Shutdown => panic!("shutdown on header fragment"),
-                        }
-                    }
-                }
+                Ok(n) => match frame.feed(&scratch[..n], &mempool).1 {
+                    FeedOutcome::NeedMore => got_partial = true,
+                    FeedOutcome::Frame { .. } => panic!("complete frame from header fragment"),
+                    FeedOutcome::Shutdown => panic!("shutdown on header fragment"),
+                },
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     if got_partial {
                         break;
@@ -1137,18 +1377,12 @@ mod tests {
             match server.read(&mut scratch) {
                 Ok(0) => panic!("eof before complete frame"),
                 Ok(n) => {
-                    let mut off = 0;
-                    while off < n {
-                        let (used, outcome) = frame.feed(&scratch[off..n], &mempool);
-                        off += used;
-                        match outcome {
-                            FeedOutcome::Frame { mem_pos, mem_len } => {
-                                decoded = Message::from_alloc(&mempool, mem_pos, mem_len);
-                                break;
-                            }
-                            FeedOutcome::NeedMore => break,
-                            FeedOutcome::Shutdown => panic!("shutdown finishing split frame"),
+                    match frame.feed(&scratch[..n], &mempool).1 {
+                        FeedOutcome::Frame { mem_pos, mem_len } => {
+                            decoded = Message::from_alloc(&mempool, mem_pos, mem_len);
                         }
+                        FeedOutcome::NeedMore => {}
+                        FeedOutcome::Shutdown => panic!("shutdown finishing split frame"),
                     }
                     if decoded.is_some() {
                         break;
@@ -1167,5 +1401,614 @@ mod tests {
         let mut decomp = Vec::new();
         let n = decoded.get_data(&mempool, &mut out, &mut decomp);
         assert_eq!(&out[..n], b"split-tcp");
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn test_ctx() -> ReadCtx {
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("listener_conns_test", ":memory:").unwrap()));
+        ReadCtx {
+            peers: Arc::new(Mutex::new(Vec::new())),
+            db,
+            receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
+            internal_topic_key: Arc::new(AtomicI32::new(-1)),
+            status_emitter: StatusEmitter::new(),
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn wire_frame(connection_key: i32, number: u64) -> Vec<u8> {
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let msg = Message::new(mempool.clone(), connection_key, 7, number, b"slot", false).unwrap();
+        let mut wire = Vec::new();
+        assert!(msg.to_stream(&mempool, &mut wire));
+        wire
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn connect_and_send(addr: std::net::SocketAddr, connection_key: i32, number: u64) -> std::net::TcpStream {
+        use std::io::Write;
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client.write_all(&wire_frame(connection_key, number)).unwrap();
+        client
+    }
+
+    /// Test harness for the stream thread's poll loop.
+    #[cfg(feature = "sqlite")]
+    struct Harness {
+        poll: Poll,
+        listener: TcpListener,
+        conns: Conns,
+        slots: Slots,
+        ctx: ReadCtx,
+    }
+
+    #[cfg(feature = "sqlite")]
+    impl Harness {
+        fn new() -> Self {
+            let poll = Poll::new().unwrap();
+            let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            poll.registry().register(&mut listener, SERVER, Interest::READABLE).unwrap();
+            Harness { poll, listener, conns: Conns::default(), slots: Slots::default(), ctx: test_ctx() }
+        }
+
+        fn addr(&self) -> std::net::SocketAddr {
+            self.listener.local_addr().unwrap()
+        }
+
+        /// Run the poll loop until `done` holds (panics after 2 s).
+        fn pump_until(&mut self, done: impl Fn(&Harness) -> bool) {
+            let mut events = Events::with_capacity(16);
+            let start = std::time::Instant::now();
+            while !done(self) {
+                assert!(start.elapsed() < Duration::from_secs(2), "pump_until timed out");
+                self.poll.poll(&mut events, Some(Duration::from_millis(20))).unwrap();
+                for ev in &events {
+                    match ev.token() {
+                        SERVER => self.conns.accept(&self.poll, &self.listener),
+                        token => self.conns.on_ready(&self.poll, token, ev.is_read_closed(),
+                                                     &self.ctx, &mut self.slots),
+                    }
+                }
+            }
+        }
+
+        fn received(&self, connection_key: i32) -> Vec<u64> {
+            self.slots
+                .entries
+                .get(&connection_key)
+                .map(|e| {
+                    e.slot
+                        .state
+                        .lock()
+                        .unwrap()
+                        .messages
+                        .iter()
+                        .map(|m| m.number_mess)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn reconnect_shares_slot_while_old_tcp_drains() {
+        use std::io::Write;
+        let mut h = Harness::new();
+        let addr = h.addr();
+
+        let mut first = connect_and_send(addr, 42, 1);
+        h.pump_until(|h| h.received(42).len() == 1);
+
+        // Reconnect from a new ephemeral port: same slot, both TCPs stay open. The resend of 1
+        // is a duplicate even though the stored ack (0) lags.
+        let mut second = connect_and_send(addr, 42, 1);
+        assert_ne!(second.local_addr().unwrap().port(), first.local_addr().unwrap().port());
+        h.pump_until(|h| {
+            h.conns.map.len() == 2
+                && h.conns.map.values().all(|c| matches!(c, Conn::Bound { .. }))
+        });
+        second.write_all(&wire_frame(42, 2)).unwrap();
+        h.pump_until(|h| h.received(42).len() == 2);
+
+        // Tail written to the old TCP after the new one is bound: the slot cursor filters
+        // what the new TCP already delivered.
+        first.write_all(&wire_frame(42, 2)).unwrap();
+        first.write_all(&wire_frame(42, 3)).unwrap();
+        h.pump_until(|h| h.received(42).last() == Some(&3));
+        assert_eq!(h.received(42), vec![1, 2, 3]);
+        assert_eq!(h.ctx.peers.lock().unwrap().len(), 1);
+
+        // Old TCP closes; the slot and the new TCP stay.
+        drop(first);
+        h.pump_until(|h| h.conns.map.len() == 1);
+
+        let _other = connect_and_send(addr, 7, 1);
+        h.pump_until(|h| h.received(7).len() == 1);
+        let p = h.ctx.peers.lock().unwrap();
+        assert_eq!((p[0].connection_key, p[1].connection_key), (42, 7));
+        assert_eq!(h.slots.entries.len(), 2);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn store_reset_restarts_slot() {
+        use std::io::Write;
+        let mut h = Harness::new();
+        let mut old = connect_and_send(h.addr(), 42, 1);
+        old.write_all(&wire_frame(42, 2)).unwrap();
+        h.pump_until(|h| h.received(42).len() == 2);
+        // The listener saved ack 2, then the sender cleared its store (stored ack is 0 again).
+        {
+            let mut s = h.slots.entries[&42].slot.state.lock().unwrap();
+            s.last_mess_num = 2;
+            s.last_mess_num_saved = 2;
+        }
+
+        // Restarted sender numbers from 1: the old session's TCP and queue are dropped.
+        let _new = connect_and_send(h.addr(), 42, 1);
+        h.pump_until(|h| h.received(42) == vec![1]);
+        assert_eq!(h.conns.map.len(), 1);
+        let s = h.slots.entries[&42].slot.state.lock().unwrap();
+        assert_eq!((s.epoch, s.last_mess_num, s.last_mess_num_saved), (1, 0, 0));
+        assert_eq!(h.slots.entries[&42].cursor, 1);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ack_write_detects_store_reset() {
+        let ctx = test_ctx();
+        let mut db = ctx.db.lock().unwrap();
+        // No row yet (bind-time read failed): counts as 0 for the first save only.
+        assert!(!db.set_last_mess_number_from_listener(41, 2, 4).unwrap());
+        assert!(db.set_last_mess_number_from_listener(41, 0, 4).unwrap());
+        assert_eq!(db.get_last_mess_number_for_listener(41).unwrap(), 4);
+        assert_eq!(db.get_last_mess_number_for_listener(42).unwrap(), 0);
+        assert!(db.set_last_mess_number_from_listener(42, 0, 3).unwrap());
+        assert_eq!(db.get_last_mess_number_for_listener(42).unwrap(), 3);
+        drop(db);
+
+        // Saved 5 but the store holds 3: a reset, nothing written.
+        let slot = PeerSlot::new(42);
+        {
+            let mut s = slot.state.lock().unwrap();
+            s.sender_topic = topic_cstring("s");
+            s.last_mess_num = 7;
+            s.last_mess_num_saved = 5;
+        }
+        ctx.peers.lock().unwrap().push(slot.clone());
+        let is_close = Arc::new(AtomicBool::new(false));
+        update_last_mess_number(&ctx.peers, &ctx.db, &ctx.status_emitter, &is_close);
+        assert!(slot.state.lock().unwrap().store_reset);
+        assert_eq!(ctx.db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap(), 3);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn replay_is_dropped() {
+        use std::io::Write;
+        let mut h = Harness::new();
+        let mut tcp = connect_and_send(h.addr(), 42, 1);
+        // Replay of 1 on the same TCP is dropped; frames arrive in order, so 2 marks the end.
+        tcp.write_all(&wire_frame(42, 1)).unwrap();
+        tcp.write_all(&wire_frame(42, 2)).unwrap();
+        h.pump_until(|h| h.received(42).last() == Some(&2));
+        assert_eq!(h.received(42), vec![1, 2]);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn connection_closed_mid_header_is_dropped() {
+        use std::io::Write;
+        let mut h = Harness::new();
+        let mut client = std::net::TcpStream::connect(h.addr()).unwrap();
+        client.write_all(&[0, 0, 0]).unwrap();
+        h.pump_until(|h| h.conns.map.len() == 1);
+        assert!(
+            h.conns.map.values().all(|c| matches!(c, Conn::AwaitingKey(_))),
+            "partial header waits unbound"
+        );
+
+        drop(client);
+        h.pump_until(|h| h.conns.map.is_empty());
+        assert!(h.ctx.peers.lock().unwrap().is_empty(), "no slot for an unidentified peer");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn internal_channel_messages_do_not_advance_last_mess_num() {
+        use std::io::Write;
+        let mut h = Harness::new();
+        let internal_key = 99;
+        h.ctx.internal_topic_key.store(internal_key, Ordering::Relaxed);
+
+        let make_frame = |ck: i32, topic_key: i32, number: u64, at_least_once: bool| {
+            let mempool = Arc::new(Mutex::new(Mempool::new()));
+            let msg = Message::new(mempool.clone(), ck, topic_key, number, b"p", at_least_once).unwrap();
+            let mut wire = Vec::new();
+            assert!(msg.to_stream(&mempool, &mut wire));
+            wire
+        };
+
+        let mut peer = std::net::TcpStream::connect(h.addr()).unwrap();
+        // Best-effort internal event with a high number must not advance the ack cursor
+        // or cause a subsequent lower-numbered app message to be dropped.
+        peer.write_all(&make_frame(10, internal_key, 100, false)).unwrap();
+        peer.write_all(&make_frame(10, 1, 5, false)).unwrap();
+        h.pump_until(|h| h.received(10) == vec![100, 5]);
+
+        let mut topics: HashMap<i32, Arc<CString>> = HashMap::new();
+        topics.insert(internal_key, Arc::new(CString::new("__#internal_channel").unwrap()));
+        topics.insert(1, Arc::new(CString::new("app").unwrap()));
+        let listener_topic = Arc::new(Mutex::new(topics));
+
+        extern "C" fn noop_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            _udata: *mut libc::c_void,
+        ) {}
+
+        let is_close = Arc::new(AtomicBool::new(false));
+        let mut buff_data = Vec::new();
+        let mut decomp_scratch = Vec::new();
+        do_receive_cb(
+            &h.ctx.peers,
+            &listener_topic,
+            &h.ctx.internal_topic_key,
+            &is_close,
+            noop_cb,
+            &mut buff_data,
+            &mut decomp_scratch,
+            &UData::null(),
+        );
+
+        let slot = h.ctx.peers.lock().unwrap()[0].clone();
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 5);
+
+        // Durable internal event (e.g. subscribed/unsubscribed, at_least_once = true)
+        // must advance the ack cursor in both read_conn (replay filter) and do_receive_cb.
+        peer.write_all(&make_frame(10, internal_key, 100, true)).unwrap();
+        h.pump_until(|h| h.received(10) == vec![100]);
+        do_receive_cb(
+            &h.ctx.peers,
+            &listener_topic,
+            &h.ctx.internal_topic_key,
+            &is_close,
+            noop_cb,
+            &mut buff_data,
+            &mut decomp_scratch,
+            &UData::null(),
+        );
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 100);
+
+        // Verify read_conn's replay cursor also advanced to 100: #50 is dropped, #101 passes.
+        peer.write_all(&make_frame(10, 1, 50, false)).unwrap();
+        peer.write_all(&make_frame(10, 1, 101, false)).unwrap();
+        h.pump_until(|h| h.received(10) == vec![101]);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn update_last_mess_number_skips_status_callback_when_closed() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::store::sqlite::Sqlite;
+
+        extern "C" fn count_status_cb(
+            _kind: libc::c_int,
+            _topic: *const libc::c_char,
+            _peer: *const libc::c_char,
+            _message: *const libc::c_char,
+            udata: *mut libc::c_void,
+        ) {
+            let calls = unsafe { &*(udata as *const AtomicUsize) };
+            calls.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_status_close_test_{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&db_path);
+        let db_str = db_path.to_str().unwrap().to_string();
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            Sqlite::new("status_close_test", &db_str).unwrap(),
+        ));
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute("DROP TABLE conn_mess_number", []).unwrap();
+        }
+
+        let slot = PeerSlot::new(42);
+        {
+            let mut s = slot.state.lock().unwrap();
+            s.sender_topic = topic_cstring("s");
+            s.last_mess_num = 7;
+            s.last_mess_num_saved = 5;
+        }
+        let peers: PeerList = Arc::new(Mutex::new(vec![slot]));
+
+        let calls = AtomicUsize::new(0);
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(
+            Some(count_status_cb),
+            UData(&calls as *const AtomicUsize as *mut libc::c_void),
+        );
+
+        let closed = Arc::new(AtomicBool::new(true));
+        update_last_mess_number(&peers, &db, &emitter, &closed);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let open = Arc::new(AtomicBool::new(false));
+        update_last_mess_number(&peers, &db, &emitter, &open);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_str));
+        let _ = std::fs::remove_file(format!("{}-shm", db_str));
+    }
+
+    #[test]
+    fn do_receive_cb_stops_mid_batch_when_closed_in_callback() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct StopCtx {
+            is_close: Arc<AtomicBool>,
+            calls: AtomicUsize,
+        }
+
+        extern "C" fn stop_on_first_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const StopCtx) };
+            ctx.calls.fetch_add(1, Ordering::SeqCst);
+            ctx.is_close.store(true, Ordering::Release);
+        }
+
+        let slot = test_peer_slot("peer");
+        {
+            let mut st = slot.state.lock().unwrap();
+            for num in 1..=3 {
+                let m = Message::new(slot.mempool.clone(), 1, 7, num, b"payload", true).unwrap();
+                st.messages.push(m);
+            }
+        }
+        let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
+        let mut topics = HashMap::new();
+        topics.insert(7, topic_cstring("app"));
+        let listener_topic = Arc::new(Mutex::new(topics));
+        let no_internal = Arc::new(AtomicI32::new(-1));
+        let is_close = Arc::new(AtomicBool::new(false));
+        let ctx = StopCtx {
+            is_close: is_close.clone(),
+            calls: AtomicUsize::new(0),
+        };
+        let udata = unsafe { udata_from_ptr(&ctx as *const StopCtx as *mut libc::c_void) };
+        let mut buff = Vec::new();
+        let mut scratch = Vec::new();
+
+        do_receive_cb(
+            &peers,
+            &listener_topic,
+            &no_internal,
+            &is_close,
+            stop_on_first_cb,
+            &mut buff,
+            &mut scratch,
+            &udata,
+        );
+
+        assert_eq!(ctx.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 1);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn listener_drop_from_receive_cb_does_not_panic_self_join() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use crate::store::sqlite::Sqlite;
+
+        struct Ctx {
+            listener: Mutex<Option<Listener>>,
+            done: AtomicBool,
+            calls: AtomicUsize,
+        }
+
+        extern "C" fn drop_self_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            ctx.calls.fetch_add(1, Ordering::SeqCst);
+            let l = ctx.listener.lock().unwrap().take();
+            drop(l);
+            ctx.done.store(true, Ordering::SeqCst);
+        }
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            Sqlite::new("drop_self_test", ":memory:").unwrap(),
+        ));
+        let topic_key = db.lock().unwrap().get_topic_key("app").unwrap();
+        let mut subs = HashMap::new();
+        subs.insert(topic_key, "app".to_string());
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+
+        let ctx = Arc::new(Ctx {
+            listener: Mutex::new(None),
+            done: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        let udata = UData(Arc::as_ptr(&ctx) as *mut libc::c_void);
+        let listener = Listener::new(
+            tcp_listener,
+            db,
+            "drop_self_src",
+            &subs,
+            drop_self_cb,
+            udata,
+            StatusEmitter::new(),
+        )
+        .unwrap();
+        *ctx.listener.lock().unwrap() = Some(listener);
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let mut wire = Vec::new();
+        for num in 1..=3 {
+            let msg = Message::new(mempool.clone(), 77, topic_key, num, b"hi", false).unwrap();
+            assert!(msg.to_stream(&mempool, &mut wire));
+        }
+        let mut peer = std::net::TcpStream::connect(addr).unwrap();
+        peer.write_all(&wire).unwrap();
+
+        let start = std::time::Instant::now();
+        while !ctx.done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert!(ctx.done.load(Ordering::SeqCst), "receive_cb should complete without self-join panic");
+        assert_eq!(ctx.calls.load(Ordering::SeqCst), 1, "remaining frames in batch must not be delivered after drop");
+        assert!(ctx.listener.lock().unwrap().is_none());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn listener_drop_from_callback_skips_status_callback_on_final_flush_error() {
+        use std::io::Write;
+        use std::sync::atomic::AtomicUsize;
+        use crate::store::sqlite::Sqlite;
+
+        struct TempDbGuard(String);
+        impl Drop for TempDbGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_file(format!("{}-wal", self.0));
+                let _ = std::fs::remove_file(format!("{}-shm", self.0));
+            }
+        }
+
+        struct Ctx {
+            listener: Mutex<Option<Listener>>,
+            status_after_close: AtomicUsize,
+            receive: AtomicUsize,
+            closing: AtomicBool,
+            done: AtomicBool,
+            db_path: String,
+        }
+
+        extern "C" fn status_cb(
+            _kind: libc::c_int,
+            _topic: *const libc::c_char,
+            _peer: *const libc::c_char,
+            _message: *const libc::c_char,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            if ctx.closing.load(Ordering::SeqCst) {
+                ctx.status_after_close.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        extern "C" fn receive_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            ctx.receive.fetch_add(1, Ordering::SeqCst);
+            if let Ok(conn) = rusqlite::Connection::open(&ctx.db_path) {
+                let _ = conn.execute("DROP TABLE conn_mess_number", []);
+            }
+            ctx.closing.store(true, Ordering::SeqCst);
+            let l = ctx.listener.lock().unwrap().take();
+            drop(l);
+            ctx.done.store(true, Ordering::SeqCst);
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_listener_drop_final_flush_status_{}.sqlite",
+            std::process::id()
+        ));
+        let db_str = db_path.to_str().unwrap().to_string();
+        let _cleanup = TempDbGuard(db_str.clone());
+        let _ = std::fs::remove_file(&db_path);
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            Sqlite::new("drop_flush_status", &db_str).unwrap(),
+        ));
+        let topic_key = db.lock().unwrap().get_topic_key("app").unwrap();
+        let mut subs = HashMap::new();
+        subs.insert(topic_key, "app".to_string());
+
+        let tcp_listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+
+        let ctx = Arc::new(Ctx {
+            listener: Mutex::new(None),
+            status_after_close: AtomicUsize::new(0),
+            receive: AtomicUsize::new(0),
+            closing: AtomicBool::new(false),
+            done: AtomicBool::new(false),
+            db_path: db_str,
+        });
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(
+            Some(status_cb),
+            UData(Arc::as_ptr(&ctx) as *mut libc::c_void),
+        );
+        let listener = Listener::new(
+            tcp_listener,
+            db.clone(),
+            "drop_flush_status_src",
+            &subs,
+            receive_cb,
+            UData(Arc::as_ptr(&ctx) as *mut libc::c_void),
+            emitter,
+        )
+        .unwrap();
+        *ctx.listener.lock().unwrap() = Some(listener);
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let msg = Message::new(mempool.clone(), 77, topic_key, 1, b"hi", true).unwrap();
+        let mut wire = Vec::new();
+        assert!(msg.to_stream(&mempool, &mut wire));
+        let mut peer = std::net::TcpStream::connect(addr).unwrap();
+        peer.write_all(&wire).unwrap();
+
+        let start = std::time::Instant::now();
+        while !ctx.done.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Allow the listener thread to complete its final ack flush and exit.
+        thread::sleep(Duration::from_millis(200));
+
+        assert!(ctx.done.load(Ordering::SeqCst));
+        assert_eq!(ctx.receive.load(Ordering::SeqCst), 1);
+        assert!(ctx.listener.lock().unwrap().is_none());
+        assert!(
+            db.lock()
+                .unwrap()
+                .set_last_mess_number_from_listener(77, 0, 1)
+                .is_err(),
+            "conn_mess_number should be dropped so final flush hits a store error"
+        );
+        assert_eq!(
+            ctx.status_after_close.load(Ordering::SeqCst),
+            0,
+            "final flush error after drop must not invoke status callback"
+        );
     }
 }

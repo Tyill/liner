@@ -58,7 +58,7 @@ All keys use the literal prefix **`lnr_`**. Placeholders:
 | `lnr_connection:{connection_key}:sender` | **STRING** | Sender’s **source topic** string for that logical channel. |
 | `lnr_connection:{connection_key}:mess_number` | **STRING** (uint) | Last **acknowledged** message number for offline / dedup (see [offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md)). |
 | `lnr_connection:{connection_key}:messages` | **LIST** (binary blobs) | FIFO queue of encoded messages waiting for that connection. **`RPUSH`** / **`LPOP`** style drain when loading. |
-| `lnr_sender:{sender_key}:listener` | **HASH** field → value | Field = **listener TCP address** string; value = **listener topic** string. Reconnect hints for this sender identity. |
+| `lnr_sender:{sender_key}:listener` | **HASH** field → value | Field = **`{addr}\x1f{listener_topic}`** (one per route; older data has the bare **addr**); value = **`{listener_topic}\x1f{listener_name}`**. Reconnect hints and offline routes for this sender identity; a peer reached by several topics (including `__#internal_channel`) has a field per topic. |
 
 ### Redis maintenance notes
 
@@ -78,7 +78,7 @@ All keys use the literal prefix **`lnr_`**. Placeholders:
 | **`conn_key_map`** | `(composite, connection_key)` where **`composite`** = `"{unique}:{source_topic}:{listener_name}"`. **`connection_key` is UNIQUE** in this table (only one composite may reference a given integer). Isolated seeding tries to assign key **1** to every peer row; with **several peers in one `receivers_json`**, later rows can evict earlier composites or force dynamic keys on send — see [using-sqlite.md](using-sqlite.md) (*Isolated DBs: one-to-one only*). |
 | **`conn_sender`** | `(connection_key, sender_topic)` — maps wire **`connection_key`** to the sender’s topic for receive callback **`from`**. **Primary key** on **`connection_key`** (one topic per key on that process). |
 | **`conn_mess_number`** | `(connection_key, v)` — last ack message number (same role as Redis `mess_number`). |
-| **`sender_listener`** | `(sender_key, addr, listener_topic)` where **`sender_key`** = `"{unique}:{source_topic}"`. Same as Redis `lnr_sender:…:listener`. |
+| **`sender_listener`** | `(sender_key, addr, listener_topic, client_name)` where **`sender_key`** = `"{unique}:{source_topic}"`. **Primary key `(sender_key, addr, listener_topic)`**: a row per topic of a peer (files with the old `(sender_key, addr)` key are rebuilt on open). Same as Redis `lnr_sender:…:listener`. |
 | **`conn_messages`** | `(id, connection_key, payload)` with **`AUTOINCREMENT id`**, index **`(connection_key, id)`**. Queue of encoded blobs; **FIFO** by ascending **`id`**. |
 
 ### SQLite maintenance notes

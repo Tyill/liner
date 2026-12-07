@@ -58,7 +58,7 @@
 | `lnr_connection:{connection_key}:sender` | **STRING** | Строка **исходного топика** sender’а для этого логического канала. |
 | `lnr_connection:{connection_key}:mess_number` | **STRING** (uint) | Последний **подтверждённый** номер сообщения для офлайн / дедупа (см. [offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md)). |
 | `lnr_connection:{connection_key}:messages` | **LIST** (бинарные блобы) | FIFO очередь закодированных сообщений, ожидающих это соединение. Слив в стиле **`RPUSH`** / **`LPOP`**. |
-| `lnr_sender:{sender_key}:listener` | **HASH** поле → значение | Поле = строка **TCP-адреса** listener’а; значение = строка **топика** listener’а. Подсказки переподключения для этой идентичности sender’а. |
+| `lnr_sender:{sender_key}:listener` | **HASH** поле → значение | Поле = **`{addr}\x1f{listener_topic}`** (одно на маршрут; в старых данных — просто **addr**); значение = **`{listener_topic}\x1f{listener_name}`**. Подсказки переподключения и офлайн-маршруты этой идентичности sender’а; у пира, до которого идут несколько топиков (включая `__#internal_channel`), — поле на каждый. |
 
 ### Заметки по обслуживанию Redis
 
@@ -78,7 +78,7 @@
 | **`conn_key_map`** | `(composite, connection_key)`, где **`composite`** = `"{unique}:{source_topic}:{listener_name}"`. У **`connection_key`** ограничение **`UNIQUE`** (только один composite на данное целое). При изолированном seed всем пирам пишется ключ **1**; при **нескольких пирах в одном `receivers_json`** поздние строки могут вытеснить ранние composite или при отправке появятся динамические ключи — см. [using-sqlite.md](using-sqlite.md) (*Изолированные БД: только one-to-one*). |
 | **`conn_sender`** | `(connection_key, sender_topic)` — проволочный **`connection_key`** → топик sender’а для колбэка **`from`**. **Первичный ключ** по **`connection_key`** (один топик на ключ в этом процессе). |
 | **`conn_mess_number`** | `(connection_key, v)` — последний номер ack сообщения (та же роль, что Redis `mess_number`). |
-| **`sender_listener`** | `(sender_key, addr, listener_topic)`, где **`sender_key`** = `"{unique}:{source_topic}"`. То же, что Redis `lnr_sender:…:listener`. |
+| **`sender_listener`** | `(sender_key, addr, listener_topic, client_name)`, где **`sender_key`** = `"{unique}:{source_topic}"`. **Первичный ключ `(sender_key, addr, listener_topic)`** — строка на каждый топик пира (файлы со старым ключом `(sender_key, addr)` пересобираются при открытии). То же, что Redis `lnr_sender:…:listener`. |
 | **`conn_messages`** | `(id, connection_key, payload)` с **`AUTOINCREMENT id`**, индекс **`(connection_key, id)`**. Очередь закодированных блобов; **FIFO** по возрастанию **`id`**. |
 
 ### Заметки по обслуживанию SQLite

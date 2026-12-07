@@ -1,5 +1,6 @@
 from __future__ import absolute_import
 import ctypes
+from typing import Union
 
 
 lib_ = None
@@ -378,29 +379,29 @@ class Client:
         raw = pfun(self.hClient_)
         return raw.decode("utf-8") if raw else None
 
-    def send_to(self, to_topic: str, data: bytearray, at_least_once_delivery: bool = True) -> bool:
-        """``at_least_once_delivery``: same as C API; default ``True``. Use ``False`` for isolated per-process SQLite."""
+    def send_to(self, to_topic: str, data: Union[bytes, bytearray], at_least_once_delivery: bool = True) -> bool:
+        """``data``: ``bytes``, ``bytearray``, or buffer object. ``at_least_once_delivery``: same as C API; default ``True``. Use ``False`` for isolated per-process SQLite."""
         c_to_topic = to_topic.encode("utf-8")
         c_at_least_once_delivery = ctypes.c_bool(at_least_once_delivery)
         c_dlen = ctypes.c_size_t(len(data))
-        c_data = ctypes.c_char * len(data)
-   
+        c_data = data if isinstance(data, bytes) else (ctypes.c_char * len(data)).from_buffer_copy(data)
+
         pfun = lib_.lnr_send_to
         pfun.restype = ctypes.c_bool
         pfun.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_bool)
-        return pfun(self.hClient_, c_to_topic, c_data.from_buffer_copy(data), c_dlen, c_at_least_once_delivery)
+        return pfun(self.hClient_, c_to_topic, c_data, c_dlen, c_at_least_once_delivery)
     
-    def send_all(self, to_topic: str, data: bytearray, at_least_once_delivery: bool = True) -> bool:
-        """Same third-argument semantics as :meth:`send_to`."""
+    def send_all(self, to_topic: str, data: Union[bytes, bytearray], at_least_once_delivery: bool = True) -> bool:
+        """Same payload and third-argument semantics as :meth:`send_to`."""
         c_to_topic = to_topic.encode("utf-8")
         c_at_least_once_delivery = ctypes.c_bool(at_least_once_delivery)
         c_dlen = ctypes.c_size_t(len(data))
-        c_data = ctypes.c_char * len(data)
-   
+        c_data = data if isinstance(data, bytes) else (ctypes.c_char * len(data)).from_buffer_copy(data)
+
         pfun = lib_.lnr_send_all
         pfun.restype = ctypes.c_bool
         pfun.argtypes = (ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_bool)
-        return pfun(self.hClient_, c_to_topic, c_data.from_buffer_copy(data), c_dlen, c_at_least_once_delivery)
+        return pfun(self.hClient_, c_to_topic, c_data, c_dlen, c_at_least_once_delivery)
     
     def subscribe(self, to_topic: str)->bool:
         c_to_topic = to_topic.encode("utf-8")
@@ -441,5 +442,7 @@ class Client:
     def close(self):
         if (self.hClient_):
             pfun = lib_.lnr_delete_client
+            pfun.restype = ctypes.c_bool
             pfun.argtypes = (ctypes.c_void_p,)
             pfun(self.hClient_)
+            self.hClient_ = None
