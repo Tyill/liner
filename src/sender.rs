@@ -26,7 +26,7 @@ fn route_topic(topic: &str) -> RouteTopic {
 }
 
 fn route_label(topic: &RouteTopic) -> String {
-    topic.lock().map(|t| t.clone()).unwrap_or_default()
+    topic.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 struct WriteStream{
@@ -90,12 +90,14 @@ pub struct Sender{
     mempools: Arc<Mutex<MempoolList>>, 
     last_mess_number: Vec<u64>,
     connection_key: Vec<i32>,
+    slot_connection_keys: Arc<Mutex<Vec<i32>>>,
     peer_mempools: Vec<Arc<Mutex<Mempool>>>,
     topic_keys: HashMap<String, i32>, // listener_topic -> wire topic_key
     failed_addrs: Arc<Mutex<HashSet<String>>>,
     has_failed_addrs: Arc<AtomicBool>,
     is_new_addr: Arc<AtomicBool>,
     is_close: Arc<AtomicBool>,
+    is_alive: Arc<AtomicBool>,
     delay_write_cvar: Arc<(Mutex<bool>, Condvar)>,
     wdelay_thread: Option<JoinHandle<()>>,
 }
@@ -117,7 +119,7 @@ impl Sender {
         let addrs_for: HashMap<String, usize> = HashMap::new();
         let addrs_new: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
         let mut addrs_new_ = addrs_new.clone();
-        db.lock().unwrap().set_source_topic(source_topic);
+        db.lock().unwrap_or_else(|e| e.into_inner()).set_source_topic(source_topic);
         let db_thread = db.clone();
         let status_emitter_thread = status_emitter.clone();
         
@@ -127,93 +129,124 @@ impl Sender {
         let is_new_addr_ = is_new_addr.clone();
         let is_close = Arc::new(AtomicBool::new(false));
         let is_close_ = is_close.clone();
+        let is_alive = Arc::new(AtomicBool::new(true));
+        let is_alive_thread = is_alive.clone();
+        let slot_connection_keys: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
+        let slot_connection_keys_thread = slot_connection_keys.clone();
         let failed_addrs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let failed_addrs_ = failed_addrs.clone();
         let has_failed_addrs = Arc::new(AtomicBool::new(false));
         let has_failed_addrs_ = has_failed_addrs.clone();
         let wdelay_thread = thread::spawn(move||{
+            let status_on_panic = status_emitter_thread.clone();
+            let is_close_on_panic = is_close_.clone();
             let mut streams: WriteStreamList = Vec::new();
-            let mut prev_time: [u64; 2] = [common::current_time_ms(); 2];
-            let mut ppl_wait = false;
-            while !is_close_.load(Ordering::Acquire){ // write delay cycle
-                let (lock, cvar) = &*delay_write_cvar_;
-                let mut can_write = false;
-                if let Ok(mut _started) = lock.lock(){
-                    // Only start a write when a stream is free. If messages are pending but
-                    // the writer is busy, wait for write-complete notify — do not busy-spin
-                    // on this lock (that stalls every send_to).
-                    can_write = check_writable_messages(&streams, &messages_);
-                    if !can_write && !ppl_wait && !is_new_addr_.load(Ordering::Relaxed){
-                        *_started = false;
-                        // Wake-on-work via cvar; long timeout only for periodic maintenance.
-                        match cvar.wait_timeout(
-                            _started,
-                            Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS),
-                        ) {
-                            Ok((guard, _timeout)) => {
-                                _started = guard;
-                                can_write = check_writable_messages(&streams, &messages_);
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut prev_time: [u64; 2] = [common::current_time_ms(); 2];
+                let mut ppl_wait = false;
+                while !is_close_.load(Ordering::Acquire){ // write delay cycle
+                    let (lock, cvar) = &*delay_write_cvar_;
+                    let mut can_write = false;
+                    if let Ok(mut _started) = lock.lock(){
+                        // Only start a write when a stream is free. If messages are pending but
+                        // the writer is busy, wait for write-complete notify — do not busy-spin
+                        // on this lock (that stalls every send_to).
+                        can_write = check_writable_messages(&streams, &messages_);
+                        if !can_write && !ppl_wait && !is_new_addr_.load(Ordering::Relaxed){
+                            *_started = false;
+                            // Wake-on-work via cvar; long timeout only for periodic maintenance.
+                            match cvar.wait_timeout(
+                                _started,
+                                Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS),
+                            ) {
+                                Ok((guard, _timeout)) => {
+                                    _started = guard;
+                                    can_write = check_writable_messages(&streams, &messages_);
+                                }
+                                Err(_) => {
+                                    print_error!("wdelay_thread: delay_write_cvar poisoned");
+                                }
                             }
-                            Err(_) => {
-                                print_error!("wdelay_thread: delay_write_cvar poisoned");
-                            }
+                        } 
+                    }
+                    let ctime = common::current_time_ms();
+                    if check_available_stream(&is_new_addr_, ctime, &mut prev_time[0]) {
+                        append_streams(
+                            &mut streams,
+                            &mut addrs_new_,
+                            &db_thread,
+                            &messages_,
+                            &mempools_,
+                            &failed_addrs_,
+                            &has_failed_addrs_,
+                            &status_emitter_thread,
+                        );
+                        can_write = check_writable_messages(&streams, &messages_);
+                    }
+                    if settings::SENDER_THREAD_IDLE_BACKOFF_MS > 0 && !can_write {
+                        std::thread::sleep(Duration::from_millis(settings::SENDER_THREAD_IDLE_BACKOFF_MS));
+                        can_write = check_writable_messages(&streams, &messages_);
+                    }
+                    ppl_wait = can_write;
+                    if can_write{
+                        if test_take_panic_wdelay() {
+                            panic!("injected wdelay panic");
                         }
-                    } 
-                }
-                let ctime = common::current_time_ms();
-                if check_available_stream(&is_new_addr_, ctime, &mut prev_time[0]) {
-                    append_streams(
+                        send_mess_to_listener(
+                            &streams,
+                            &messages_,
+                            &mempools_,
+                            &delay_write_cvar_,
+                            &status_emitter_thread,
+                        );
+                    }
+                    if timeout_update_last_mess_number(ctime, &mut prev_time[1]){
+                        update_last_mess_number(
+                            &mut streams,
+                            &db_thread,
+                            &messages_,
+                            &mempools_,
+                            &status_emitter_thread,
+                        );
+                    }
+                    check_streams_close(
                         &mut streams,
-                        &mut addrs_new_,
-                        &db_thread,
-                        &messages_,
-                        &mempools_,
-                        &failed_addrs_,
-                        &has_failed_addrs_,
-                        &status_emitter_thread,
-                    );
-                    can_write = check_writable_messages(&streams, &messages_);
-                }
-                if settings::SENDER_THREAD_IDLE_BACKOFF_MS > 0 && !can_write {
-                    std::thread::sleep(Duration::from_millis(settings::SENDER_THREAD_IDLE_BACKOFF_MS));
-                    can_write = check_writable_messages(&streams, &messages_);
-                }
-                ppl_wait = can_write;
-                if can_write{
-                    send_mess_to_listener(
-                        &streams,
-                        &messages_,
-                        &mempools_,
-                        &delay_write_cvar_,
-                        &status_emitter_thread,
-                    );
-                }
-                if timeout_update_last_mess_number(ctime, &mut prev_time[1]){
-                    update_last_mess_number(
-                        &mut streams,
+                        &addrs_new_,
                         &db_thread,
                         &messages_,
                         &mempools_,
                         &status_emitter_thread,
                     );
                 }
-                check_streams_close(
-                    &mut streams,
+            })) {
+                is_alive_thread.store(false, Ordering::Release);
+                let msg = format!(
+                    "sender thread panicked: {}",
+                    crate::status::panic_payload_message(payload.as_ref())
+                );
+                print_error!(&msg);
+                if !is_close_on_panic.load(Ordering::Acquire) {
+                    status_on_panic.emit(LNR_SENDER_SEND_ERROR, "", "", &msg);
+                }
+            }
+            is_alive_thread.store(false, Ordering::Release);
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                close_streams(
+                    &streams,
                     &addrs_new_,
+                    &slot_connection_keys_thread,
                     &db_thread,
                     &messages_,
                     &mempools_,
                     &status_emitter_thread,
                 );
+            })) {
+                let msg = format!(
+                    "sender thread close_streams panicked: {}",
+                    crate::status::panic_payload_message(payload.as_ref())
+                );
+                print_error!(&msg);
             }
-            close_streams(
-                &streams,
-                &addrs_new_,
-                &db_thread,
-                &messages_,
-                &mempools_,
-                &status_emitter_thread,
-            );
         });
         Self{
             addrs_for,
@@ -224,12 +257,14 @@ impl Sender {
             mempools,
             last_mess_number: Vec::new(),
             connection_key: Vec::new(),
+            slot_connection_keys,
             peer_mempools: Vec::new(),
             topic_keys: HashMap::new(),
             failed_addrs,
             has_failed_addrs,
             is_new_addr,
             is_close,
+            is_alive,
             delay_write_cvar,
             wdelay_thread: Some(wdelay_thread),
         }
@@ -323,7 +358,7 @@ impl Sender {
                 }
             };
             self.addrs_for.insert(addr_to.to_string(), ix);
-            self.addrs_new.lock().unwrap().push(Address {
+            self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address {
                 ix,
                 connection_key,
                 address: addr_to.to_string(),
@@ -348,6 +383,10 @@ impl Sender {
         true
     }
 
+    pub fn is_alive(&self) -> bool {
+        self.is_alive.load(Ordering::Acquire)
+    }
+
     /// Enqueue message. Caller must have warm route (`ensure_send_route` or prior sends).
     pub fn send_to(
         &mut self,
@@ -356,6 +395,10 @@ impl Sender {
         data: &[u8],
         at_least_once_delivery: bool,
     ) -> EnqueueResult {
+        if !self.is_alive.load(Ordering::Acquire) {
+            print_error!("send_to: sender thread is not alive");
+            return EnqueueResult::Fail;
+        }
         let Some(&ix) = self.addrs_for.get(addr_to) else {
             print_error!(&format!("send_to: address not prepared: {}", addr_to));
             return EnqueueResult::Fail;
@@ -425,45 +468,36 @@ impl Sender {
     
     fn send_mess_notify(&mut self, mess: Message, ix: usize, cap: usize) -> EnqueueResult {
         let (lock, cvar) = &*self.delay_write_cvar;
-        if let Ok(mut _started) = lock.lock(){
-            if let Ok(mut mess_lock) = self.messages.lock(){
-                if let Some(slot) = mess_lock.get_mut(ix) {
-                    let depth = slot.as_ref().map(|v| v.len()).unwrap_or(0);
-                    if cap > 0 && depth >= cap {
-                        drop(mess);
-                        return EnqueueResult::Busy;
-                    }
-                    if let Some(mbuff) = slot.as_mut() {
-                        mbuff.push(mess);
-                    } else {
-                        *slot = Some(vec![mess]);
-                    }
-                } else {
-                    print_error!(&format!(
-                        "send_mess_notify: messages index out of bounds: {}",
-                        ix
-                    ));
-                    drop(mess); // Drop → free_inner
-                    return EnqueueResult::Fail;
-                }
-            } else {
-                print_error!("send_mess_notify: messages lock poisoned");
+        let mut _started = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mess_lock = self.messages.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = mess_lock.get_mut(ix) {
+            let depth = slot.as_ref().map(|v| v.len()).unwrap_or(0);
+            if cap > 0 && depth >= cap {
                 drop(mess);
-                return EnqueueResult::Fail;
+                return EnqueueResult::Busy;
             }
-            // Skip notify when the writer is already awake/running: 10k notify_one calls
-            // per batch stall send_to on this lock. write_stream still notifies on completion
-            // so messages queued while is_active are not stranded.
-            if !*_started {
-                *_started = true;
-                cvar.notify_one();
+            if let Some(mbuff) = slot.as_mut() {
+                mbuff.push(mess);
+            } else {
+                *slot = Some(vec![mess]);
             }
-            EnqueueResult::Ok
         } else {
-            print_error!("send_mess_notify: delay_write_cvar lock poisoned");
-            drop(mess);
-            EnqueueResult::Fail
+            print_error!(&format!(
+                "send_mess_notify: messages index out of bounds: {}",
+                ix
+            ));
+            drop(mess); // Drop → free_inner
+            return EnqueueResult::Fail;
         }
+        drop(mess_lock);
+        // Skip notify when the writer is already awake/running: 10k notify_one calls
+        // per batch stall send_to on this lock. write_stream still notifies on completion
+        // so messages queued while is_active are not stranded.
+        if !*_started {
+            *_started = true;
+            cvar.notify_one();
+        }
+        EnqueueResult::Ok
     }
      
     fn append_new_state(&mut self, db: &mut dyn Store, addr_to: &str, listener_topic: &str)->bool{
@@ -527,17 +561,13 @@ impl Sender {
             self.peer_mempools.pop();
             return false;
         }
-        if let Ok(mut messages) = self.messages.lock() {
+        {
+            let mut messages = self.messages.lock().unwrap_or_else(|e| e.into_inner());
             messages.push(Some(Vec::new()));
-        } else {
-            print_error!("append_new_state: messages lock poisoned at push");
-            self.connection_key.pop();
-            self.last_mess_number.pop();
-            self.peer_mempools.pop();
-            if let Ok(mut mps) = self.mempools.lock() {
-                mps.pop();
-            }
-            return false;
+            self.slot_connection_keys
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(connection_key);
         }
         self.route_topics.push(route_topic(listener_topic));
         if is_saved {
@@ -577,7 +607,7 @@ impl Sender {
                     } else if self.append_new_state(db, &t.0, &t.1){
                         let ix = self.addrs_for.len();
                         let connection_key = self.connection_key[ix];
-                        self.addrs_new.lock().unwrap().push(Address{ix,
+                        self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address{ix,
                                                                     connection_key,
                                                                     address: t.0.clone(),
                                                                     topic: self.route_topics[ix].clone()});
@@ -589,7 +619,7 @@ impl Sender {
                 print_error!(&format!("db.get_listeners_of_sender {}", err));
             }
         }       
-        if !self.addrs_new.lock().unwrap().is_empty(){
+        if !self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).is_empty(){
             self.is_new_addr.store(true, Ordering::Relaxed);            
         }   
     }    
@@ -597,7 +627,7 @@ impl Sender {
 
 fn wdelay_thread_notify(delay_write_cvar: &Arc<(Mutex<bool>, Condvar)>) {
     let (lock, cvar) = &**delay_write_cvar;
-    *lock.lock().unwrap() = true;
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
     cvar.notify_one();
 }
 
@@ -609,7 +639,7 @@ fn send_mess_to_listener(streams: &WriteStreamList,
     // Snapshot writable indices under the messages lock, then spawn writes without
     // holding it (enqueue / other peers must not stall on this).
     let to_write: Vec<usize> = {
-        let mess_lock = messages.lock().unwrap();
+        let mess_lock = messages.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for (ix, mess) in mess_lock.iter().enumerate() {
             if let Some(stream) = streams.get(ix) {
@@ -638,7 +668,7 @@ fn send_mess_to_listener(streams: &WriteStreamList,
 
 fn check_writable_messages(streams: &WriteStreamList, messages: &Arc<Mutex<MessList>>)->bool{
     let mut has_mess = false;
-    for (ix, mess) in messages.lock().unwrap().iter().enumerate(){
+    for (ix, mess) in messages.lock().unwrap_or_else(|e| e.into_inner()).iter().enumerate(){
         if let Some(stream) = streams.get(ix){            
             if let Some(mess) = mess.as_ref(){
                 let Some(last) = mess.last() else {
@@ -691,7 +721,7 @@ fn update_last_mess_number(streams: &mut WriteStreamList,
         }
     }
     let last_numbers: Vec<(usize, Result<u64, String>)> = {
-        let mut db = db.lock().unwrap();
+        let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
         connection_keys
             .iter()
             .map(|(ix, ck)| {
@@ -716,20 +746,21 @@ fn update_last_mess_number(streams: &mut WriteStreamList,
                     continue;
                 }
 
-                if let Ok(mut mess_lock) = messages.lock(){
+                {
+                    let mut mess_lock = messages.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(slot) = mess_lock.get_mut(ix) {
                         if let Some(mess) = slot.take() {
-                        let mut mess_for_send = Vec::new();
-                        for m in mess{
-                            if last_mess_number < m.number_mess{
-                                mess_for_send.push(m);
-                            }else{
-                                mess_for_free.push(m);
+                            let mut mess_for_send = Vec::new();
+                            for m in mess {
+                                if last_mess_number < m.number_mess {
+                                    mess_for_send.push(m);
+                                } else {
+                                    mess_for_free.push(m);
+                                }
                             }
-                        }
-                        if !mess_for_send.is_empty(){
-                            *slot = Some(mess_for_send);
-                        }
+                            if !mess_for_send.is_empty() {
+                                *slot = Some(mess_for_send);
+                            }
                         }
                     }
                 }
@@ -798,7 +829,7 @@ fn append_streams(streams: &mut WriteStreamList,
                   has_failed_addrs: &Arc<AtomicBool>,
                   status_emitter: &StatusEmitter){
     // Take the queue so we don't hold `addrs` across connect/db (ensure_send_route also pushes here).
-    let pending: Vec<Address> = std::mem::take(&mut *addrs.lock().unwrap());
+    let pending: Vec<Address> = std::mem::take(&mut *addrs.lock().unwrap_or_else(|e| e.into_inner()));
     let mut addrs_lost: Vec<Address> = Vec::new();
     let connect_timeout = Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
     for addr in pending {
@@ -824,17 +855,16 @@ fn append_streams(streams: &mut WriteStreamList,
                         continue;
                     }
                 };
-                match db.lock().unwrap().load_messages_for_sender(&mempool, addr.connection_key){
-                    Ok(mut mess_from_db) =>{
-                        if let Ok(mut mess_lock) = messages.lock(){
-                            if let Some(slot) = mess_lock.get_mut(addr.ix) {
-                                if let Some(mut mess_for_send) = slot.take() {
-                                    mess_from_db.append(&mut mess_for_send);
-                                }
-                                *slot = Some(mess_from_db);
-                            } else {
-                                print_error!(&format!("append_streams: messages index out of bounds {}", addr.ix));
+                match db.lock().unwrap_or_else(|e| e.into_inner()).load_messages_for_sender(&mempool, addr.connection_key){
+                    Ok(mut mess_from_db) => {
+                        let mut mess_lock = messages.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(slot) = mess_lock.get_mut(addr.ix) {
+                            if let Some(mut mess_for_send) = slot.take() {
+                                mess_from_db.append(&mut mess_for_send);
                             }
+                            *slot = Some(mess_from_db);
+                        } else {
+                            print_error!(&format!("append_streams: messages index out of bounds {}", addr.ix));
                         }
                     },
                     Err(err)=>{
@@ -852,7 +882,7 @@ fn append_streams(streams: &mut WriteStreamList,
                     }
                 }
                 let mut last_ack_mess_number: u64 = 0;
-                if let Ok(num) = db.lock().unwrap().get_last_mess_number_for_sender(addr.connection_key){
+                if let Ok(num) = db.lock().unwrap_or_else(|e| e.into_inner()).get_last_mess_number_for_sender(addr.connection_key){
                     last_ack_mess_number = num;
                 }else{
                     print_error!(format!("couldn't db.get_last_mess_number_for_sender {}", addr.address));
@@ -860,20 +890,19 @@ fn append_streams(streams: &mut WriteStreamList,
                 // Drop already-ACKed messages loaded from the store so reconnect cannot
                 // re-inflate the mempool with persisted at-least-once payloads.
                 if last_ack_mess_number > 0 {
-                    if let Ok(mut mess_lock) = messages.lock() {
-                        if let Some(slot) = mess_lock.get_mut(addr.ix) {
-                            if let Some(mut queued) = slot.take() {
-                                let mut keep = Vec::new();
-                                for m in queued.drain(..) {
-                                    if last_ack_mess_number < m.number_mess {
-                                        keep.push(m);
-                                    } else {
-                                        m.free(&mempool);
-                                    }
+                    let mut mess_lock = messages.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(slot) = mess_lock.get_mut(addr.ix) {
+                        if let Some(mut queued) = slot.take() {
+                            let mut keep = Vec::new();
+                            for m in queued.drain(..) {
+                                if last_ack_mess_number < m.number_mess {
+                                    keep.push(m);
+                                } else {
+                                    m.free(&mempool);
                                 }
-                                if !keep.is_empty() {
-                                    *slot = Some(keep);
-                                }
+                            }
+                            if !keep.is_empty() {
+                                *slot = Some(keep);
                             }
                         }
                     }
@@ -908,7 +937,8 @@ fn append_streams(streams: &mut WriteStreamList,
                         &[&err_s, &addr.address],
                     );
                 }
-                if let Ok(mut mess_lock) = messages.lock() {
+                {
+                    let mut mess_lock = messages.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(slot) = mess_lock.get_mut(addr.ix) {
                         if let Some(mess) = slot.take() {
                             // Release messages before db — append_new_state/emit hold db then messages.
@@ -918,8 +948,6 @@ fn append_streams(streams: &mut WriteStreamList,
                     } else {
                         print_error!(&format!("append_streams: messages index out of bounds on connect fail {}", addr.ix));
                     }
-                } else {
-                    print_error!("append_streams: messages lock poisoned");
                 }
                 addrs_lost.push(addr);
             }
@@ -927,7 +955,39 @@ fn append_streams(streams: &mut WriteStreamList,
     }
     // Re-queue failures; keep any addresses pushed by ensure_send_route while we were connecting.
     if !addrs_lost.is_empty() {
-        addrs.lock().unwrap().extend(addrs_lost);
+        addrs.lock().unwrap_or_else(|e| e.into_inner()).extend(addrs_lost);
+    }
+}
+
+struct WriteBatchGuard {
+    ix: usize,
+    messages: Arc<Mutex<MessList>>,
+    mempool: Arc<Mutex<Mempool>>,
+    to_requeue: Vec<Message>,
+    buff: VecDeque<Message>,
+    in_flight: std::vec::IntoIter<Message>,
+}
+
+impl Drop for WriteBatchGuard {
+    fn drop(&mut self) {
+        let mut recovered = std::mem::take(&mut self.to_requeue);
+        recovered.extend(self.buff.drain(..));
+        recovered.extend(self.in_flight.by_ref());
+        if recovered.is_empty() {
+            return;
+        }
+        let mut ml = self.messages.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = ml.get_mut(self.ix) {
+            if let Some(mut queued) = slot.take() {
+                recovered.append(&mut queued);
+            }
+            *slot = Some(recovered);
+        } else {
+            print_error!(&format!("write_stream: messages index out of bounds {}", self.ix));
+            for m in recovered {
+                m.free(&self.mempool);
+            }
+        }
     }
 }
 
@@ -950,160 +1010,182 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
     let mempools = mempools.clone();
     
     rayon::spawn(move || {
-        let mut is_shutdown = false;
-        let (ix, mut last_send_mess_number, arc_stream) = match stream.lock() {
-            Ok(s) => (s.ix, s.last_send_mess_number, s.stream.clone()),
-            Err(_) => {
-                wdelay_thread_notify(&delay_write_cvar);
-                return;
-            }
-        };
-        if let Some(tcp_stream) = arc_stream.as_ref(){
-            let mut buff: Vec<Message> = Vec::new();
-            let mut writer = BufWriter::with_capacity(settings::WRITE_BUFFER_CAPASITY, tcp_stream); 
-            let mempool = match mempools.lock() {
-                Ok(mps) => match mps.get(ix) {
-                    Some(mp) => mp.clone(),
-                    None => {
-                        print_error!(&format!("write_stream: mempool index out of bounds {}", ix));
-                        if let Ok(mut s) = stream.lock() {
-                            s.is_active = false;
-                            s.has_close_request = true;
-                        }
-                        // Wake loop: stream is free again for retries / close handling.
-                        wdelay_thread_notify(&delay_write_cvar);
-                        return;
-                    }
-                },
+        let stream_on_panic = stream.clone();
+        let cvar_on_panic = delay_write_cvar.clone();
+        let status_on_panic = status_emitter.clone();
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut is_shutdown = false;
+            let (ix, mut last_send_mess_number, arc_stream) = match stream.lock() {
+                Ok(s) => (s.ix, s.last_send_mess_number, s.stream.clone()),
                 Err(_) => {
-                    print_error!("write_stream: mempools lock poisoned");
-                    if let Ok(mut s) = stream.lock() {
-                        s.is_active = false;
-                        s.has_close_request = true;
-                    }
                     wdelay_thread_notify(&delay_write_cvar);
                     return;
                 }
             };
-            loop{
-                let mess_for_send = match messages.lock() {
-                    Ok(mut ml) => ml.get_mut(ix).and_then(|s| s.take()),
-                    Err(_) => None,
-                };
-                let mess_for_send_is_none = mess_for_send.is_none();
-                if mess_for_send_is_none || is_shutdown{
-                    if !mess_for_send_is_none{
-                        buff.append(&mut mess_for_send.unwrap());
+            if let Some(tcp_stream) = arc_stream.as_ref(){
+                let mut writer = BufWriter::with_capacity(settings::WRITE_BUFFER_CAPASITY, tcp_stream); 
+                let mempool = match mempools.lock() {
+                    Ok(mps) => match mps.get(ix) {
+                        Some(mp) => mp.clone(),
+                        None => {
+                            print_error!(&format!("write_stream: mempool index out of bounds {}", ix));
+                            if let Ok(mut s) = stream.lock() {
+                                s.is_active = false;
+                                s.has_close_request = true;
+                            }
+                            // Wake loop: stream is free again for retries / close handling.
+                            wdelay_thread_notify(&delay_write_cvar);
+                            return;
+                        }
+                    },
+                    Err(_) => {
+                        print_error!("write_stream: mempools lock poisoned");
+                        if let Ok(mut s) = stream.lock() {
+                            s.is_active = false;
+                            s.has_close_request = true;
+                        }
+                        wdelay_thread_notify(&delay_write_cvar);
+                        return;
                     }
+                };
+                // Holds every message drained from the slot so an unwind returns them in order.
+                let mut guard = WriteBatchGuard {
+                    ix,
+                    messages: messages.clone(),
+                    mempool: mempool.clone(),
+                    to_requeue: Vec::new(),
+                    buff: VecDeque::new(),
+                    in_flight: Vec::new().into_iter(),
+                };
+                loop{
+                    let mess_for_send = {
+                        let mut ml = messages.lock().unwrap_or_else(|e| e.into_inner());
+                        if test_take_panic_write_messages() {
+                            panic!("injected write_messages panic");
+                        }
+                        ml.get_mut(ix).and_then(|s| s.take())
+                    };
+                    let Some(batch) = mess_for_send else {
+                        break;
+                    };
+                    if is_shutdown {
+                        guard.buff.extend(batch);
+                        break;
+                    }
+                    guard.in_flight = batch.into_iter();
+                    for mess in guard.in_flight.by_ref() {
+                        let num_mess = mess.number_mess;
+                        guard.buff.push_back(mess);
+                        if !is_shutdown && last_send_mess_number < num_mess{
+                            last_send_mess_number = num_mess;
+                            if test_take_panic_write_task() {
+                                panic!("injected write_task panic");
+                            }
+                            if !guard.buff.back().unwrap().to_stream(&mempool, &mut writer){
+                                is_shutdown = true;
+                                let (topic, address) = write_stream_route_labels(&stream);
+                                status_emitter.emit_msg(
+                                    LNR_SENDER_SEND_ERROR,
+                                    &topic,
+                                    "",
+                                    StatusMsg::WriteFailed,
+                                    &[&address],
+                                );
+                            }
+                        }
+                    }                
+                }
+                while let Err(err) = writer.flush() {
+                    print_error!(&format!("writer.flush, {}, {}", err, err.kind()));
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if status_emitter.is_enabled() {
+                        let err_s = err.to_string();
+                        let kind_s = err.kind().to_string();
+                        let (topic, address) = write_stream_route_labels(&stream);
+                        status_emitter.emit_msg(
+                            LNR_SENDER_SEND_ERROR,
+                            &topic,
+                            "",
+                            StatusMsg::FlushFailed,
+                            &[&address, &err_s, &kind_s],
+                        );
+                    }
+                    is_shutdown = true;
                     break;
                 }
-                for mess in mess_for_send.unwrap(){                    
-                    let num_mess = mess.number_mess;
-                    if !is_shutdown && last_send_mess_number < num_mess{
-                        last_send_mess_number = num_mess;
-                        if !mess.to_stream(&mempool, &mut writer){
-                            is_shutdown = true;
-                            let (topic, address) = write_stream_route_labels(&stream);
-                            status_emitter.emit_msg(
-                                LNR_SENDER_SEND_ERROR,
-                                &topic,
-                                "",
-                                StatusMsg::WriteFailed,
-                                &[&address],
-                            );
+                let mut mess_for_free: Vec<Message> = Vec::new();
+                if let Ok(mut stream) = stream.lock(){
+                    if test_take_panic_write_lock() {
+                        panic!("injected write_lock panic");
+                    }
+                    let last_mess_number = stream.last_mess_number;
+                    if is_shutdown && !stream.unacked.is_empty() {
+                        guard.to_requeue.extend(stream.unacked.drain(..));
+                    }
+                    while let Some(mess) = guard.buff.pop_front() {
+                        let num_mess = mess.number_mess;
+                        if last_mess_number >= num_mess {
+                            mess_for_free.push(mess);
+                        }else if is_shutdown {
+                            // Back to the send slot: check_streams_close persists at-least-once ones.
+                            guard.to_requeue.push(mess);
+                        }else if mess.at_least_once_delivery() {
+                            stream.unacked.push_back(mess);
+                        }else{
+                            mess_for_free.push(mess);
                         }
                     }
-                    buff.push(mess);
-                }                
-            }
-            while let Err(err) = writer.flush() {
-                print_error!(&format!("writer.flush, {}, {}", err, err.kind()));
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+                }else{
+                    // Poisoned: ACK state unknown — keep what may still need delivery in the slot.
+                    while let Some(mess) = guard.buff.pop_front() {
+                        if is_shutdown || mess.at_least_once_delivery() {
+                            guard.to_requeue.push(mess);
+                        } else {
+                            mess_for_free.push(mess);
+                        }
+                    }
                 }
-                if status_emitter.is_enabled() {
-                    let err_s = err.to_string();
-                    let kind_s = err.kind().to_string();
-                    let (topic, address) = write_stream_route_labels(&stream);
-                    status_emitter.emit_msg(
-                        LNR_SENDER_SEND_ERROR,
-                        &topic,
-                        "",
-                        StatusMsg::FlushFailed,
-                        &[&address, &err_s, &kind_s],
-                    );
+                if !mess_for_free.is_empty(){
+                    for mess in mess_for_free{
+                        mess.free(&mempool);
+                    }
                 }
-                is_shutdown = true;
-                break;
+                drop(guard);
             }
-            let mut mess_no_send: Vec<Message> = Vec::new();
-            let mut mess_for_free: Vec<Message> = Vec::new();
             if let Ok(mut stream) = stream.lock(){
-                let last_mess_number = stream.last_mess_number;
-                for mess in buff{
-                    let num_mess = mess.number_mess;
-                    if last_mess_number >= num_mess {
-                        mess_for_free.push(mess);
-                    }else if is_shutdown {
-                        // Back to the send slot: check_streams_close persists at-least-once ones.
-                        mess_no_send.push(mess);
-                    }else if mess.at_least_once_delivery() {
-                        stream.unacked.push_back(mess);
-                    }else{
-                        mess_for_free.push(mess);
-                    }
-                }
-                if is_shutdown && !stream.unacked.is_empty() {
-                    let mut unacked: Vec<Message> = stream.unacked.drain(..).collect();
-                    unacked.append(&mut mess_no_send);
-                    mess_no_send = unacked;
-                }
-            }else{
-                // Poisoned: ACK state unknown — keep what may still need delivery in the slot.
-                (mess_no_send, mess_for_free) = buff
-                    .into_iter()
-                    .partition(|m| is_shutdown || m.at_least_once_delivery());
-            }
-            if !mess_for_free.is_empty(){
-                for mess in mess_for_free{
-                    mess.free(&mempool);
+                stream.last_send_mess_number = last_send_mess_number;
+                stream.is_active = false;
+                if is_shutdown{ 
+                    stream.has_close_request = true;
                 }
             }
-            if let Ok(mut mess_lock) = messages.lock(){
-                if let Some(slot) = mess_lock.get_mut(ix) {
-                    if let Some(mut mess) = slot.take(){
-                        mess_no_send.append(&mut mess);
-                    }
-                    if !mess_no_send.is_empty(){
-                        *slot = Some(mess_no_send);
-                    }
-                } else {
-                    print_error!(&format!("write_stream: messages index out of bounds {}", ix));
-                    for m in mess_no_send {
-                        m.free(&mempool);
-                    }
-                }
-            }
+            // Messages may have been enqueued while is_active==true (check_writable_messages
+            // then returns false). Wake the sender loop immediately instead of waiting
+            // for SENDER_THREAD_WAIT_TIMEOUT_MS.
+            wdelay_thread_notify(&delay_write_cvar);
+        })) {
+            let msg = format!(
+                "sender write task panicked: {}",
+                crate::status::panic_payload_message(payload.as_ref())
+            );
+            print_error!(&msg);
+            let topic = {
+                let mut s = stream_on_panic.lock().unwrap_or_else(|e| e.into_inner());
+                s.is_active = false;
+                s.has_close_request = true;
+                route_label(&s.topic)
+            };
+            status_on_panic.emit(LNR_SENDER_SEND_ERROR, &topic, "", &msg);
+            wdelay_thread_notify(&cvar_on_panic);
         }
-        if let Ok(mut stream) = stream.lock(){
-            stream.last_send_mess_number = last_send_mess_number;
-            stream.is_active = false;
-            if is_shutdown{ 
-                stream.has_close_request = true;
-            }
-        }
-        // Messages may have been enqueued while is_active==true (check_writable_messages
-        // then returns false). Wake the sender loop immediately instead of waiting
-        // for SENDER_THREAD_WAIT_TIMEOUT_MS.
-        wdelay_thread_notify(&delay_write_cvar);
     });
 }
 
 fn write_stream_route_labels(stream: &Arc<Mutex<WriteStream>>) -> (String, String) {
-    match stream.lock() {
-        Ok(s) => (route_label(&s.topic), s.address.clone()),
-        Err(_) => (String::new(), String::new()),
-    }
+    let s = stream.lock().unwrap_or_else(|e| e.into_inner());
+    (route_label(&s.topic), s.address.clone())
 }
 
 fn check_streams_close(streams: &mut WriteStreamList,
@@ -1113,43 +1195,44 @@ fn check_streams_close(streams: &mut WriteStreamList,
                        mempools: &Arc<Mutex<MempoolList>>,
                        status_emitter: &StatusEmitter){
     for stream in streams.iter(){
-        if let Ok(mut stream) = stream.lock(){
-            if stream.has_close_request && !stream.is_closed && !stream.is_active {
-                if let Some(tcp) = stream.stream.as_ref(){
-                    let _ = tcp.shutdown(std::net::Shutdown::Both);
-                }
-                stream.stream = Arc::new(None);
-                let ix = stream.ix;
-                let connection_key = stream.connection_key;
-                let address = stream.address.clone();
-                let topic = stream.topic.clone();
-                // Unacked numbers precede everything still queued in the slot.
-                let mut mess: Vec<Message> = stream.unacked.drain(..).collect();
-                if let Ok(mut ml) = messages.lock() {
-                    if let Some(slot) = ml.get_mut(ix) {
-                        if let Some(mut queued) = slot.take() {
-                            mess.append(&mut queued);
-                        }
-                    } else {
-                        print_error!(&format!("check_streams_close: messages index out of bounds {}", ix));
+        let mut stream = stream.lock().unwrap_or_else(|e| e.into_inner());
+        if stream.has_close_request && !stream.is_closed && !stream.is_active {
+            if let Some(tcp) = stream.stream.as_ref(){
+                let _ = tcp.shutdown(std::net::Shutdown::Both);
+            }
+            stream.stream = Arc::new(None);
+            let ix = stream.ix;
+            let connection_key = stream.connection_key;
+            let address = stream.address.clone();
+            let topic = stream.topic.clone();
+            // Unacked numbers precede everything still queued in the slot.
+            let mut mess: Vec<Message> = stream.unacked.drain(..).collect();
+            {
+                let mut ml = messages.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = ml.get_mut(ix) {
+                    if let Some(mut queued) = slot.take() {
+                        mess.append(&mut queued);
                     }
                 } else {
-                    print_error!("check_streams_close: messages lock poisoned");
+                    print_error!(&format!("check_streams_close: messages index out of bounds {}", ix));
                 }
-                if !mess.is_empty() {
-                    save_mess_to_db(mess, db, ix, connection_key, mempools, status_emitter);
-                }
-                status_emitter.emit_msg(
-                    LNR_SENDER_ROUTE_LOST,
-                    &route_label(&topic),
-                    "",
-                    StatusMsg::StreamClosed,
-                    &[&address],
-                );
-                addrs_new.lock().unwrap().push(Address{ix, connection_key, address, topic});
-            
-                stream.is_closed = true;
             }
+            if !mess.is_empty() {
+                save_mess_to_db(mess, db, ix, connection_key, mempools, status_emitter);
+            }
+            status_emitter.emit_msg(
+                LNR_SENDER_ROUTE_LOST,
+                &route_label(&topic),
+                "",
+                StatusMsg::StreamClosed,
+                &[&address],
+            );
+            addrs_new
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Address{ix, connection_key, address, topic});
+        
+            stream.is_closed = true;
         }
     }  
 }
@@ -1158,7 +1241,7 @@ fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
                    ix: usize, connection_key: i32, mempools: &Arc<Mutex<MempoolList>>,
                    status_emitter: &StatusEmitter){                    
     let mut last_send_mess_number: u64 = 0;
-    if let Ok(num) = db.lock().unwrap().get_last_mess_number_for_sender(connection_key){
+    if let Ok(num) = db.lock().unwrap_or_else(|e| e.into_inner()).get_last_mess_number_for_sender(connection_key){
         last_send_mess_number = num;
     }else{
         print_error!(format!("couldn't db.get_last_mess_number_for_sender, connection_key {}", connection_key));
@@ -1202,7 +1285,7 @@ fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
     if !to_save.is_empty() {
         if let Err(err) = db
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .save_messages_from_sender(&mempool, connection_key, to_save)
         {
             print_error!(&format!(
@@ -1230,23 +1313,22 @@ fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
 
 fn close_streams(streams: &WriteStreamList,
                  addrs_new: &Arc<Mutex<Vec<Address>>>,
+                 slot_connection_keys: &Arc<Mutex<Vec<i32>>>,
                  db: &Arc<Mutex<dyn Store>>,
                  messages: &Arc<Mutex<MessList>>,
                  mempools: &Arc<Mutex<MempoolList>>,
                  status_emitter: &StatusEmitter){
     for stream in streams.iter(){
-        if let Ok(mut stream) = stream.lock(){
-            stream.has_close_request = true;
-        }
+        stream.lock().unwrap_or_else(|e| e.into_inner()).has_close_request = true;
     }
     wait_streams_idle(streams);
     let mut pending: Vec<(usize, i32, Vec<Message>)> = Vec::new();
     {
-        let mut messages = messages.lock().unwrap();
+        let mut messages = messages.lock().unwrap_or_else(|e| e.into_inner());
         for (ix, mess) in messages.iter_mut().enumerate() {
             let mut mess_for_send: Vec<Message> = streams
                 .get(ix)
-                .and_then(|s| s.lock().ok().map(|mut s| s.unacked.drain(..).collect()))
+                .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).unacked.drain(..).collect())
                 .unwrap_or_default();
             if let Some(mut queued) = mess.take() {
                 mess_for_send.append(&mut queued);
@@ -1256,12 +1338,21 @@ fn close_streams(streams: &WriteStreamList,
             }
             let connection_key = streams
                 .get(ix)
-                .and_then(|s| s.lock().ok().map(|s| s.connection_key))
+                .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).connection_key)
                 .or_else(|| {
                     addrs_new
                         .lock()
-                        .ok()
-                        .and_then(|addrs| addrs.iter().find(|a| a.ix == ix).map(|a| a.connection_key))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .find(|a| a.ix == ix)
+                        .map(|a| a.connection_key)
+                })
+                .or_else(|| {
+                    slot_connection_keys
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(ix)
+                        .copied()
                 });
             if let Some(connection_key) = connection_key {
                 pending.push((ix, connection_key, mess_for_send));
@@ -1284,7 +1375,7 @@ fn wait_streams_idle(streams: &WriteStreamList) {
     loop {
         let active: Vec<&Arc<Mutex<WriteStream>>> = streams
             .iter()
-            .filter(|s| s.lock().map_or(false, |s| s.is_active))
+            .filter(|s| s.lock().unwrap_or_else(|e| e.into_inner()).is_active)
             .collect();
         if active.is_empty() {
             return;
@@ -1295,10 +1386,9 @@ fn wait_streams_idle(streams: &WriteStreamList) {
                 return;
             }
             for stream in active {
-                if let Ok(stream) = stream.lock() {
-                    if let Some(tcp) = stream.stream.as_ref() {
-                        let _ = tcp.shutdown(std::net::Shutdown::Both);
-                    }
+                let stream = stream.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tcp) = stream.stream.as_ref() {
+                    let _ = tcp.shutdown(std::net::Shutdown::Both);
                 }
             }
             is_cut = true;
@@ -1306,6 +1396,89 @@ fn wait_streams_idle(streams: &WriteStreamList) {
         }
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[cfg(test)]
+static INJECT_WDELAY_PANIC: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static INJECT_WRITE_TASK_PANIC: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static INJECT_WRITE_LOCK_PANIC: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static INJECT_WRITE_MESSAGES_PANIC: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+fn test_take_panic_wdelay() -> bool {
+    INJECT_WDELAY_PANIC.swap(false, Ordering::AcqRel)
+}
+#[cfg(not(test))]
+#[inline]
+fn test_take_panic_wdelay() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn test_take_panic_write_task() -> bool {
+    INJECT_WRITE_TASK_PANIC.swap(false, Ordering::AcqRel)
+}
+#[cfg(not(test))]
+#[inline]
+fn test_take_panic_write_task() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn test_take_panic_write_lock() -> bool {
+    INJECT_WRITE_LOCK_PANIC.swap(false, Ordering::AcqRel)
+}
+#[cfg(not(test))]
+#[inline]
+fn test_take_panic_write_lock() -> bool {
+    false
+}
+
+#[cfg(test)]
+fn test_take_panic_write_messages() -> bool {
+    INJECT_WRITE_MESSAGES_PANIC.swap(false, Ordering::AcqRel)
+}
+#[cfg(not(test))]
+#[inline]
+fn test_take_panic_write_messages() -> bool {
+    false
+}
+
+#[cfg(test)]
+pub(crate) struct SenderPanicInjectGuard(&'static AtomicBool);
+
+#[cfg(test)]
+impl Drop for SenderPanicInjectGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_inject_wdelay_panic() -> SenderPanicInjectGuard {
+    INJECT_WDELAY_PANIC.store(true, Ordering::Release);
+    SenderPanicInjectGuard(&INJECT_WDELAY_PANIC)
+}
+
+#[cfg(test)]
+pub(crate) fn test_inject_write_task_panic() -> SenderPanicInjectGuard {
+    INJECT_WRITE_TASK_PANIC.store(true, Ordering::Release);
+    SenderPanicInjectGuard(&INJECT_WRITE_TASK_PANIC)
+}
+
+#[cfg(test)]
+pub(crate) fn test_inject_write_lock_panic() -> SenderPanicInjectGuard {
+    INJECT_WRITE_LOCK_PANIC.store(true, Ordering::Release);
+    SenderPanicInjectGuard(&INJECT_WRITE_LOCK_PANIC)
+}
+
+#[cfg(test)]
+pub(crate) fn test_inject_write_messages_panic() -> SenderPanicInjectGuard {
+    INJECT_WRITE_MESSAGES_PANIC.store(true, Ordering::Release);
+    SenderPanicInjectGuard(&INJECT_WRITE_MESSAGES_PANIC)
 }
 
 impl Drop for Sender {
@@ -1629,7 +1802,8 @@ mod tests {
 
         let streams: WriteStreamList = vec![stream.clone()];
         let addrs_new: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
-        close_streams(&streams, &addrs_new, &db, &messages, &mempools, &StatusEmitter::new());
+        let slot_keys: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(vec![5]));
+        close_streams(&streams, &addrs_new, &slot_keys, &db, &messages, &mempools, &StatusEmitter::new());
 
         assert!(!stream.lock().unwrap().is_active, "close_streams returns after the task ends");
         let saved = db.lock().unwrap().load_messages_for_sender(&mempool, 5).unwrap();

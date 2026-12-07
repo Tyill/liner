@@ -208,6 +208,17 @@ impl StatusEmitter {
     }
 }
 
+/// Extract a readable message from a `std::panic::catch_unwind` payload.
+pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 fn empty_cstr() -> &'static CStr {
     // SAFETY: single trailing NUL, no interior NUL.
     unsafe { CStr::from_bytes_with_nul_unchecked(b"\0") }
@@ -233,5 +244,17 @@ mod tests {
             render_status_msg(StatusMsg::StreamClosed, &["127.0.0.1:1"]),
             "stream closed: 127.0.0.1:1"
         );
+    }
+
+    #[test]
+    fn panic_payload_message_extracts_str_string_and_fallback() {
+        let s: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(panic_payload_message(s.as_ref()), "boom");
+
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("owned boom"));
+        assert_eq!(panic_payload_message(owned.as_ref()), "owned boom");
+
+        let other: Box<dyn std::any::Any + Send> = Box::new(42_i32);
+        assert_eq!(panic_payload_message(other.as_ref()), "unknown panic");
     }
 }

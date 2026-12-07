@@ -275,7 +275,7 @@ impl Message{
     }
     pub fn connection_key(&self, mempool: &Arc<Mutex<Mempool>>)->i32{
         let key_pos = self.mem_alloc_pos + CONNECTION_KEY_POS;
-        mempool.lock().unwrap().read_u32(key_pos) as i32
+        mempool.lock().unwrap_or_else(|e| e.into_inner()).read_u32(key_pos) as i32
     }   
 }
 
