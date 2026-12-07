@@ -60,7 +60,7 @@ def func():
         send_begin = time.time()
         for j in range(MESS_SEND_COUNT):
             if not hServer1.send_to("topic_for_subscrpy", b):
-                raise Exception('error send_all')
+                raise Exception('error send_to')
         send_end = time.time()
         print("send_to", round((send_end - send_begin) * 1000, 3), "ms")
     

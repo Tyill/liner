@@ -40,7 +40,7 @@ Error <file>:<line>: <message>
 | Код | Имя | Типичный случай |
 |------|------|-----------------|
 | 0 | `LNR_OK` | Успех или сброс после успешного вызова. Также выставляется идемпотентным **`run`** при уже running. |
-| 1 | `LNR_ERR_NOT_RUNNING` | `send_to` / `send_all` до `run` или после `stop`, пока клиент не running. |
+| 1 | `LNR_ERR_NOT_RUNNING` | `send_to` / `send_all` до `run`, после `stop` или после аварийного завершения рабочего потока (когда `lnr_is_running` возвращает false). |
 | 2 | `LNR_ERR_ALREADY_RUNNING` | `set_advertise_addr` во время running. |
 | 3 | `LNR_ERR_SELF_TOPIC` | Send или subscribe/unsubscribe на собственный исходный топик. |
 | 4 | `LNR_ERR_INTERNAL_TOPIC` | Публичный subscribe/unsubscribe `__#internal_channel`. |
@@ -87,9 +87,9 @@ Error <file>:<line>: <message>
 |-----|----------------|
 | Create / `run` / `send_*` / валидация subscribe / clear / advertise | Сразу **`NULL` / `FALSE`** + **`lnr_last_error_code`**, часто плюс stderr / log hook |
 | Peer connect / disconnect / subscribe / unsubscribe (только связанные топики) | Status callback `LNR_PEER_*` |
-| Сбой TCP connect / закрытие потока / flush (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, плюс stderr / log hook |
+| Сбой TCP connect / закрытие потока / flush / паника рабочего потока (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, плюс stderr / log hook |
 | Фоновые ошибки хранилища на reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, плюс stderr / log hook |
-| Фоновые ошибки хранилища на ack/lookup (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, плюс stderr / log hook |
+| Фоновые ошибки хранилища на ack/lookup, сбой `poll.poll` или паника рабочего потока (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, плюс stderr / log hook |
 
 Status callback **не** заменяет sync-коды возврата. Виды событий и фильтр связанных топиков — в [using-the-api.md](using-the-api.md) (*Колбэк статусов / фоновых ошибок*).
 

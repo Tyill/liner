@@ -40,7 +40,7 @@ Each client keeps a **last error code** updated by synchronous API calls. Succes
 | Code | Name | Typical case |
 |------|------|----------------|
 | 0 | `LNR_OK` | Success, or cleared after a successful call. Also set by an idempotent **`run`** while already running. |
-| 1 | `LNR_ERR_NOT_RUNNING` | `send_to` / `send_all` before `run`, or after `stop` while not running. |
+| 1 | `LNR_ERR_NOT_RUNNING` | `send_to` / `send_all` before `run`, after `stop`, or after a worker thread dies (when `lnr_is_running` is false). |
 | 2 | `LNR_ERR_ALREADY_RUNNING` | `set_advertise_addr` while the client is running. |
 | 3 | `LNR_ERR_SELF_TOPIC` | Send or subscribe/unsubscribe targeting your own source topic. |
 | 4 | `LNR_ERR_INTERNAL_TOPIC` | Public subscribe/unsubscribe of `__#internal_channel`. |
@@ -91,10 +91,10 @@ These channels answer different questions:
 |---------|-------------------|
 | Create / `run` / `send_*` / subscribe validation / clear / advertise | Immediate **`NULL` / `FALSE`** + **`lnr_last_error_code`**, often plus stderr / log hook |
 | Peer connect / disconnect / subscribe / unsubscribe (related topics only) | Status callback `LNR_PEER_*` |
-| TCP connect fail / stream close / write flush fail (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, plus stderr / log hook |
+| TCP connect fail / stream close / write flush fail / sender worker panic (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, plus stderr / log hook |
 | Sync enqueue rejected because peer send queue is full | Sync **`LNR_ERR_BUSY`** and status **`LNR_SENDER_BUSY`** (when a status cb is set) |
 | Background store errors on reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, plus stderr / log hook |
-| Background store errors on ack/lookup (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, plus stderr / log hook |
+| Background store errors on ack/lookup, `poll.poll` failure, or listener worker panic (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, plus stderr / log hook |
 
 The status callback does **not** replace sync return codes. See [using-the-api.md](using-the-api.md) (*Status / background-error callback*) for kinds and the related-topic filter.
 

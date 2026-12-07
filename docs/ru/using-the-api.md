@@ -22,7 +22,7 @@
 5. По желанию один раз на процесс установите **глобальный log hook** (`lnr_set_log_cb` / Python `set_log_callback`), если не хотите строки `print_error!` в stderr.
 6. По желанию настройте **runtime-лимиты размера** (`lnr_set_max_message_size`, `lnr_set_compress_threshold`) до `run`. Лучше задать их заранее, чтобы уже первые кадры шли с нужными ограничениями.
 7. Вызовите **`run`** (C: `lnr_run`), чтобы сделать TCP bind, зарегистрироваться в каталоге store и запустить циклы listener и sender.
-   - Пока `run` не успешен, **`send_to` / `send_all`** завершаются с **`LNR_ERR_NOT_RUNNING`**.
+   - Пока `run` не успешен, после `stop` или при аварийном завершении рабочего потока **`send_to` / `send_all`** завершаются с **`LNR_ERR_NOT_RUNNING`** (а `lnr_is_running` возвращает false).
    - Повторный **`run` при уже running** идемпотентен: возвращает **`true`** и ставит **`LNR_OK`**.
    - Сбой resolve/TCP bind → **`false`** и **`LNR_ERR_BIND`**.
    - Сбой регистрации в каталоге → **`false`** и **`LNR_ERR_STORE`**.
@@ -219,8 +219,8 @@ void (*)(int kind, const char* topic, const char* peer, const char* message, lnr
 | `LNR_PEER_UNSUBSCRIBED` (4) | Peer `unsubscribe` |
 | `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** сбой TCP connect или закрытие потока |
 | `LNR_SENDER_STORE_ERROR` (6) | **Sender:** фоновая ошибка хранилища (reconnect / persist) |
-| `LNR_SENDER_SEND_ERROR` (7) | **Sender:** сбой write/flush после принятого send |
-| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** фоновая ошибка хранилища (ack / lookup) |
+| `LNR_SENDER_SEND_ERROR` (7) | **Sender:** сбой write/flush после принятого send или паника рабочего потока sender |
+| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** фоновая ошибка хранилища (ack / lookup), сбой `poll.poll` или паника рабочего потока listener |
 
 **Фильтр «связанных» топиков (только peer-kinds):** события `LNR_PEER_*` доставляются только по топикам, на которые этот клиент уже **отправлял**, **подписывался** или делал **`refresh_address_topic`**. Internal channel по-прежнему рассылает control-события всем для обновления кэша; фильтр действует только на user status callback. Локальные ошибки sender/listener этим фильтром не режутся.
 

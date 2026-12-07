@@ -83,7 +83,7 @@ Together, **`number_mess`** plus the stored **last acknowledged number per `conn
 | Best-effort sends | **No** guarantee of persistence across disconnects. |
 | Duplicate wire deliveries | **Suppressed** on the listener when `number_mess` is not greater than the last accepted value for that `connection_key` (across its TCPs). |
 | Listener accept index | Sticky **`connection_key → ix`** from the first frame header; never recycle `ix` across keys (mempool / ACK state). |
-| Sender `clear_stored_messages` | Detected on a shared store (compare-and-set ack); the slot restarts from the stored ack. Not detected with isolated SQLite files. |
+| Sender `clear_stored_messages` | Detected on a shared store (compare-and-set ack); the slot restarts from the stored ack. Not detected before the listener has saved its first ack for the slot, or with isolated SQLite files. |
 | Ack timing | Listener flushes acks to the store on a **~1 s** cadence (`UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS`). |
 | Isolated SQLite (different path per process) | Do **not** use **`at_least_once_delivery == true`** for cross-peer sends unless you accept unbounded RAM / wrong ack sync; use **`false`** or a **shared** catalog file. |
 
