@@ -132,7 +132,9 @@ Prefer **`Client::new_*` directly** if you need non-panicking construction and t
 
 ## Mutex poison
 
-A few paths use `Mutex::lock().unwrap()` on the client’s internal mutex. If another thread panics while holding that lock, subsequent operations can **panic** with a poison error. This is unrelated to Redis/SQLite being “busy”; it indicates an earlier panic in your process.
+Production code paths do not call `Mutex::lock().unwrap()`. Critical paths (internal channel handling, session startup, offline queue persistence, client/store locks) recover from poisoned mutexes via `unwrap_or_else(|e| e.into_inner())` instead of panicking, while background worker roots and receive callback wrappers catch panics with `catch_unwind`.
+
+If a mutex does become poisoned, it indicates an earlier panic in the process (unrelated to Redis/SQLite/Postgres being “busy”); the affected client can continue or be cleanly stopped and recreated.
 
 ---
 

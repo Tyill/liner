@@ -1297,7 +1297,7 @@ fn apply_internal_channel_event(client: &mut ClientRepr, data: &[u8]) {
     if !topic.is_empty() && topic != INTERNAL_CHANNEL_TOPIC {
         let _ = refresh_address_topic_cache(
             &mut client.address_topic,
-            &mut *client.db.lock().unwrap(),
+            &mut *client.db.lock().unwrap_or_else(|e| e.into_inner()),
             topic,
         );
         // Only the unsubscribing peer's route: other subscribers keep offline delivery.
@@ -1305,7 +1305,7 @@ fn apply_internal_channel_event(client: &mut ClientRepr, data: &[u8]) {
             let _ = client
                 .db
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .remove_sender_listener(topic, peer, peer_addr);
             // Remaining subscribers are saved again on the next send to the topic.
             if let Some(sender) = client.sender.as_mut() {
@@ -1316,7 +1316,7 @@ fn apply_internal_channel_event(client: &mut ClientRepr, data: &[u8]) {
     if matches!(event, "client_connected" | "client_disconnected") {
         let _ = refresh_address_topic_cache(
             &mut client.address_topic,
-            &mut *client.db.lock().unwrap(),
+            &mut *client.db.lock().unwrap_or_else(|e| e.into_inner()),
             INTERNAL_CHANNEL_TOPIC,
         );
     }
@@ -3365,6 +3365,242 @@ mod tests {
         );
 
         drop(tx2);
+        drop(rx2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn poisoned_db_receives_peer_restart_and_delivers_without_manual_refresh() {
+        let _run_lock = client_run_test_lock();
+        let dir = panic_test_dir("poison_db_restart");
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+        let rx_topic = "p_pdbr_rx";
+        let tx_topic = "p_pdbr_tx";
+        let rx_name = "p_pdbr_rx_c";
+        let tx_name = "p_pdbr_tx_c";
+
+        let delivered = Box::new(Mutex::new(Vec::<String>::new()));
+        let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
+        let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
+        let statuses_ptr =
+            (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
+
+        let mut rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
+
+        let mut tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
+        assert!(tx.run(recv_noop, UData::null()));
+        assert!(tx.refresh_address_topic(rx_topic));
+        assert!(tx.send_to(rx_topic, b"before", true));
+        assert!(wait_for_cond(Duration::from_secs(3), || {
+            delivered.lock().unwrap().iter().any(|m| m == "before")
+        }));
+        delivered.lock().unwrap().clear();
+        statuses.lock().unwrap().clear();
+
+        // Poison sender's db lock, then restart receiver on a new ephemeral port.
+        let poisoned_db = tx.db.clone();
+        let res = std::thread::spawn(move || {
+            let _lock = poisoned_db.lock().unwrap();
+            panic!("injected panic under sender db lock");
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(tx.db.is_poisoned());
+
+        rx.stop();
+        drop(rx);
+
+        let mut rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
+
+        // Internal channel event must be accepted by start_session and processed by
+        // apply_internal_channel_event despite poisoned db.
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(kind, topic, _)| *kind == LNR_PEER_CONNECTED && topic == rx_topic)
+            }),
+            "expected LNR_PEER_CONNECTED under poisoned db, got statuses {:?}",
+            *statuses.lock().unwrap()
+        );
+
+        // Deliver without manual refresh_address_topic.
+        assert!(tx.send_to(rx_topic, b"after_restart", true));
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                delivered.lock().unwrap().iter().any(|m| m == "after_restart")
+            }),
+            "expected after_restart delivered without manual refresh, got {:?}",
+            *delivered.lock().unwrap()
+        );
+
+        // Verify unsubscribed branch under poisoned db removes the offline route and emits status.
+        let extra_topic = "p_pdbr_extra";
+        assert!(rx2.subscribe(extra_topic));
+        assert!(tx.refresh_address_topic(extra_topic));
+        assert!(tx.send_to(extra_topic, b"extra_msg", true));
+        assert!(wait_for_cond(Duration::from_secs(5), || {
+            delivered.lock().unwrap().iter().any(|m| m == "extra_msg")
+        }));
+        assert!(
+            tx.db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_listeners_of_sender()
+                .unwrap()
+                .iter()
+                .any(|(_, topic)| topic == extra_topic),
+            "expected extra_topic route saved before unsubscribe"
+        );
+
+        assert!(rx2.unsubscribe(extra_topic));
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(kind, topic, _)| *kind == LNR_PEER_UNSUBSCRIBED && topic == extra_topic)
+            }),
+            "expected LNR_PEER_UNSUBSCRIBED under poisoned db, got statuses {:?}",
+            *statuses.lock().unwrap()
+        );
+        assert!(
+            !tx.db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_listeners_of_sender()
+                .unwrap()
+                .iter()
+                .any(|(_, topic)| topic == extra_topic),
+            "expected extra_topic route removed after unsubscribe under poisoned db"
+        );
+
+        drop(tx);
+        drop(rx2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn poisoned_db_accepts_fresh_sender_at_most_and_at_least_once() {
+        let _run_lock = client_run_test_lock();
+        let dir = panic_test_dir("poison_db_fresh_tx");
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+        let rx_topic = "p_pdbf_rx";
+        let tx_topic = "p_pdbf_tx";
+        let rx_name = "p_pdbf_rx_c";
+        let tx_name = "p_pdbf_tx_c";
+
+        let delivered = Box::new(Mutex::new(Vec::<String>::new()));
+        let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
+
+        let mut rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
+
+        // Poison receiver's db before any sender connects.
+        let poisoned_db = rx.db.clone();
+        let res = std::thread::spawn(move || {
+            let _lock = poisoned_db.lock().unwrap();
+            panic!("injected panic under receiver db lock");
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(rx.db.is_poisoned());
+
+        // Fresh sender establishes a brand-new session to receiver with poisoned db.
+        let mut tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        assert!(tx.run(recv_noop, UData::null()));
+        assert!(tx.refresh_address_topic(rx_topic));
+
+        assert!(tx.send_to(rx_topic, b"amo_msg", false));
+        assert!(tx.send_to(rx_topic, b"alo_msg", true));
+
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                let got = delivered.lock().unwrap();
+                got.iter().any(|m| m == "amo_msg") && got.iter().any(|m| m == "alo_msg")
+            }),
+            "expected both at-most-once and at-least-once delivered to poisoned-db rx, got {:?}",
+            *delivered.lock().unwrap()
+        );
+        assert!(rx.is_running());
+
+        drop(tx);
+        drop(rx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn poisoned_client_mtx_still_processes_internal_channel_events() {
+        let _run_lock = client_run_test_lock();
+        let dir = panic_test_dir("poison_client_mtx");
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+        let rx_topic = "p_pmtx_rx";
+        let tx_topic = "p_pmtx_tx";
+        let rx_name = "p_pmtx_rx_c";
+        let tx_name = "p_pmtx_tx_c";
+
+        let delivered = Box::new(Mutex::new(Vec::<String>::new()));
+        let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
+        let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
+        let statuses_ptr =
+            (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
+
+        let mut rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
+
+        let mut tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
+        assert!(tx.run(recv_noop, UData::null()));
+        assert!(tx.refresh_address_topic(rx_topic));
+        assert!(tx.send_to(rx_topic, b"before", true));
+        assert!(wait_for_cond(Duration::from_secs(3), || {
+            delivered.lock().unwrap().iter().any(|m| m == "before")
+        }));
+        statuses.lock().unwrap().clear();
+
+        // Poison tx.mtx so client_receive_wrapper must recover via into_inner().
+        let mtx = &tx.mtx;
+        let res = std::thread::scope(|s| {
+            s.spawn(|| {
+                let _lock = mtx.lock().unwrap();
+                panic!("injected panic under client.mtx");
+            })
+            .join()
+        });
+        assert!(res.is_err());
+        assert!(tx.mtx.is_poisoned());
+
+        rx.stop();
+        drop(rx);
+
+        let mut rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
+
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                statuses
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(kind, topic, _)| *kind == LNR_PEER_CONNECTED && topic == rx_topic)
+            }),
+            "expected LNR_PEER_CONNECTED under poisoned client.mtx, got statuses {:?}",
+            *statuses.lock().unwrap()
+        );
+
+        drop(tx);
         drop(rx2);
         let _ = std::fs::remove_dir_all(&dir);
     }

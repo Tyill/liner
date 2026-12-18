@@ -797,10 +797,7 @@ fn read_conn(tcp: &mut TcpStream,
 fn start_session(slot: &PeerSlot, cursor: &mut u64, ctx: &ReadCtx) -> SessionStart {
     // Lock order: db, then slot.state. The db stays locked through the compare: an ack
     // written in between would otherwise look like a reset.
-    let Ok(mut db) = ctx.db.lock() else {
-        print_error!("start_session: db lock poisoned");
-        return SessionStart::StoreError;
-    };
+    let mut db = ctx.db.lock().unwrap_or_else(|e| e.into_inner());
     let Some(stored) = get_last_mess_number(&mut *db, slot, ctx) else {
         return SessionStart::StoreError;
     };

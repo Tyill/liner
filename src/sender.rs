@@ -1256,16 +1256,10 @@ fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
             );
         }
     }
-    let mempool = match mempools.lock() {
-        Ok(mps) => match mps.get(ix) {
-            Some(mp) => mp.clone(),
-            None => {
-                print_error!(&format!("save_mess_to_db: mempool index out of bounds {}", ix));
-                return;
-            }
-        },
-        Err(_) => {
-            print_error!("save_mess_to_db: mempools lock poisoned");
+    let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix) {
+        Some(mp) => mp.clone(),
+        None => {
+            print_error!(&format!("save_mess_to_db: mempool index out of bounds {}", ix));
             return;
         }
     };
