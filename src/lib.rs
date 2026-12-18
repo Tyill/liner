@@ -99,8 +99,49 @@ fn cstring_or_empty(s: &str) -> CString {
     CString::new(s).unwrap_or_else(|_| CString::new("").unwrap_or_default())
 }
 
+fn panic_payload_str(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "non-string panic payload"
+    }
+}
+
+fn ffi_catch<T, F: FnOnce() -> T>(op: &str, default: T, f: F) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = panic_payload_str(payload.as_ref());
+            print_error!(&format!("{op}: panicked: {msg}"));
+            default
+        }
+    }
+}
+
+unsafe fn ffi_catch_client<T, F: FnOnce() -> T>(
+    op: &str,
+    client: *mut Client,
+    default: T,
+    f: F,
+) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(v) => v,
+        Err(payload) => {
+            let msg = panic_payload_str(payload.as_ref());
+            let detail = format!("{op}: panicked: {msg}");
+            print_error!(&detail);
+            if has_client(client) {
+                (*client).set_panic_error(&detail);
+            }
+            default
+        }
+    }
+}
+
 extern "C" fn cb_(to: *const i8, from: *const i8,  data: *const u8, dsize: usize, udata: *mut libc::c_void){
-    unsafe {    
+    ffi_catch("cb_", (), || unsafe {
         if let Some(liner) = udata.cast::<Liner>().as_mut(){
             if let Some(ucback) = liner.ucback.as_mut(){
                 let Ok(to) = CStr::from_ptr(to).to_str() else { return; };
@@ -108,7 +149,7 @@ extern "C" fn cb_(to: *const i8, from: *const i8,  data: *const u8, dsize: usize
                 (ucback)(to, from, std::slice::from_raw_parts(data, dsize));
             }
         }
-    }
+    });
 }
 
 extern "C" fn status_cb_(
@@ -118,7 +159,7 @@ extern "C" fn status_cb_(
     message: *const i8,
     udata: *mut libc::c_void,
 ) {
-    unsafe {
+    ffi_catch("status_cb_", (), || unsafe {
         if let Some(liner) = udata.cast::<Liner>().as_mut() {
             if let Some(cb) = liner.status_ucback.as_mut() {
                 let topic = if topic.is_null() {
@@ -139,7 +180,7 @@ extern "C" fn status_cb_(
                 (cb)(kind, topic, peer, message);
             }
         }
-    }
+    });
 }
 
 pub struct Liner{
@@ -504,7 +545,9 @@ pub unsafe extern "C" fn lnr_new_client_redis(
     localhost: *const i8,
     redis_url: *const i8,
 ) -> *mut Client {
-    new_client_inner(unique_name, topic, localhost, redis_url, std::ptr::null(), false)
+    ffi_catch("lnr_new_client_redis", std::ptr::null_mut(), || {
+        new_client_inner(unique_name, topic, localhost, redis_url, std::ptr::null(), false)
+    })
 }
 
 /// Create new client (SQLite database file path).
@@ -519,14 +562,16 @@ pub unsafe extern "C" fn lnr_new_client_sqlite(
     sqlite_path: *const i8,
     receivers_json: *const i8,
 ) -> *mut Client {
-    new_client_inner(unique_name, topic, localhost, sqlite_path, receivers_json, true)
+    ffi_catch("lnr_new_client_sqlite", std::ptr::null_mut(), || {
+        new_client_inner(unique_name, topic, localhost, sqlite_path, receivers_json, true)
+    })
 }
 
 /// Build marker so Python can detect a postgres-enabled `cdylib` (kept by `lnr_new_client`).
 #[cfg(feature = "postgres")]
 #[no_mangle]
 pub extern "C" fn lnr_postgres_enabled() -> u8 {
-    1
+    ffi_catch("lnr_postgres_enabled", 0, || 1)
 }
 
 /// Create new client backed by PostgreSQL (requires build with feature **`postgres`**).
@@ -540,39 +585,41 @@ pub unsafe extern "C" fn lnr_new_client_postgres(
     localhost: *const i8,
     postgres_url: *const i8,
 ) -> *mut Client {
-    if unique_name.is_null() || topic.is_null() || localhost.is_null() || postgres_url.is_null() {
-        print_error!("null pointer argument");
-        return std::ptr::null_mut();
-    }
-    let Ok(unique_name) = CStr::from_ptr(unique_name).to_str() else { return std::ptr::null_mut(); };
-    let Ok(topic) = CStr::from_ptr(topic).to_str() else { return std::ptr::null_mut(); };
-    let Ok(localhost) = CStr::from_ptr(localhost).to_str() else { return std::ptr::null_mut(); };
-    let Ok(postgres_url) = CStr::from_ptr(postgres_url).to_str() else { return std::ptr::null_mut(); };
+    ffi_catch("lnr_new_client_postgres", std::ptr::null_mut(), || {
+        if unique_name.is_null() || topic.is_null() || localhost.is_null() || postgres_url.is_null() {
+            print_error!("null pointer argument");
+            return std::ptr::null_mut();
+        }
+        let Ok(unique_name) = CStr::from_ptr(unique_name).to_str() else { return std::ptr::null_mut(); };
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return std::ptr::null_mut(); };
+        let Ok(localhost) = CStr::from_ptr(localhost).to_str() else { return std::ptr::null_mut(); };
+        let Ok(postgres_url) = CStr::from_ptr(postgres_url).to_str() else { return std::ptr::null_mut(); };
 
-    if unique_name.is_empty() {
-        print_error!("unique_name empty");
-        return std::ptr::null_mut();
-    }
-    if topic.is_empty() {
-        print_error!("topic empty");
-        return std::ptr::null_mut();
-    }
-    if localhost.is_empty() {
-        print_error!("localhost empty");
-        return std::ptr::null_mut();
-    }
-    if postgres_url.is_empty() {
-        print_error!("postgres_url empty");
-        return std::ptr::null_mut();
-    }
+        if unique_name.is_empty() {
+            print_error!("unique_name empty");
+            return std::ptr::null_mut();
+        }
+        if topic.is_empty() {
+            print_error!("topic empty");
+            return std::ptr::null_mut();
+        }
+        if localhost.is_empty() {
+            print_error!("localhost empty");
+            return std::ptr::null_mut();
+        }
+        if postgres_url.is_empty() {
+            print_error!("postgres_url empty");
+            return std::ptr::null_mut();
+        }
 
-    if let Some(c) = Client::new_postgres(unique_name, topic, localhost, postgres_url) {
-        let ptr = Box::into_raw(Box::new(c));
-        register_live_client(ptr);
-        ptr
-    } else {
-        std::ptr::null_mut()
-    }
+        if let Some(c) = Client::new_postgres(unique_name, topic, localhost, postgres_url) {
+            let ptr = Box::into_raw(Box::new(c));
+            register_live_client(ptr);
+            ptr
+        } else {
+            std::ptr::null_mut()
+        }
+    })
 }
 
 /// Deprecated: use `lnr_new_client_redis`. Same behavior as `lnr_new_client_redis`.
@@ -586,8 +633,10 @@ pub unsafe extern "C" fn lnr_new_client(
     localhost: *const i8,
     redis_path: *const i8,
 ) -> *mut Client {
-    keep_c_exports_live();
-    lnr_new_client_redis(unique_name, topic, localhost, redis_path)
+    ffi_catch("lnr_new_client", std::ptr::null_mut(), || {
+        keep_c_exports_live();
+        lnr_new_client_redis(unique_name, topic, localhost, redis_path)
+    })
 }
 
 fn keep_c_exports_live() {
@@ -649,11 +698,13 @@ pub unsafe extern "C" fn lnr_set_status_cb(
     cb: Option<StatusCbackIntern>,
     udata: *mut libc::c_void,
 ) -> bool {
-    if !has_client(client) {
-        return false;
-    }
-    (*client).set_status_cb(cb, UData(udata));
-    true
+    ffi_catch_client("lnr_set_status_cb", client, false, || {
+        if !has_client(client) {
+            return false;
+        }
+        (*client).set_status_cb(cb, UData(udata));
+        true
+    })
 }
 
 pub type LogCbackC = Option<extern "C" fn(message: *const i8, udata: *mut libc::c_void)>;
@@ -663,8 +714,10 @@ pub type AddrCbackC =
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_set_log_cb(cb: LogCbackC, udata: *mut libc::c_void) -> bool {
-    set_log_cb(cb, UData(udata));
-    true
+    ffi_catch("lnr_set_log_cb", false, || {
+        set_log_cb(cb, UData(udata));
+        true
+    })
 }
 
 /// # Safety
@@ -675,39 +728,43 @@ pub unsafe extern "C" fn lnr_list_addresses(
     cb: AddrCbackC,
     udata: *mut libc::c_void,
 ) -> bool {
-    if !has_client(client) {
-        return false;
-    }
-    if topic.is_null() {
-        print_error!("null pointer argument");
-        return false;
-    }
-    let Ok(topic) = CStr::from_ptr(topic).to_str() else {
-        return false;
-    };
-    let Some(rows) = (*client).list_addresses(topic) else {
-        return false;
-    };
-    if let Some(cb) = cb {
-        for (addr, name) in rows {
-            let Ok(a) = CString::new(addr) else { continue };
-            let Ok(n) = CString::new(name) else { continue };
-            cb(a.as_ptr(), n.as_ptr(), udata);
+    ffi_catch_client("lnr_list_addresses", client, false, || {
+        if !has_client(client) {
+            return false;
         }
-    }
-    true
+        if topic.is_null() {
+            print_error!("null pointer argument");
+            return false;
+        }
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else {
+            return false;
+        };
+        let Some(rows) = (*client).list_addresses(topic) else {
+            return false;
+        };
+        if let Some(cb) = cb {
+            for (addr, name) in rows {
+                let Ok(a) = CString::new(addr) else { continue };
+                let Ok(n) = CString::new(name) else { continue };
+                cb(a.as_ptr(), n.as_ptr(), udata);
+            }
+        }
+        true
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_pending_count(client: *mut Client) -> i64 {
-    if !has_client(client) {
-        return -1;
-    }
-    match (*client).pending_count() {
-        Some(n) => i64::try_from(n).unwrap_or(i64::MAX),
-        None => -1,
-    }
+    ffi_catch_client("lnr_pending_count", client, -1, || {
+        if !has_client(client) {
+            return -1;
+        }
+        match (*client).pending_count() {
+            Some(n) => i64::try_from(n).unwrap_or(i64::MAX),
+            None => -1,
+        }
+    })
 }
 
 pub type PendingCbackC = Option<
@@ -727,63 +784,75 @@ pub unsafe extern "C" fn lnr_pending_by_peer(
     cb: PendingCbackC,
     udata: *mut libc::c_void,
 ) -> bool {
-    if !has_client(client) {
-        return false;
-    }
-    let Some(rows) = (*client).pending_by_peer() else {
-        return false;
-    };
-    if let Some(cb) = cb {
-        for (addr, topic, name, count) in rows {
-            let Ok(a) = CString::new(addr) else { continue };
-            let Ok(t) = CString::new(topic) else { continue };
-            let Ok(n) = CString::new(name) else { continue };
-            cb(
-                a.as_ptr(),
-                t.as_ptr(),
-                n.as_ptr(),
-                i64::try_from(count).unwrap_or(i64::MAX),
-                udata,
-            );
+    ffi_catch_client("lnr_pending_by_peer", client, false, || {
+        if !has_client(client) {
+            return false;
         }
-    }
-    true
+        let Some(rows) = (*client).pending_by_peer() else {
+            return false;
+        };
+        if let Some(cb) = cb {
+            for (addr, topic, name, count) in rows {
+                let Ok(a) = CString::new(addr) else { continue };
+                let Ok(t) = CString::new(topic) else { continue };
+                let Ok(n) = CString::new(name) else { continue };
+                cb(
+                    a.as_ptr(),
+                    t.as_ptr(),
+                    n.as_ptr(),
+                    i64::try_from(count).unwrap_or(i64::MAX),
+                    udata,
+                );
+            }
+        }
+        true
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_set_max_message_size(bytes: usize) -> bool {
-    settings::set_max_message_size(bytes)
+    ffi_catch("lnr_set_max_message_size", false, || {
+        settings::set_max_message_size(bytes)
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_get_max_message_size() -> usize {
-    settings::max_message_size()
+    ffi_catch("lnr_get_max_message_size", 0, settings::max_message_size)
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_set_compress_threshold(bytes: usize) -> bool {
-    settings::set_compress_threshold(bytes)
+    ffi_catch("lnr_set_compress_threshold", false, || {
+        settings::set_compress_threshold(bytes)
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_get_compress_threshold() -> usize {
-    settings::compress_threshold()
+    ffi_catch(
+        "lnr_get_compress_threshold",
+        0,
+        settings::compress_threshold,
+    )
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_set_max_send_queue(n: usize) -> bool {
-    settings::set_max_send_queue(n)
+    ffi_catch("lnr_set_max_send_queue", false, || {
+        settings::set_max_send_queue(n)
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_get_max_send_queue() -> usize {
-    settings::max_send_queue()
+    ffi_catch("lnr_get_max_send_queue", 0, settings::max_send_queue)
 }
 
 /// Last sync-API error code (`LNR_OK` / `LNR_ERR_*`). Returns `LNR_OK` for a null handle.
@@ -791,28 +860,34 @@ pub unsafe extern "C" fn lnr_get_max_send_queue() -> usize {
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_last_error_code(client: *mut Client) -> i32 {
-    if !has_client(client) {
-        return ErrorCode::Ok.as_i32();
-    }
-    (*client).last_error().as_i32()
+    ffi_catch("lnr_last_error_code", ErrorCode::Internal.as_i32(), || {
+        if !has_client(client) {
+            return ErrorCode::Ok.as_i32();
+        }
+        (*client).last_error().as_i32()
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_last_error_message(client: *mut Client) -> *const i8 {
-    if !has_client(client) {
-        return std::ptr::null();
-    }
-    (*client).last_error_message_c_str()
+    ffi_catch("lnr_last_error_message", std::ptr::null(), || {
+        if !has_client(client) {
+            return std::ptr::null();
+        }
+        (*client).last_error_message_c_str()
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_version() -> *const i8 {
-    keep_c_exports_live();
-    static VER: OnceLock<CString> = OnceLock::new();
-    VER.get_or_init(|| CString::new(env!("CARGO_PKG_VERSION")).unwrap_or_default())
-        .as_ptr()
+    ffi_catch("lnr_version", std::ptr::null(), || {
+        keep_c_exports_live();
+        static VER: OnceLock<CString> = OnceLock::new();
+        VER.get_or_init(|| CString::new(env!("CARGO_PKG_VERSION")).unwrap_or_default())
+            .as_ptr()
+    })
 }
 
 /// Set advertise address before `lnr_run`. `addr == NULL` or empty clears.
@@ -820,16 +895,18 @@ pub unsafe extern "C" fn lnr_version() -> *const i8 {
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_set_advertise_addr(client: *mut Client, addr: *const i8) -> bool {
-    if !has_client(client) {
-        return false;
-    }
-    if addr.is_null() {
-        return (*client).set_advertise_addr(None);
-    }
-    let Ok(addr) = CStr::from_ptr(addr).to_str() else {
-        return false;
-    };
-    (*client).set_advertise_addr(Some(addr))
+    ffi_catch_client("lnr_set_advertise_addr", client, false, || {
+        if !has_client(client) {
+            return false;
+        }
+        if addr.is_null() {
+            return (*client).set_advertise_addr(None);
+        }
+        let Ok(addr) = CStr::from_ptr(addr).to_str() else {
+            return false;
+        };
+        (*client).set_advertise_addr(Some(addr))
+    })
 }
 
 /// Stop the client (unregister + join threads). Idempotent.
@@ -837,46 +914,56 @@ pub unsafe extern "C" fn lnr_set_advertise_addr(client: *mut Client, addr: *cons
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_stop(client: *mut Client) -> bool {
-    if !has_client(client) {
-        return false;
-    }
-    (*client).stop()
+    ffi_catch_client("lnr_stop", client, false, || {
+        if !has_client(client) {
+            return false;
+        }
+        (*client).stop()
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_is_running(client: *mut Client) -> bool {
-    if !has_client(client) {
-        return false;
-    }
-    (*client).is_running()
+    ffi_catch_client("lnr_is_running", client, false, || {
+        if !has_client(client) {
+            return false;
+        }
+        (*client).is_running()
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_advertise_addr(client: *mut Client) -> *const i8 {
-    if !has_client(client) {
-        return std::ptr::null();
-    }
-    (*client).advertise_addr_c_str()
+    ffi_catch_client("lnr_advertise_addr", client, std::ptr::null(), || {
+        if !has_client(client) {
+            return std::ptr::null();
+        }
+        (*client).advertise_addr_c_str()
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_bound_listen_addr(client: *mut Client) -> *const i8 {
-    if !has_client(client) {
-        return std::ptr::null();
-    }
-    (*client).bound_listen_addr_c_str()
+    ffi_catch_client("lnr_bound_listen_addr", client, std::ptr::null(), || {
+        if !has_client(client) {
+            return std::ptr::null();
+        }
+        (*client).bound_listen_addr_c_str()
+    })
 }
 
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_published_addr(client: *mut Client) -> *const i8 {
-    if !has_client(client) {
-        return std::ptr::null();
-    }
-    (*client).published_addr_c_str()
+    ffi_catch_client("lnr_published_addr", client, std::ptr::null(), || {
+        if !has_client(client) {
+            return std::ptr::null();
+        }
+        (*client).published_addr_c_str()
+    })
 }
 
 /// Launching a client to send messages and listen for incoming messages. 
@@ -888,11 +975,13 @@ pub unsafe extern "C" fn lnr_published_addr(client: *mut Client) -> *const i8 {
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_run(client: *mut Client, receive_cb: UCbackIntern, udata: *mut libc::c_void)->bool{
-    if !has_client(client){
-        return false;
-    }
-    let udata: UData = UData(udata);
-    (*client).run(receive_cb, udata)
+    ffi_catch_client("lnr_run", client, false, || {
+        if !has_client(client){
+            return false;
+        }
+        let udata: UData = UData(udata);
+        (*client).run(receive_cb, udata)
+    })
 }
 
 /// Send message to other client.
@@ -908,25 +997,27 @@ pub unsafe extern "C" fn lnr_send_to(client: *mut Client,
                           topic: *const i8,
                           data: *const u8, data_size: usize,
                           at_least_once_delivery: bool)->bool{
-    if !has_client(client){
-        return false;
-    }
-    if topic.is_null() || (data_size > 0 && data.is_null()) {
-        print_error!("null pointer argument");
-        return false;
-    }
-    let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-    if topic.is_empty(){
-        print_error!("topic name empty");
-        return false;
-    }
-    // Empty payload is rejected inside Client (`LNR_ERR_INVALID_ARG`); allow null `data` when size is 0.
-    let data = if data_size == 0 {
-        &[][..]
-    } else {
-        std::slice::from_raw_parts(data, data_size)
-    };
-    (*client).send_to(topic, data, at_least_once_delivery)
+    ffi_catch_client("lnr_send_to", client, false, || {
+        if !has_client(client){
+            return false;
+        }
+        if topic.is_null() || (data_size > 0 && data.is_null()) {
+            print_error!("null pointer argument");
+            return false;
+        }
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
+        if topic.is_empty(){
+            print_error!("topic name empty");
+            return false;
+        }
+        // Empty payload is rejected inside Client (`LNR_ERR_INVALID_ARG`); allow null `data` when size is 0.
+        let data = if data_size == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(data, data_size)
+        };
+        (*client).send_to(topic, data, at_least_once_delivery)
+    })
 }
 
 /// Send message to other clients. 
@@ -942,24 +1033,26 @@ pub unsafe extern "C" fn lnr_send_all(client: *mut Client,
                           topic: *const i8,
                           data: *const u8, data_size: usize,
                           at_least_once_delivery: bool)->bool{
-    if !has_client(client){
-        return false;
-    }
-    if topic.is_null() || (data_size > 0 && data.is_null()) {
-        print_error!("null pointer argument");
-        return false;
-    }
-    let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-    if topic.is_empty(){
-        print_error!("topic.is_empty()");
-        return false;
-    }
-    let data = if data_size == 0 {
-        &[][..]
-    } else {
-        std::slice::from_raw_parts(data, data_size)
-    };
-    (*client).send_all(topic, data, at_least_once_delivery)
+    ffi_catch_client("lnr_send_all", client, false, || {
+        if !has_client(client){
+            return false;
+        }
+        if topic.is_null() || (data_size > 0 && data.is_null()) {
+            print_error!("null pointer argument");
+            return false;
+        }
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
+        if topic.is_empty(){
+            print_error!("topic.is_empty()");
+            return false;
+        }
+        let data = if data_size == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(data, data_size)
+        };
+        (*client).send_all(topic, data, at_least_once_delivery)
+    })
 }
 
 /// Subscribe to the topic and receive messages from other clients.
@@ -972,19 +1065,21 @@ pub unsafe extern "C" fn lnr_send_all(client: *mut Client,
 #[no_mangle]
 pub unsafe extern "C" fn lnr_subscribe(client: *mut Client,
                           topic: *const i8)->bool{
-    if !has_client(client){
-        return false;
-    }
-    if topic.is_null() {
-        print_error!("null pointer argument");
-        return false;
-    }
-    let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-    if topic.is_empty(){
-        print_error!("topic.is_empty()");
-        return false;
-    }
-    (*client).subscribe(topic)
+    ffi_catch_client("lnr_subscribe", client, false, || {
+        if !has_client(client){
+            return false;
+        }
+        if topic.is_null() {
+            print_error!("null pointer argument");
+            return false;
+        }
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
+        if topic.is_empty(){
+            print_error!("topic.is_empty()");
+            return false;
+        }
+        (*client).subscribe(topic)
+    })
 }
 
 /// Unsubscribe from the topic and do not receive messages from other clients.
@@ -997,19 +1092,21 @@ pub unsafe extern "C" fn lnr_subscribe(client: *mut Client,
 #[no_mangle]
 pub unsafe extern "C" fn lnr_unsubscribe(client: *mut Client,
                           topic: *const i8)->bool{
-    if !has_client(client){
-        return false;
-    }
-    if topic.is_null() {
-        print_error!("null pointer argument");
-        return false;
-    }
-    let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-    if topic.is_empty(){
-        print_error!("topic.is_empty()");
-        return false;
-    }
-    (*client).unsubscribe(topic)
+    ffi_catch_client("lnr_unsubscribe", client, false, || {
+        if !has_client(client){
+            return false;
+        }
+        if topic.is_null() {
+            print_error!("null pointer argument");
+            return false;
+        }
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
+        if topic.is_empty(){
+            print_error!("topic.is_empty()");
+            return false;
+        }
+        (*client).unsubscribe(topic)
+    })
 }
 
 /// Refresh address of topic (actual for new clients)
@@ -1022,19 +1119,21 @@ pub unsafe extern "C" fn lnr_unsubscribe(client: *mut Client,
 #[no_mangle]
 pub unsafe extern "C" fn lnr_refresh_address_topic(client: *mut Client,
                                                    topic: *const i8)->bool{
-    if !has_client(client){
-        return false;
-    }
-    if topic.is_null() {
-        print_error!("null pointer argument");
-        return false;
-    }
-    let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-    if topic.is_empty(){
-        print_error!("topic.is_empty()");
-        return false;
-    }
-    (*client).refresh_address_topic(topic)
+    ffi_catch_client("lnr_refresh_address_topic", client, false, || {
+        if !has_client(client){
+            return false;
+        }
+        if topic.is_null() {
+            print_error!("null pointer argument");
+            return false;
+        }
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
+        if topic.is_empty(){
+            print_error!("topic.is_empty()");
+            return false;
+        }
+        (*client).refresh_address_topic(topic)
+    })
 }
 
 #[cfg(test)]
@@ -1137,6 +1236,90 @@ mod tests {
             assert_eq!(s, env!("CARGO_PKG_VERSION"));
         }
     }
+
+    #[test]
+    fn ffi_catch_returns_value_or_default_on_panic() {
+        assert_eq!(ffi_catch("ok_op", 0, || 42), 42);
+        assert!(!ffi_catch("str_panic", false, || -> bool {
+            panic!("boom str");
+        }));
+        assert_eq!(
+            ffi_catch("string_panic", -1i64, || -> i64 {
+                panic!("{}", "boom string");
+            }),
+            -1
+        );
+        let p: *const i8 = ffi_catch("any_panic", std::ptr::null(), || -> *const i8 {
+            std::panic::panic_any(7u8);
+        });
+        assert!(p.is_null());
+    }
+
+    #[test]
+    fn ffi_callbacks_contain_rust_closure_panics() {
+        let mut liner = Liner {
+            hclient: std::ptr::null_mut(),
+            ucback: Some(Box::new(|_, _, _| panic!("cb panic"))),
+            status_ucback: Some(Box::new(|_, _, _, _| panic!("status panic"))),
+        };
+        let to = CString::new("topic_to").unwrap();
+        let from = CString::new("topic_from").unwrap();
+        let msg = CString::new("event").unwrap();
+        let payload = b"hello";
+        let udata = (&mut liner as *mut Liner).cast::<libc::c_void>();
+
+        cb_(to.as_ptr(), from.as_ptr(), payload.as_ptr(), payload.len(), udata);
+        status_cb_(1, to.as_ptr(), from.as_ptr(), msg.as_ptr(), udata);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ffi_catch_client_sets_internal_last_error_on_panic() {
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_ffi_catch_client_{}_{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let uname = CString::new("ffi_panic_node").unwrap();
+        let topic = CString::new("ffi_panic_topic").unwrap();
+        let host = CString::new("127.0.0.1:0").unwrap();
+        let path_c = CString::new(db_path.to_str().unwrap()).unwrap();
+
+        unsafe {
+            assert!(!ffi_catch_client(
+                "lnr_null_op",
+                std::ptr::null_mut(),
+                false,
+                || -> bool { panic!("null boom") }
+            ));
+
+            let client = lnr_new_client_sqlite(
+                uname.as_ptr(),
+                topic.as_ptr(),
+                host.as_ptr(),
+                path_c.as_ptr(),
+                std::ptr::null(),
+            );
+            assert!(!client.is_null());
+            assert_eq!(lnr_last_error_code(client), ErrorCode::Ok.as_i32());
+
+            let ok = ffi_catch_client("lnr_test_op", client, false, || -> bool {
+                panic!("client boom");
+            });
+            assert!(!ok);
+            assert_eq!(lnr_last_error_code(client), ErrorCode::Internal.as_i32());
+            let msg_ptr = lnr_last_error_message(client);
+            assert!(!msg_ptr.is_null());
+            let msg = CStr::from_ptr(msg_ptr).to_str().unwrap();
+            assert!(msg.contains("lnr_test_op: panicked: client boom"), "got: {msg}");
+
+            assert!(lnr_delete_client(client));
+        }
+        let _ = std::fs::remove_file(&db_path);
+    }
 }
 
 
@@ -1149,10 +1332,12 @@ mod tests {
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_clear_stored_messages(client: *mut Client)->bool{
-    if !has_client(client){
-        return false;
-    }
-    (*client).clear_stored_messages()
+    ffi_catch_client("lnr_clear_stored_messages", client, false, || {
+        if !has_client(client){
+            return false;
+        }
+        (*client).clear_stored_messages()
+    })
 }
 
 /// Cleaning client addresses.
@@ -1164,10 +1349,12 @@ pub unsafe extern "C" fn lnr_clear_stored_messages(client: *mut Client)->bool{
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_clear_addresses_of_topic(client: *mut Client)->bool{
-    if !has_client(client){
-        return false;
-    }
-    (*client).clear_addresses_of_topic()
+    ffi_catch_client("lnr_clear_addresses_of_topic", client, false, || {
+        if !has_client(client){
+            return false;
+        }
+        (*client).clear_addresses_of_topic()
+    })
 }
 
 /// Deleting a client.
@@ -1176,16 +1363,18 @@ pub unsafe extern "C" fn lnr_clear_addresses_of_topic(client: *mut Client)->bool
 /// `client` must be a valid pointer returned from `lnr_new_client_*`, or null.
 #[no_mangle]
 pub unsafe extern "C" fn lnr_delete_client(client: *mut Client)->bool{
-    if client.is_null() {
-        print_error!("client was not created");
-        return false;
-    }
-    if !take_live_client(client) {
-        print_error!("client already deleted or unknown");
-        return false;
-    }
-    drop(Box::from_raw(client));
-    true
+    ffi_catch("lnr_delete_client", false, || {
+        if client.is_null() {
+            print_error!("client was not created");
+            return false;
+        }
+        if !take_live_client(client) {
+            print_error!("client already deleted or unknown");
+            return false;
+        }
+        drop(Box::from_raw(client));
+        true
+    })
 }
 
 fn has_client(client: *mut Client)->bool{

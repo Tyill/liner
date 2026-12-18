@@ -29,6 +29,7 @@ ERR_INVALID_ARG = 8
 ERR_CLEAR_WHILE_RUNNING = 9
 ERR_STARTUP = 10
 ERR_BUSY = 11
+ERR_INTERNAL = 12
 
 def version() -> str:
     if not lib_:

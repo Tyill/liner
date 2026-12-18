@@ -51,6 +51,7 @@ Error <file>:<line>: <message>
 | 9 | `LNR_ERR_CLEAR_WHILE_RUNNING` | `clear_stored_messages` / `clear_addresses_of_topic` во время running. |
 | 10 | `LNR_ERR_STARTUP` | Сбой старта listener после TCP bind и регистрации в каталоге (mio poll/register/waker или `get_topic_key`). |
 | 11 | `LNR_ERR_BUSY` | In-memory очередь sender на пира заполнена (`max_send_queue`). |
+| 12 | `LNR_ERR_INTERNAL` | Внутренняя ошибка (например, паника Rust, перехваченная на границе C FFI). |
 
 **Доступ**
 
@@ -127,7 +128,7 @@ Status callback **не** заменяет sync-коды возврата. Вид
 
 ## Отравление Mutex
 
-В production-коде не используется `Mutex::lock().unwrap()`. Критические пути (обработка внутреннего канала, запуск сессии, сохранение офлайн-очереди, мьютексы клиента и хранилища) восстанавливают отравленный мьютекс через `unwrap_or_else(|e| e.into_inner())` без повторной паники, а корни фоновых потоков и обёртка callback перехватывают паники через `catch_unwind`.
+В production-коде не используется `Mutex::lock().unwrap()`. Критические пути (обработка внутреннего канала, запуск сессии, сохранение офлайн-очереди, мьютексы клиента и хранилища) восстанавливают отравленный мьютекс через `unwrap_or_else(|e| e.into_inner())` без повторной паники, а C FFI точки входа, корни фоновых потоков и обёртки callback перехватывают паники через `catch_unwind` (с записью в лог и установкой `LNR_ERR_INTERNAL` / `lnr_last_error_message` на клиентских FFI-вызовах, кроме `lnr_delete_client`, `lnr_last_error_code` и `lnr_last_error_message`).
 
 Само отравление мьютекса не связано с «занятостью» Redis/SQLite/Postgres — это признак более ранней паники в процессе; затронутый клиент может продолжать работу либо быть штатно остановлен и пересоздан.
 

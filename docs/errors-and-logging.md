@@ -51,6 +51,7 @@ Each client keeps a **last error code** updated by synchronous API calls. Succes
 | 9 | `LNR_ERR_CLEAR_WHILE_RUNNING` | `clear_stored_messages` / `clear_addresses_of_topic` while running. |
 | 10 | `LNR_ERR_STARTUP` | Listener startup failed after TCP bind and catalog registration (mio poll/register/waker, or `get_topic_key`). |
 | 11 | `LNR_ERR_BUSY` | Sender in-memory queue for a peer is at `max_send_queue` (backpressure). |
+| 12 | `LNR_ERR_INTERNAL` | Internal error (e.g. a Rust panic caught at the C FFI boundary). |
 
 **Accessors**
 
@@ -132,7 +133,7 @@ Prefer **`Client::new_*` directly** if you need non-panicking construction and t
 
 ## Mutex poison
 
-Production code paths do not call `Mutex::lock().unwrap()`. Critical paths (internal channel handling, session startup, offline queue persistence, client/store locks) recover from poisoned mutexes via `unwrap_or_else(|e| e.into_inner())` instead of panicking, while background worker roots and receive callback wrappers catch panics with `catch_unwind`.
+Production code paths do not call `Mutex::lock().unwrap()`. Critical paths (internal channel handling, session startup, offline queue persistence, client/store locks) recover from poisoned mutexes via `unwrap_or_else(|e| e.into_inner())` instead of panicking, while C FFI entry points, background worker roots, and callback wrappers catch panics with `catch_unwind` (logging the panic and, on client FFI calls other than `lnr_delete_client`, `lnr_last_error_code`, and `lnr_last_error_message`, setting `LNR_ERR_INTERNAL` / `lnr_last_error_message`).
 
 If a mutex does become poisoned, it indicates an earlier panic in the process (unrelated to Redis/SQLite/Postgres being “busy”); the affected client can continue or be cleanly stopped and recreated.
 

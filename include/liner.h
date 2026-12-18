@@ -105,7 +105,9 @@ enum {
     /** Listener startup after TCP bind (mio / topic_key). */
     LNR_ERR_STARTUP = 10,
     /** Sender in-memory queue full for a peer. */
-    LNR_ERR_BUSY = 11
+    LNR_ERR_BUSY = 11,
+    /** Internal error (e.g. a panic caught at the C FFI boundary). */
+    LNR_ERR_INTERNAL = 12
 };
 
 /// Last sync-API error code for this client (`LNR_OK` after success). See `LNR_ERR_*`.

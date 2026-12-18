@@ -276,6 +276,13 @@ impl ClientRepr {
             .unwrap_or_else(|| empty_cstr().as_ptr())
     }
 
+    /// Record an internal error caught at the FFI boundary without re-logging.
+    pub(crate) fn set_panic_error(&mut self, msg: &str) {
+        self.last_error = ErrorCode::Internal;
+        self.last_error_msg = msg.to_string();
+        self.c_last_error_msg = Some(cstring_lossy(msg));
+    }
+
     pub fn unique_name(&self) -> &str {
         &self.unique_name
     }
