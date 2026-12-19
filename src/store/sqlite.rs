@@ -52,16 +52,47 @@ fn migrate_sender_listener_pk(conn: &Connection) -> DbResult<()> {
     res
 }
 
+/// Percent-encode `%`, `:`, and `\x1f` so composite keys remain unambiguous while staying
+/// byte-for-byte compatible with existing rows that do not contain these characters.
+fn encode_key_component(s: &str) -> String {
+    if !s.bytes().any(|b| b == b'%' || b == b':' || b == 0x1f) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            '\x1f' => out.push_str("%1F"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn sender_key(unique_name: &str, source_topic: &str) -> String {
-    format!("{}:{}", unique_name, source_topic)
+    format!(
+        "{}:{}",
+        encode_key_component(unique_name),
+        encode_key_component(source_topic)
+    )
 }
 
 fn connection_composite(unique_name: &str, source_topic: &str, listener_name: &str) -> String {
-    format!("{}:{}:{}", unique_name, source_topic, listener_name)
+    format!(
+        "{}:{}:{}",
+        encode_key_component(unique_name),
+        encode_key_component(source_topic),
+        encode_key_component(listener_name)
+    )
+}
+
+fn cache_name_topic_prefix(topic: &str) -> String {
+    format!("{}\x1f", encode_key_component(topic))
 }
 
 fn cache_name_key(topic: &str, address: &str) -> String {
-    format!("{topic}\x1f{address}")
+    format!("{}{}", cache_name_topic_prefix(topic), address)
 }
 
 fn encode_and_free_messages(mempool: &Arc<Mutex<Mempool>>, mess: Vec<Message>) -> Vec<Vec<u8>> {
@@ -235,8 +266,14 @@ impl Sqlite {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }))?;
         let mut addrs: Vec<String> = Vec::new();
+        let mut entries: Vec<(String, String)> = Vec::new();
         for row in rows {
             let (addr, name): (String, String) = map_sql(row)?;
+            entries.push((addr, name));
+        }
+        let prefix = cache_name_topic_prefix(topic);
+        self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+        for (addr, name) in entries {
             self.unique_name_cache.insert(cache_name_key(topic, &addr), name);
             addrs.push(addr);
         }
@@ -390,7 +427,22 @@ impl Store for Sqlite {
             self.conn
                 .execute("DELETE FROM topic_addr WHERE topic = ?1", params![topic]),
         )?;
+        self.clear_topic_cache(Some(&topic));
         Ok(())
+    }
+
+    fn clear_topic_cache(&mut self, topic: Option<&str>) {
+        match topic {
+            None => {
+                self.topic_addr_cache.clear();
+                self.unique_name_cache.clear();
+            }
+            Some(t) => {
+                self.topic_addr_cache.remove(t);
+                let prefix = cache_name_topic_prefix(t);
+                self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+            }
+        }
     }
 
     fn clear_stored_messages(&mut self) -> DbResult<()> {
@@ -550,10 +602,14 @@ impl Store for Sqlite {
         let mut addrs = Vec::new();
         for row in rows {
             let (addr, name) = map_sql(row)?;
-            self.unique_name_cache
-                .insert(cache_name_key(topic, &addr), name.clone());
             addrs.push(addr.clone());
             out.push((addr, name));
+        }
+        let prefix = cache_name_topic_prefix(topic);
+        self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+        for (addr, name) in &out {
+            self.unique_name_cache
+                .insert(cache_name_key(topic, addr), name.clone());
         }
         self.topic_addr_cache.insert(topic.to_string(), addrs);
         Ok(out)
@@ -1305,6 +1361,88 @@ mod tests {
         drop(listener);
         drop(s2);
         drop(s1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sqlite_composite_keys_do_not_collide_on_colon_or_unit_sep() {
+        assert_eq!(sender_key("me", "topic"), "me:topic");
+        assert_eq!(connection_composite("me", "topic", "peer"), "me:topic:peer");
+        assert_ne!(sender_key("a:b", "c"), sender_key("a", "b:c"));
+        assert_ne!(
+            connection_composite("a:b", "c", "d"),
+            connection_composite("a", "b:c", "d")
+        );
+        assert_ne!(
+            connection_composite("a", "b:c", "d"),
+            connection_composite("a", "b", "c:d")
+        );
+        assert_ne!(
+            cache_name_key("t\x1fa", "b"),
+            cache_name_key("t", "a\x1fb")
+        );
+        assert_ne!(sender_key("a%3Ab", "c"), sender_key("a:b", "c"));
+    }
+
+    #[test]
+    fn sqlite_unique_name_cache_evicts_stale_entries_on_refresh_and_clear() {
+        let path = std::env::temp_dir().join(format!(
+            "liner_cache_evict_{}_{}.sqlite",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let path_str = path.to_str().unwrap();
+
+        let mut peer = Sqlite::new("peer1", path_str).unwrap();
+        peer.set_source_topic("peer_src");
+        peer.set_source_localhost("127.0.0.1:1001");
+        peer.regist_topic("news").unwrap();
+
+        let mut sender = Sqlite::new("sender1", path_str).unwrap();
+        sender.set_source_topic("sender_src");
+        assert_eq!(
+            sender.get_listener_unique_name("news", "127.0.0.1:1001").unwrap(),
+            "peer1"
+        );
+
+        // 1. Eviction in get_topic_directory.
+        peer.unregist_topic("news").unwrap();
+        assert!(sender.get_topic_directory("news").unwrap().is_empty());
+        assert!(!sender.unique_name_cache.contains_key(&cache_name_key("news", "127.0.0.1:1001")));
+        assert!(sender.get_listener_unique_name("news", "127.0.0.1:1001").is_err());
+
+        // 2. Eviction in init_addresses_of_topic.
+        peer.regist_topic("news").unwrap();
+        sender.init_addresses_of_topic("news").unwrap();
+        assert_eq!(
+            sender.get_listener_unique_name("news", "127.0.0.1:1001").unwrap(),
+            "peer1"
+        );
+        assert!(sender.unique_name_cache.contains_key(&cache_name_key("news", "127.0.0.1:1001")));
+        peer.unregist_topic("news").unwrap();
+        sender.init_addresses_of_topic("news").unwrap();
+        assert!(!sender.unique_name_cache.contains_key(&cache_name_key("news", "127.0.0.1:1001")));
+        assert!(sender.get_listener_unique_name("news", "127.0.0.1:1001").is_err());
+
+        // 3. Eviction in clear_topic_cache(Some(..)) and clear_topic_cache(None).
+        peer.regist_topic("news").unwrap();
+        peer.regist_topic("other").unwrap();
+        assert_eq!(sender.get_topic_directory("news").unwrap().len(), 1);
+        assert_eq!(sender.get_topic_directory("other").unwrap().len(), 1);
+        assert!(sender.unique_name_cache.contains_key(&cache_name_key("news", "127.0.0.1:1001")));
+        assert!(sender.unique_name_cache.contains_key(&cache_name_key("other", "127.0.0.1:1001")));
+        peer.unregist_topic("news").unwrap();
+        sender.clear_topic_cache(Some("news"));
+        assert!(!sender.unique_name_cache.contains_key(&cache_name_key("news", "127.0.0.1:1001")));
+        assert!(sender.unique_name_cache.contains_key(&cache_name_key("other", "127.0.0.1:1001")));
+        assert!(sender.get_listener_unique_name("news", "127.0.0.1:1001").is_err());
+
+        sender.clear_topic_cache(None);
+        assert!(sender.unique_name_cache.is_empty());
+        assert!(sender.topic_addr_cache.is_empty());
+
+        drop(sender);
+        drop(peer);
         let _ = std::fs::remove_file(&path);
     }
 }

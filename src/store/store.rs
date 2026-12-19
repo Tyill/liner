@@ -53,6 +53,9 @@ pub trait Store: Send {
     fn unregist_topic(&mut self, topic: &str) -> DbResult<()>;
     fn remove_listener_routes_for_topic(&mut self, topic: &str) -> DbResult<()>;
     fn clear_addresses_of_topic(&mut self) -> DbResult<()>;
+    /// Clear in-memory topic catalog caches (`topic_addr_cache` and `unique_name_cache`).
+    /// `None` clears all topics; `Some(topic)` clears entries for that topic.
+    fn clear_topic_cache(&mut self, topic: Option<&str>);
     fn clear_stored_messages(&mut self) -> DbResult<()>;
 
     fn save_listener_for_sender(

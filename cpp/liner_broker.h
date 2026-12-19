@@ -4,7 +4,9 @@
 
 #include <string>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <utility>
 
 class LinerBroker {
 
@@ -30,9 +32,24 @@ public:
   bool isValid() const {
       return m_hClient != nullptr;
   }
-  // Owns m_hClient: a copy would delete it twice.
+  // Owns m_hClient: non-copyable, movable (callback state lives at a stable heap address).
   LinerBroker(const LinerBroker&) = delete;
   LinerBroker& operator=(const LinerBroker&) = delete;
+  LinerBroker(LinerBroker&& other) noexcept
+      : m_hClient(other.m_hClient), m_state(std::move(other.m_state)) {
+      other.m_hClient = nullptr;
+  }
+  LinerBroker& operator=(LinerBroker&& other) noexcept {
+      if (this != &other) {
+          if (m_hClient) {
+              lnr_delete_client(m_hClient);
+          }
+          m_hClient = other.m_hClient;
+          m_state = std::move(other.m_state);
+          other.m_hClient = nullptr;
+      }
+      return *this;
+  }
   ~LinerBroker(){
       if (m_hClient){
           lnr_delete_client(m_hClient);
@@ -42,12 +59,19 @@ public:
   using StatusCBack = std::function<void(int kind, const std::string& topic, const std::string& peer, const std::string& message)>;
   
   /// Start listener/sender threads. `cb` must not throw C++ exceptions across the FFI boundary.
+  /// Idempotent while already running (keeps the existing callback).
   bool run(ReceiveCBack cb){
-      if (m_hClient){
-          m_receiveCBack = cb;
-          return lnr_run(m_hClient, receiveCb, this);
+      if (!m_hClient || !m_state){
+          return false;
       }
-      return false;
+      if (isRunning()){
+          return lnr_run(m_hClient, receiveCb, m_state.get());
+      }
+      {
+          std::lock_guard<std::mutex> lock(m_state->recvMtx);
+          m_state->receiveCBack = std::move(cb);
+      }
+      return lnr_run(m_hClient, receiveCb, m_state.get());
   }
 
   bool stop(){
@@ -82,20 +106,20 @@ public:
   /// Status / background-error callback. Pass empty function to clear.
   /// `cb` must not throw C++ exceptions across the FFI boundary.
   bool setStatusCallback(StatusCBack cb){
-      if (!m_hClient){
+      if (!m_hClient || !m_state){
           return false;
       }
       if (cb){
           {
-              std::lock_guard<std::mutex> lock(m_statusMtx);
-              m_statusCBack = std::move(cb);
+              std::lock_guard<std::mutex> lock(m_state->statusMtx);
+              m_state->statusCBack = std::move(cb);
           }
-          return lnr_set_status_cb(m_hClient, statusCb, this);
+          return lnr_set_status_cb(m_hClient, statusCb, m_state.get());
       }
       bool ok = lnr_set_status_cb(m_hClient, nullptr, nullptr);
       {
-          std::lock_guard<std::mutex> lock(m_statusMtx);
-          m_statusCBack = nullptr;
+          std::lock_guard<std::mutex> lock(m_state->statusMtx);
+          m_state->statusCBack = nullptr;
       }
       return ok;
   }
@@ -154,22 +178,33 @@ public:
   }
 
   private:
+    struct CallbackState {
+        std::mutex recvMtx;
+        ReceiveCBack receiveCBack;
+        std::mutex statusMtx;
+        StatusCBack statusCBack;
+    };
     explicit LinerBroker(lnr_hClient h) : m_hClient(h) {}
     static void receiveCb(const char* to, const char* from,  const char* data, size_t data_size, void* udata){
         if (udata){
-            auto clt = static_cast<LinerBroker*>(udata);
-            if (clt->m_receiveCBack){
-                clt->m_receiveCBack(to, from, std::string(data, data_size));
+            auto state = static_cast<CallbackState*>(udata);
+            ReceiveCBack cb;
+            {
+                std::lock_guard<std::mutex> lock(state->recvMtx);
+                cb = state->receiveCBack;
+            }
+            if (cb){
+                cb(to ? to : "", from ? from : "", std::string(data, data_size));
             }
         }   
     }
     static void statusCb(int kind, const char* topic, const char* peer, const char* message, void* udata){
         if (udata){
-            auto clt = static_cast<LinerBroker*>(udata);
+            auto state = static_cast<CallbackState*>(udata);
             StatusCBack cb;
             {
-                std::lock_guard<std::mutex> lock(clt->m_statusMtx);
-                cb = clt->m_statusCBack;
+                std::lock_guard<std::mutex> lock(state->statusMtx);
+                cb = state->statusCBack;
             }
             if (cb){
                 cb(
@@ -181,8 +216,6 @@ public:
         }
     }
     lnr_hClient m_hClient{};
-    ReceiveCBack m_receiveCBack{};
-    std::mutex m_statusMtx{};
-    StatusCBack m_statusCBack{};
+    std::unique_ptr<CallbackState> m_state{new CallbackState()};
 
 };

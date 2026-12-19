@@ -48,8 +48,27 @@ fn redis_glob_escape(s: &str) -> String {
     out
 }
 
+fn encode_cache_component(s: &str) -> String {
+    if !s.bytes().any(|b| b == b'%' || b == 0x1f) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            '\x1f' => out.push_str("%1F"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn cache_name_topic_prefix(topic: &str) -> String {
+    format!("{}\x1f", encode_cache_component(topic))
+}
+
 fn cache_name_key(topic: &str, address: &str) -> String {
-    format!("{topic}\x1f{address}")
+    format!("{}{}", cache_name_topic_prefix(topic), address)
 }
 
 /// Field of `lnr_sender:{key}:listener`: one per (addr, topic). Legacy fields are the bare addr.
@@ -153,10 +172,25 @@ impl Redis {
         Ok(())
     }
     pub fn clear_addresses_of_topic(&mut self)->RedisResult<()>{
-        let topic_k = redis_safe(&self.source_topic);
+        let topic = self.source_topic.clone();
+        let topic_k = redis_safe(&topic);
         let dbconn = self.get_dbconn()?; 
         let () = dbconn.del(&format!("lnr_topic:{topic_k}:addr"))?;
+        self.clear_topic_cache_inner(Some(&topic));
         Ok(())
+    }
+    fn clear_topic_cache_inner(&mut self, topic: Option<&str>) {
+        match topic {
+            None => {
+                self.topic_addr_cache.clear();
+                self.unique_name_cache.clear();
+            }
+            Some(t) => {
+                self.topic_addr_cache.remove(t);
+                let prefix = cache_name_topic_prefix(t);
+                self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+            }
+        }
     }
     pub fn clear_stored_messages(&mut self)->RedisResult<()>{
         let key = format!("{}:{}", redis_safe(&self.unique_name), redis_safe(&self.source_topic));
@@ -303,6 +337,8 @@ impl Redis {
         let dbconn = self.get_dbconn()?;
         let topic_k = redis_safe(topic);
         let rows: Vec<(String, String)> = dbconn.hgetall(&format!("lnr_topic:{topic_k}:addr"))?;
+        let prefix = cache_name_topic_prefix(topic);
+        self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
         for (addr, name) in &rows {
             self.unique_name_cache
                 .insert(cache_name_key(topic, addr), name.clone());
@@ -373,6 +409,8 @@ impl Redis {
         let dbconn = self.get_dbconn()?; 
         let topic_k = redis_safe(topic);
         let addrs_names: Vec<(String, String)> = dbconn.hgetall(&format!("lnr_topic:{topic_k}:addr"))?;
+        let prefix = cache_name_topic_prefix(topic);
+        self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
         let mut addrs: Vec<String> = Vec::new();
         for an in addrs_names{
             self.unique_name_cache.insert(cache_name_key(topic, &an.0), an.1);
@@ -590,6 +628,10 @@ impl Store for Redis {
 
     fn clear_addresses_of_topic(&mut self) -> DbResult<()> {
         map_db(Redis::clear_addresses_of_topic(self))
+    }
+
+    fn clear_topic_cache(&mut self, topic: Option<&str>) {
+        self.clear_topic_cache_inner(topic);
     }
 
     fn clear_stored_messages(&mut self) -> DbResult<()> {
@@ -969,5 +1011,17 @@ mod tests {
         // Cleanup remaining test keys.
         let _ = s1.remove_sender_listener(&topic_b, &peer1_name, "127.0.0.1:1");
         let _ = s1.remove_sender_listener(&topic_a, &peer2_name, "127.0.0.1:2");
+    }
+
+    #[test]
+    fn redis_cache_name_key_does_not_collide_on_unit_sep() {
+        assert_ne!(
+            cache_name_key("t\x1fa", "b"),
+            cache_name_key("t", "a\x1fb")
+        );
+        assert_ne!(
+            cache_name_key("t%1Fa", "b"),
+            cache_name_key("t\x1fa", "b")
+        );
     }
 }

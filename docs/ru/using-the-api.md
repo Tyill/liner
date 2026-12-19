@@ -23,7 +23,7 @@
 6. По желанию настройте **runtime-лимиты размера** (`lnr_set_max_message_size`, `lnr_set_compress_threshold`) до `run`. Лучше задать их заранее, чтобы уже первые кадры шли с нужными ограничениями.
 7. Вызовите **`run`** (C: `lnr_run`), чтобы сделать TCP bind, зарегистрироваться в каталоге store и запустить циклы listener и sender.
    - Пока `run` не успешен, после `stop` или при аварийном завершении рабочего потока **`send_to` / `send_all`** завершаются с **`LNR_ERR_NOT_RUNNING`** (а `lnr_is_running` возвращает false).
-   - Повторный **`run` при уже running** идемпотентен: возвращает **`true`** и ставит **`LNR_OK`**.
+   - Повторный **`run` при уже running** идемпотентен: возвращает **`true`**, ставит **`LNR_OK`** и сохраняет ранее зарегистрированный **`receive_cb`** (для смены коллбека сначала вызовите **`stop`**).
    - Сбой resolve/TCP bind → **`false`** и **`LNR_ERR_BIND`**.
    - Сбой регистрации в каталоге → **`false`** и **`LNR_ERR_STORE`**.
    - Сбой старта listener **после** успешного bind/регистрации → **`false`** и **`LNR_ERR_STARTUP`** (без паники процесса). См. [store-startup-failure-semantics.md](store-startup-failure-semantics.md).

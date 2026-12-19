@@ -376,13 +376,20 @@ impl Liner {
         unsafe { lnr_is_running(self.hclient) }
     }
 
+    /// Start the client and register the receive callback.
+    ///
+    /// Calling `run` again while [`Liner::is_running`] is `true` is idempotent:
+    /// it returns `true` and keeps the existing receive callback unchanged.
     pub fn run(&mut self, ucback: UCback)->bool{
         unsafe{
+            let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
+            if self.is_running() {
+                return lnr_run(self.hclient, cb_, ud);
+            }
             {
                 let mut guard = self.callbacks.recv.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(ucback);
             }
-            let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
             lnr_run(self.hclient, cb_, ud)
         }
     }
@@ -1333,6 +1340,57 @@ mod tests {
 
             assert!(lnr_delete_client(client));
         }
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn liner_run_is_idempotent_and_preserves_first_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_run_idemp_{}_{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_str = db_path.to_str().unwrap();
+
+        let first_hits = Arc::new(AtomicUsize::new(0));
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let f_clone = Arc::clone(&first_hits);
+        let s_clone = Arc::clone(&second_hits);
+
+        let mut rx = Liner::new_sqlite("rx_idemp_c", "rx_idemp_t", "127.0.0.1:0", db_str, "");
+        assert!(rx.run(Box::new(move |_to, _from, _data| {
+            f_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert!(rx.is_running());
+        // Second run() while running must return true and keep the first callback.
+        assert!(rx.run(Box::new(move |_to, _from, _data| {
+            s_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert!(rx.subscribe("idemp_topic"));
+
+        let mut tx = Liner::new_sqlite("tx_idemp_c", "tx_idemp_t", "127.0.0.1:0", db_str, "");
+        assert!(tx.run(Box::new(|_to, _from, _data| {})));
+        assert!(tx.send_to("idemp_topic", b"ping", false));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while first_hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+
+        assert!(tx.stop());
+        assert!(rx.stop());
+        drop(tx);
+        drop(rx);
         let _ = std::fs::remove_file(&db_path);
     }
 }

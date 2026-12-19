@@ -572,6 +572,15 @@ impl ClientRepr {
         // Join threads outside Client.mtx — receive path also takes that lock.
         drop(listener);
         drop(sender);
+        // Workers are joined: nothing from the stopped run can repopulate the caches after this.
+        // Clear unconditionally so stale entries cannot survive a concurrent FFI run() during join.
+        let _lock = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
+        self.address_topic.clear();
+        self.last_send_index.clear();
+        self.db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_topic_cache(None);
         true
     }
 
@@ -854,14 +863,12 @@ impl ClientRepr {
         ) {
             return client_fail!(self, ErrorCode::Store, "unsubscribe failed");
         }
-        if let Err(err) = self
+        let routes_err = self
             .db
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove_listener_routes_for_topic(topic)
-        {
-            print_error!(&format!("remove_listener_routes_for_topic: {}", err));
-        }
+            .err();
         if self.is_run {
             emit_internal_event(
                 self.is_run,
@@ -873,6 +880,13 @@ impl ClientRepr {
                 self.sender.as_mut().unwrap(),
                 "unsubscribed",
                 Some(topic),
+            );
+        }
+        if let Some(err) = routes_err {
+            return client_fail!(
+                self,
+                ErrorCode::Store,
+                &format!("remove_listener_routes_for_topic: {}", err),
             );
         }
         client_ok!(self);
@@ -924,6 +938,12 @@ impl ClientRepr {
         if let Err(err) = self.db.lock().unwrap_or_else(|e| e.into_inner()).clear_addresses_of_topic() {
             return client_fail!(self, ErrorCode::Store, &format!("{}", err));
         }
+        self.address_topic.clear();
+        self.last_send_index.clear();
+        self.db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_topic_cache(None);
         client_ok!(self);
         true
     }
@@ -3836,6 +3856,105 @@ mod tests {
             "expected after_mtx_stop delivery, got {:?}",
             *delivered.lock().unwrap()
         );
+
+        drop(tx);
+        drop(rx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn stop_and_rerun_does_not_resurrect_unsubscribed_route() {
+        let _run_lock = client_run_test_lock();
+        let dir = panic_test_dir("stop_rerun_unsub");
+        let db = dir.join("shared.sqlite");
+        let db_str = db.to_str().unwrap();
+        let sub_topic = "unsub_topic_rerun";
+
+        let delivered = Box::new(Mutex::new(Vec::<String>::new()));
+        let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
+
+        let mut rx = Client::new_sqlite("rx_unsub_c", "rx_unsub_t", "127.0.0.1:0", db_str, "").expect("rx");
+        assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
+        assert!(rx.subscribe(sub_topic));
+
+        let mut tx = Client::new_sqlite("tx_unsub_c", "tx_unsub_t", "127.0.0.1:0", db_str, "").expect("tx");
+        assert!(tx.run(recv_noop, UData::null()));
+        assert!(tx.send_to(sub_topic, b"before_unsub", true));
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                delivered.lock().unwrap().iter().any(|m| m == "before_unsub")
+            }),
+            "expected before_unsub delivery, got {:?}",
+            *delivered.lock().unwrap()
+        );
+
+        // Stop sender while keeping the same handle; listener unsubscribes while sender is stopped.
+        assert!(tx.stop());
+        assert!(rx.unsubscribe(sub_topic));
+        assert!(tx.clear_stored_messages());
+
+        // Restart sender on the same handle: stale address_topic and unique_name_cache must be gone.
+        assert!(tx.run(recv_noop, UData::null()));
+        assert!(
+            !tx.send_to(sub_topic, b"after_unsub", true),
+            "send_to must fail with NoAddr after listener unsubscribed while sender was stopped"
+        );
+        assert_eq!(tx.last_error(), ErrorCode::NoAddr);
+        assert_eq!(tx.pending_count(), Some(0));
+        let listeners = tx
+            .db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_listeners_of_sender()
+            .unwrap();
+        assert!(
+            !listeners.iter().any(|(_, t)| t == sub_topic),
+            "sender_listener must not resurrect unsubscribed topic: {:?}",
+            listeners
+        );
+
+        drop(tx);
+        drop(rx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn stop_under_internal_channel_load_clears_caches_after_join() {
+        let _run_lock = client_run_test_lock();
+        let dir = panic_test_dir("stop_race_cache");
+        let db = dir.join("shared.sqlite");
+        let db_str = db.to_str().unwrap();
+
+        let mut rx = Client::new_sqlite("rx_race_c", "rx_race_t", "127.0.0.1:0", db_str, "").expect("rx");
+        assert!(rx.run(recv_noop, UData::null()));
+
+        let mut tx = Client::new_sqlite("tx_race_c", "tx_race_t", "127.0.0.1:0", db_str, "").expect("tx");
+        assert!(tx.run(recv_noop, UData::null()));
+
+        for round in 0..200 {
+            let sub_topic = format!("race_topic_{round}");
+            assert!(rx.subscribe(&sub_topic));
+            for i in 0..40 {
+                let payload = format!("msg_{round}_{i}");
+                let _ = tx.send_to(&sub_topic, payload.as_bytes(), false);
+            }
+            // Stop immediately without waiting for internal-channel events to drain.
+            assert!(tx.stop());
+            assert!(
+                tx.address_topic.is_empty(),
+                "round {round}: address_topic repopulated during stop(): {:?}",
+                tx.address_topic
+            );
+            assert!(rx.unsubscribe(&sub_topic));
+            assert!(tx.run(recv_noop, UData::null()));
+            assert!(
+                !tx.send_to(&sub_topic, b"after_unsub", false),
+                "round {round}: send_to must fail with NoAddr after stop+unsubscribe"
+            );
+            assert_eq!(tx.last_error(), ErrorCode::NoAddr);
+        }
 
         drop(tx);
         drop(rx);

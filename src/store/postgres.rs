@@ -25,16 +25,47 @@ fn map_pg<T>(r: std::result::Result<T, Error>) -> DbResult<T> {
     r.map_err(|e| DbError::new(e.to_string()))
 }
 
+/// Percent-encode `%`, `:`, and `\x1f` so composite keys remain unambiguous while staying
+/// byte-for-byte compatible with existing rows that do not contain these characters.
+fn encode_key_component(s: &str) -> String {
+    if !s.bytes().any(|b| b == b'%' || b == b':' || b == 0x1f) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 4);
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ':' => out.push_str("%3A"),
+            '\x1f' => out.push_str("%1F"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 fn sender_key(unique_name: &str, source_topic: &str) -> String {
-    format!("{}:{}", unique_name, source_topic)
+    format!(
+        "{}:{}",
+        encode_key_component(unique_name),
+        encode_key_component(source_topic)
+    )
 }
 
 fn connection_composite(unique_name: &str, source_topic: &str, listener_name: &str) -> String {
-    format!("{}:{}:{}", unique_name, source_topic, listener_name)
+    format!(
+        "{}:{}:{}",
+        encode_key_component(unique_name),
+        encode_key_component(source_topic),
+        encode_key_component(listener_name)
+    )
+}
+
+fn cache_name_topic_prefix(topic: &str) -> String {
+    format!("{}\x1f", encode_key_component(topic))
 }
 
 fn cache_name_key(topic: &str, address: &str) -> String {
-    format!("{topic}\x1f{address}")
+    format!("{}{}", cache_name_topic_prefix(topic), address)
 }
 
 fn encode_and_free_messages(mempool: &Arc<Mutex<Mempool>>, mess: Vec<Message>) -> Vec<Vec<u8>> {
@@ -139,6 +170,7 @@ fn ensure_schema_inner(client: &mut Client) -> DbResult<()> {
     map_pg(client.batch_execute(
         "ALTER TABLE conn_key_map ADD COLUMN IF NOT EXISTS source_topic TEXT NOT NULL DEFAULT ''",
     ))?;
+    map_pg(client.batch_execute(MIGRATE_SENDER_LISTENER_PK))?;
     Ok(())
 }
 
@@ -188,9 +220,15 @@ impl Postgres {
             &[&topic],
         ))?;
         let mut addrs: Vec<String> = Vec::new();
+        let mut entries: Vec<(String, String)> = Vec::new();
         for row in rows {
             let addr: String = map_pg(row.try_get(0))?;
             let name: String = map_pg(row.try_get(1))?;
+            entries.push((addr, name));
+        }
+        let prefix = cache_name_topic_prefix(topic);
+        self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+        for (addr, name) in entries {
             self.unique_name_cache.insert(cache_name_key(topic, &addr), name);
             addrs.push(addr);
         }
@@ -347,7 +385,22 @@ impl Store for Postgres {
             self.client
                 .execute("DELETE FROM topic_addr WHERE topic = $1", &[&topic]),
         )?;
+        self.clear_topic_cache(Some(&topic));
         Ok(())
+    }
+
+    fn clear_topic_cache(&mut self, topic: Option<&str>) {
+        match topic {
+            None => {
+                self.topic_addr_cache.clear();
+                self.unique_name_cache.clear();
+            }
+            Some(t) => {
+                self.topic_addr_cache.remove(t);
+                let prefix = cache_name_topic_prefix(t);
+                self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+            }
+        }
     }
 
     fn clear_stored_messages(&mut self) -> DbResult<()> {
@@ -489,10 +542,14 @@ impl Store for Postgres {
         for row in rows {
             let addr: String = map_pg(row.try_get(0))?;
             let name: String = map_pg(row.try_get(1))?;
-            self.unique_name_cache
-                .insert(cache_name_key(topic, &addr), name.clone());
             addrs.push(addr.clone());
             out.push((addr, name));
+        }
+        let prefix = cache_name_topic_prefix(topic);
+        self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+        for (addr, name) in &out {
+            self.unique_name_cache
+                .insert(cache_name_key(topic, addr), name.clone());
         }
         self.topic_addr_cache.insert(topic.to_string(), addrs);
         Ok(out)

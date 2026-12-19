@@ -153,6 +153,8 @@ class Client:
 
         if not self.hClient_:
             raise Exception('error init client, check redisPath') 
+        self.recvCBack_ = None
+        self._retiredRecvCBacks = []
         self.statusCBack_ = None
         self._retiredStatusCBacks = []
 
@@ -186,6 +188,8 @@ class Client:
         )
         if not inst.hClient_:
             raise Exception('error init sqlite client, check sqlite_path / receivers_json')
+        inst.recvCBack_ = None
+        inst._retiredRecvCBacks = []
         inst.statusCBack_ = None
         inst._retiredStatusCBacks = []
         return inst
@@ -218,6 +222,8 @@ class Client:
         )
         if not inst.hClient_:
             raise Exception('error init postgres client, check postgres_url')
+        inst.recvCBack_ = None
+        inst._retiredRecvCBacks = []
         inst.statusCBack_ = None
         inst._retiredStatusCBacks = []
         return inst
@@ -229,21 +235,35 @@ class Client:
         self.close()    
   
     def run(self, receive_cback)->bool:
-        """
-        :param ucb: def func(to: str, from: str, data: bytes)
-        """
-            
-        def c_rcb(to: ctypes.c_char_p, from_: ctypes.c_char_p, data: ctypes.c_void_p, dlen: ctypes.c_size_t, udata: ctypes.c_void_p):
-            data = ctypes.string_at(data, dlen)
-            receive_cback(to.decode("utf-8"), from_.decode("utf-8"), data)
-      
-        recvCBackType = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)    
-        self.recvCBack_ = recvCBackType(c_rcb)
+        """Start the client and register ``receive_cback``.
 
+        Calling ``run()`` again while ``is_running()`` is ``True`` is idempotent:
+        it returns ``True`` and keeps the existing ``receive_cback`` unchanged.
+
+        :param receive_cback: def func(to: str, from: str, data: bytes)
+        """
+        recvCBackType = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p)
         pfun = lib_.lnr_run
         pfun.restype = ctypes.c_bool
         pfun.argtypes = (ctypes.c_void_p, recvCBackType, ctypes.c_void_p)
-        return pfun(self.hClient_, self.recvCBack_, ctypes.c_void_p())
+
+        if self.is_running():
+            if self.recvCBack_ is not None:
+                return pfun(self.hClient_, self.recvCBack_, ctypes.c_void_p())
+            return True
+
+        def c_rcb(to: ctypes.c_char_p, from_: ctypes.c_char_p, data: ctypes.c_void_p, dlen: ctypes.c_size_t, udata: ctypes.c_void_p):
+            data = ctypes.string_at(data, dlen)
+            receive_cback(to.decode("utf-8"), from_.decode("utf-8"), data)
+
+        old_cb = self.recvCBack_
+        new_cb = recvCBackType(c_rcb)
+        res = pfun(self.hClient_, new_cb, ctypes.c_void_p())
+        if res:
+            if old_cb is not None:
+                self._retiredRecvCBacks.append(old_cb)
+            self.recvCBack_ = new_cb
+        return res
 
     def set_status_callback(self, status_cback)->bool:
         """Register status/background-error callback: ``fn(kind: int, topic: str, peer: str, message: str)``.
@@ -367,6 +387,7 @@ class Client:
         pfun.argtypes = (ctypes.c_void_p,)
         res = pfun(self.hClient_)
         if res:
+            self._retiredRecvCBacks.clear()
             self._retiredStatusCBacks.clear()
         return res
 
@@ -467,5 +488,7 @@ class Client:
             pfun.argtypes = (ctypes.c_void_p,)
             pfun(self.hClient_)
             self.hClient_ = None
+            self.recvCBack_ = None
+            self._retiredRecvCBacks.clear()
             self.statusCBack_ = None
             self._retiredStatusCBacks.clear()

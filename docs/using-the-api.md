@@ -23,7 +23,7 @@ Use this sequence for a normal integration:
 6. Optionally tune **runtime size limits** (`lnr_set_max_message_size`, `lnr_set_compress_threshold`) before `run`. Prefer setting them early so the first frames already use the intended caps.
 7. Call **`run`** (C: `lnr_run`) to bind TCP, register in the store catalog, and start the internal listener and sender loops.
    - Until `run` succeeds, after `stop`, or if a worker thread exits unexpectedly, **`send_to` / `send_all`** fail with **`LNR_ERR_NOT_RUNNING`** (and `lnr_is_running` returns false).
-   - Calling **`run` again while already running** is idempotent: it returns **`true`** and sets **`LNR_OK`**.
+   - Calling **`run` again while already running** is idempotent: it returns **`true`**, sets **`LNR_OK`**, and keeps the previously registered **`receive_cb`** (to change the callback, call **`stop`** first).
    - If TCP bind/resolve fails → **`false`** and **`LNR_ERR_BIND`**.
    - If catalog registration fails → **`false`** and **`LNR_ERR_STORE`**.
    - If listener startup fails **after** a successful bind/registration → **`false`** and **`LNR_ERR_STARTUP`** (no process panic). See [store-startup-failure-semantics.md](store-startup-failure-semantics.md).
