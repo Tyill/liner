@@ -512,7 +512,7 @@ impl ClientRepr {
     /// Keeps [`Client::bound_listen_addr`]; clears [`Client::published_addr`].
     pub fn stop(&mut self) -> bool {
         let (listener, sender) = {
-            let _lock = self.mtx.lock();
+            let _lock = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
             if !self.is_run {
                 client_ok!(self);
                 return true;
@@ -2773,7 +2773,6 @@ mod tests {
             }
         }
         let _restore = RestoreQueue(prev);
-        assert!(crate::settings::set_max_send_queue(1));
 
         let dir = std::env::temp_dir().join(format!(
             "liner_busy_{}_{}",
@@ -2797,19 +2796,21 @@ mod tests {
         assert!(b.run(recv_noop, UData::null()));
         let addr_a = a.bound_listen_addr().unwrap().to_string();
         let addr_b = b.bound_listen_addr().unwrap().to_string();
-
         let mut s = Client::new_sqlite(&format!("busy_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
             .expect("s");
         assert!(s.run(recv_noop, UData::null()));
-        // Register in catalog then drop listeners so enqueue stays in memory.
         assert!(s.refresh_address_topic(&topic_a));
         assert!(s.refresh_address_topic(&topic_b));
-        drop(a);
-        drop(b);
-        s.address_topic
-            .insert(topic_a.clone(), vec![addr_a.clone()]);
-        s.address_topic
-            .insert(topic_b.clone(), vec![addr_b.clone()]);
+        // Warm up routes while A and B are alive so `addrs_for` / `saved_routes` are populated
+        // and no in-flight `client_connected` frame remains queued when we cap the queue at 1.
+        assert!(s.send_to(&topic_a, b"warm_a", false));
+        assert!(s.send_to(&topic_b, b"warm_b", false));
+        assert!(wait_for_cond(Duration::from_secs(3), || s.send_queue_depth() == 0));
+
+        // Keep A and B alive so no `client_disconnected` events race with the test,
+        // and pause writer tasks for A and B so queued messages stay in memory.
+        let _pause_write = crate::sender::test_pause_write_stream_addrs(&[&addr_a, &addr_b]);
+        assert!(crate::settings::set_max_send_queue(1));
 
         assert!(s.send_to(&topic_a, b"q1", false), "first enqueue to A");
         assert_eq!(s.send_queue_depth(), 1);
@@ -2828,7 +2829,10 @@ mod tests {
             "peer B must accept while A is at cap"
         );
 
+        drop(_pause_write);
         drop(s);
+        drop(a);
+        drop(b);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3666,6 +3670,115 @@ mod tests {
 
         drop(tx);
         drop(rx2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn poisoned_db_allows_stop_and_rerun_same_client() {
+        let _run_lock = client_run_test_lock();
+        let dir = panic_test_dir("poison_db_rerun");
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+        let rx_topic = "p_rerun_rx";
+        let tx_topic = "p_rerun_tx";
+
+        let delivered = Box::new(Mutex::new(Vec::<String>::new()));
+        let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
+
+        let mut rx = Client::new_sqlite("p_rerun_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
+
+        let mut tx = Client::new_sqlite("p_rerun_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        assert!(tx.run(recv_noop, UData::null()));
+        assert!(tx.refresh_address_topic(rx_topic));
+        assert!(tx.send_to(rx_topic, b"before", true));
+        assert!(wait_for_cond(Duration::from_secs(3), || {
+            delivered.lock().unwrap().iter().any(|m| m == "before")
+        }));
+        delivered.lock().unwrap().clear();
+
+        let poisoned_db = rx.db.clone();
+        let res = std::thread::spawn(move || {
+            let _lock = poisoned_db.lock().unwrap();
+            panic!("injected panic under db lock before rerun");
+        })
+        .join();
+        assert!(res.is_err());
+        assert!(rx.db.is_poisoned());
+
+        assert!(rx.stop());
+        assert!(!rx.is_running());
+        assert!(
+            rx.run(collect_msgs_cb, UData(delivered_ptr)),
+            "rerun on poisoned db failed: {:?}",
+            rx.last_error()
+        );
+        assert!(rx.db.is_poisoned());
+        assert!(tx.refresh_address_topic(rx_topic));
+        assert!(tx.send_to(rx_topic, b"after_rerun", true));
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                delivered.lock().unwrap().iter().any(|m| m == "after_rerun")
+            }),
+            "expected after_rerun delivery, got {:?}",
+            *delivered.lock().unwrap()
+        );
+
+        drop(tx);
+        drop(rx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn poisoned_client_mtx_allows_stop_and_rerun() {
+        let _run_lock = client_run_test_lock();
+        let dir = panic_test_dir("poison_client_mtx_stop");
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+        let rx_topic = "p_mtx_stop_rx";
+        let tx_topic = "p_mtx_stop_tx";
+
+        let delivered = Box::new(Mutex::new(Vec::<String>::new()));
+        let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
+
+        let mut rx = Client::new_sqlite("p_mtx_stop_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
+
+        let mut tx = Client::new_sqlite("p_mtx_stop_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        assert!(tx.run(recv_noop, UData::null()));
+        assert!(tx.refresh_address_topic(rx_topic));
+
+        // Poison `rx.mtx`.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lock = rx.mtx.lock().unwrap();
+            panic!("injected panic under client.mtx");
+        }));
+        assert!(res.is_err());
+        assert!(rx.mtx.is_poisoned());
+
+        assert!(rx.stop(), "stop must succeed on poisoned client.mtx");
+        assert!(!rx.is_running());
+        assert!(rx.mtx.is_poisoned());
+
+        assert!(
+            rx.run(collect_msgs_cb, UData(delivered_ptr)),
+            "rerun after stop on poisoned mtx failed: {:?}",
+            rx.last_error()
+        );
+        assert!(tx.refresh_address_topic(rx_topic));
+        assert!(tx.send_to(rx_topic, b"after_mtx_stop", true));
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                delivered.lock().unwrap().iter().any(|m| m == "after_mtx_stop")
+            }),
+            "expected after_mtx_stop delivery, got {:?}",
+            *delivered.lock().unwrap()
+        );
+
+        drop(tx);
+        drop(rx);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

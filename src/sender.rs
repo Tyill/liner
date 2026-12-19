@@ -146,8 +146,9 @@ impl Sender {
                 let mut ppl_wait = false;
                 while !is_close_.load(Ordering::Acquire){ // write delay cycle
                     let (lock, cvar) = &*delay_write_cvar_;
-                    let mut can_write = false;
-                    if let Ok(mut _started) = lock.lock(){
+                    let mut can_write;
+                    {
+                        let mut _started = lock.lock().unwrap_or_else(|e| e.into_inner());
                         // Only start a write when a stream is free. If messages are pending but
                         // the writer is busy, wait for write-complete notify — do not busy-spin
                         // on this lock (that stalls every send_to).
@@ -155,19 +156,15 @@ impl Sender {
                         if !can_write && !ppl_wait && !is_new_addr_.load(Ordering::Relaxed){
                             *_started = false;
                             // Wake-on-work via cvar; long timeout only for periodic maintenance.
-                            match cvar.wait_timeout(
-                                _started,
-                                Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS),
-                            ) {
-                                Ok((guard, _timeout)) => {
-                                    _started = guard;
-                                    can_write = check_writable_messages(&streams, &messages_);
-                                }
-                                Err(_) => {
-                                    print_error!("wdelay_thread: delay_write_cvar poisoned");
-                                }
-                            }
-                        } 
+                            _started = cvar
+                                .wait_timeout(
+                                    _started,
+                                    Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS),
+                                )
+                                .unwrap_or_else(|e| e.into_inner())
+                                .0;
+                            can_write = check_writable_messages(&streams, &messages_);
+                        }
                     }
                     let ctime = common::current_time_ms();
                     if check_available_stream(&is_new_addr_, ctime, &mut prev_time[0]) {
@@ -552,15 +549,7 @@ impl Sender {
         self.connection_key.push(connection_key);
         self.last_mess_number.push(last_mess_num);
         self.peer_mempools.push(mempool.clone());
-        if let Ok(mut mps) = self.mempools.lock() {
-            mps.push(mempool);
-        } else {
-            print_error!("append_new_state: mempools lock poisoned at push");
-            self.connection_key.pop();
-            self.last_mess_number.pop();
-            self.peer_mempools.pop();
-            return false;
-        }
+        self.mempools.lock().unwrap_or_else(|e| e.into_inner()).push(mempool);
         {
             let mut messages = self.messages.lock().unwrap_or_else(|e| e.into_inner());
             messages.push(Some(Vec::new()));
@@ -765,16 +754,10 @@ fn update_last_mess_number(streams: &mut WriteStreamList,
                     }
                 }
                 if !mess_for_free.is_empty(){
-                    let mempool = match mempools.lock() {
-                        Ok(mps) => match mps.get(ix) {
-                            Some(mp) => mp.clone(),
-                            None => {
-                                print_error!(&format!("update_last_mess_number: mempool index out of bounds {}", ix));
-                                continue;
-                            }
-                        },
-                        Err(_) => {
-                            print_error!("update_last_mess_number: mempools lock poisoned");
+                    let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix) {
+                        Some(mp) => mp.clone(),
+                        None => {
+                            print_error!(&format!("update_last_mess_number: mempool index out of bounds {}", ix));
                             continue;
                         }
                     };
@@ -840,17 +823,10 @@ fn append_streams(streams: &mut WriteStreamList,
                 let _ = stream.set_nonblocking(false);
                 // Avoid Nagle + delayed-ACK ~40ms stalls on small end-of-batch writes.
                 let _ = stream.set_nodelay(true);
-                let mempool = match mempools.lock() {
-                    Ok(mps) => match mps.get(addr.ix) {
-                        Some(mp) => mp.clone(),
-                        None => {
-                            print_error!(&format!("append_streams: mempool index out of bounds {}", addr.ix));
-                            addrs_lost.push(addr);
-                            continue;
-                        }
-                    },
-                    Err(_) => {
-                        print_error!("append_streams: mempools lock poisoned");
+                let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(addr.ix) {
+                    Some(mp) => mp.clone(),
+                    None => {
+                        print_error!(&format!("append_streams: mempool index out of bounds {}", addr.ix));
                         addrs_lost.push(addr);
                         continue;
                     }
@@ -997,6 +973,9 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
                 delay_write_cvar: Arc<(Mutex<bool>, Condvar)>,
                 status_emitter: StatusEmitter){
     if let Ok(mut stream) = stream.lock(){
+        if test_write_stream_paused(&stream.address) {
+            return;
+        }
         if !stream.is_active && !stream.has_close_request{
             stream.is_active = true;
         }else{
@@ -1024,26 +1003,15 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
             };
             if let Some(tcp_stream) = arc_stream.as_ref(){
                 let mut writer = BufWriter::with_capacity(settings::WRITE_BUFFER_CAPASITY, tcp_stream); 
-                let mempool = match mempools.lock() {
-                    Ok(mps) => match mps.get(ix) {
-                        Some(mp) => mp.clone(),
-                        None => {
-                            print_error!(&format!("write_stream: mempool index out of bounds {}", ix));
-                            if let Ok(mut s) = stream.lock() {
-                                s.is_active = false;
-                                s.has_close_request = true;
-                            }
-                            // Wake loop: stream is free again for retries / close handling.
-                            wdelay_thread_notify(&delay_write_cvar);
-                            return;
-                        }
-                    },
-                    Err(_) => {
-                        print_error!("write_stream: mempools lock poisoned");
+                let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix) {
+                    Some(mp) => mp.clone(),
+                    None => {
+                        print_error!(&format!("write_stream: mempool index out of bounds {}", ix));
                         if let Ok(mut s) = stream.lock() {
                             s.is_active = false;
                             s.has_close_request = true;
                         }
+                        // Wake loop: stream is free again for retries / close handling.
                         wdelay_thread_notify(&delay_write_cvar);
                         return;
                     }
@@ -1400,6 +1368,8 @@ static INJECT_WRITE_TASK_PANIC: AtomicBool = AtomicBool::new(false);
 static INJECT_WRITE_LOCK_PANIC: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static INJECT_WRITE_MESSAGES_PANIC: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static PAUSED_WRITE_ADDRS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
 
 #[cfg(test)]
 fn test_take_panic_wdelay() -> bool {
@@ -1442,6 +1412,19 @@ fn test_take_panic_write_messages() -> bool {
 }
 
 #[cfg(test)]
+fn test_write_stream_paused(addr: &str) -> bool {
+    PAUSED_WRITE_ADDRS
+        .get()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).contains(addr))
+        .unwrap_or(false)
+}
+#[cfg(not(test))]
+#[inline]
+fn test_write_stream_paused(_addr: &str) -> bool {
+    false
+}
+
+#[cfg(test)]
 pub(crate) struct SenderPanicInjectGuard(&'static AtomicBool);
 
 #[cfg(test)]
@@ -1473,6 +1456,32 @@ pub(crate) fn test_inject_write_lock_panic() -> SenderPanicInjectGuard {
 pub(crate) fn test_inject_write_messages_panic() -> SenderPanicInjectGuard {
     INJECT_WRITE_MESSAGES_PANIC.store(true, Ordering::Release);
     SenderPanicInjectGuard(&INJECT_WRITE_MESSAGES_PANIC)
+}
+
+#[cfg(test)]
+pub(crate) struct PauseWriteStreamGuard(Vec<String>);
+
+#[cfg(test)]
+impl Drop for PauseWriteStreamGuard {
+    fn drop(&mut self) {
+        if let Some(m) = PAUSED_WRITE_ADDRS.get() {
+            let mut set = m.lock().unwrap_or_else(|e| e.into_inner());
+            for addr in &self.0 {
+                set.remove(addr);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_pause_write_stream_addrs(addrs: &[&str]) -> PauseWriteStreamGuard {
+    let set = PAUSED_WRITE_ADDRS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    let owned: Vec<String> = addrs.iter().map(|s| (*s).to_string()).collect();
+    for addr in &owned {
+        guard.insert(addr.clone());
+    }
+    PauseWriteStreamGuard(owned)
 }
 
 impl Drop for Sender {
@@ -1935,5 +1944,181 @@ mod tests {
         assert_eq!(err_zero.kind(), std::io::ErrorKind::TimedOut);
 
         assert!(connect_with_timeout("not-a-valid-addr", Duration::from_millis(100)).is_err());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn poisoned_mempools_recovers_in_write_stream_and_ack() {
+        use std::io::Read;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_tcp = TcpStream::connect(addr).unwrap();
+        let (mut server_tcp, _) = listener.accept().unwrap();
+        server_tcp
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+
+        let mp = Arc::new(Mutex::new(Mempool::new()));
+        let msg = Message::new(mp.clone(), 77, 1, 1, b"poison_mp_payload", true).unwrap();
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![Some(vec![msg])]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mp]));
+
+        // Poison `mempools`.
+        let mp_p = mempools.clone();
+        assert!(thread::spawn(move || {
+            let _g = mp_p.lock().unwrap();
+            panic!("poison mempools");
+        })
+        .join()
+        .is_err());
+        assert!(mempools.is_poisoned());
+
+        let mut ws = WriteStream::new();
+        ws.ix = 0;
+        ws.connection_key = 77;
+        ws.has_close_request = false;
+        ws.is_closed = false;
+        ws.stream = Arc::new(Some(client_tcp));
+        let stream = Arc::new(Mutex::new(ws));
+        let cvar = Arc::new((Mutex::new(false), Condvar::new()));
+
+        write_stream(&stream, &messages, &mempools, cvar, StatusEmitter::new());
+
+        let mut buf = [0u8; 64];
+        let n = server_tcp.read(&mut buf).expect("write_stream must send despite poisoned mempools");
+        assert!(n > 0);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while stream.lock().unwrap().is_active && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!stream.lock().unwrap().is_active);
+        assert_eq!(stream.lock().unwrap().last_send_mess_number, 1);
+        assert_eq!(stream.lock().unwrap().unacked.len(), 1);
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_poison_mp_ack", ":memory:").unwrap(),
+        ));
+        assert!(db
+            .lock()
+            .unwrap()
+            .set_last_mess_number_from_listener(77, 0, 1)
+            .unwrap());
+
+        let mut streams: WriteStreamList = vec![stream.clone()];
+        update_last_mess_number(&mut streams, &db, &messages, &mempools, &StatusEmitter::new());
+        assert!(
+            stream.lock().unwrap().unacked.is_empty(),
+            "update_last_mess_number must drain confirmed message despite poisoned mempools"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn poisoned_mempools_and_cvar_recover_in_sender_helpers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_poison_helpers", ":memory:").unwrap(),
+        ));
+        {
+            let mut guard = db.lock().unwrap();
+            guard.set_source_localhost(&addr);
+            guard.regist_topic("rx_poison").unwrap();
+        }
+
+        // 1. append_streams with poisoned mempools
+        let mempools: Arc<Mutex<MempoolList>> =
+            Arc::new(Mutex::new(vec![Arc::new(Mutex::new(Mempool::new()))]));
+        let mp_p = mempools.clone();
+        assert!(thread::spawn(move || {
+            let _g = mp_p.lock().unwrap();
+            panic!("poison mempools for append_streams");
+        })
+        .join()
+        .is_err());
+        assert!(mempools.is_poisoned());
+
+        let mut streams: WriteStreamList = Vec::new();
+        let mut addrs = Arc::new(Mutex::new(vec![Address {
+            ix: 0,
+            connection_key: 55,
+            address: addr.clone(),
+            topic: Arc::new(Mutex::new("rx_poison".to_string())),
+        }]));
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![Some(Vec::new())]));
+        let failed_addrs = Arc::new(Mutex::new(HashSet::new()));
+        let has_failed = Arc::new(AtomicBool::new(false));
+
+        append_streams(
+            &mut streams,
+            &mut addrs,
+            &db,
+            &messages,
+            &mempools,
+            &failed_addrs,
+            &has_failed,
+            &StatusEmitter::new(),
+        );
+        assert_eq!(
+            streams.len(),
+            1,
+            "append_streams must create WriteStream despite poisoned mempools"
+        );
+
+        // 2. Sender::append_new_state with poisoned mempools + wdelay_thread with poisoned delay_write_cvar
+        let mut sender = Sender::new(db.clone(), "tx_poison", StatusEmitter::new());
+
+        let mp_s = sender.mempools.clone();
+        assert!(thread::spawn(move || {
+            let _g = mp_s.lock().unwrap();
+            panic!("poison sender.mempools");
+        })
+        .join()
+        .is_err());
+        assert!(sender.mempools.is_poisoned());
+
+        let cvar_p = sender.delay_write_cvar.clone();
+        assert!(thread::spawn(move || {
+            let _g = cvar_p.0.lock().unwrap();
+            panic!("poison delay_write_cvar");
+        })
+        .join()
+        .is_err());
+        assert!(sender.delay_write_cvar.0.is_poisoned());
+
+        {
+            let mut db_guard = db.lock().unwrap();
+            assert!(sender.append_new_state(&mut *db_guard, &addr, "rx_poison"));
+        }
+        assert_eq!(
+            sender
+                .mempools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            1,
+            "append_new_state must push mempool despite poisoned mempools"
+        );
+
+        // Wake wdelay_thread and wait past one timeout cycle so it runs both lock() and wait_timeout() on poisoned cvar.
+        wdelay_thread_notify(&sender.delay_write_cvar);
+        thread::sleep(Duration::from_millis(
+            settings::SENDER_THREAD_WAIT_TIMEOUT_MS + 30,
+        ));
+        assert!(
+            sender.is_alive.load(Ordering::Acquire),
+            "wdelay_thread must stay alive with poisoned delay_write_cvar"
+        );
+
+        sender.is_close.store(true, Ordering::Release);
+        wdelay_thread_notify(&sender.delay_write_cvar);
+        let handle = sender.wdelay_thread.take().expect("wdelay_thread");
+        assert!(
+            handle.join().is_ok(),
+            "wdelay_thread must exit cleanly without panicking"
+        );
     }
 }
