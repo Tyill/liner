@@ -38,9 +38,9 @@ Use this sequence for a normal integration:
 ## Threading
 
 - **`Client`** (`Send + Sync`) uses interior mutability (`&self` methods serialized by an internal state mutex), so concurrent calls from multiple threads (including FFI calls on **`lnr_hClient`**) do not cause Rust aliasing UB or data races.
-  - **`is_running()`** / `lnr_is_running()` reads a lock-independent liveness snapshot and does not block on active store calls. Other getters (`last_error*`, `*_addr`) synchronize with the internal state mutex and may wait for an in-flight call on another thread.
-  - **`last_error`** and **`*_c_str`** pointers are shared per client handle: a concurrent call from another thread can overwrite `last_error` or invalidate a previously returned C string pointer.
-  - User **`receive_cb`** and **`status_cb`** callbacks are invoked **without** holding the client state mutex, so calling client getters or `send_to` from a callback does not deadlock. However, `status_cb` has no re-entrancy guard: calling `send_to` / `send_all` to the same full peer from an `LNR_SENDER_BUSY` callback will recursively re-enter `status_cb` until stack overflow.
+  - **`is_running()`** / `lnr_is_running()` reads a lock-independent liveness snapshot and does not block on active store calls. Other getters (`*_addr`, and `last_error*` on TLS fallback) synchronize with the internal state mutex and may wait for an in-flight call on another thread.
+  - **`last_error`** / **`last_error_message`** are tracked per calling thread (thread-local LRU of up to 64 active clients per thread; beyond 64, evicted entries fall back to the shared per-client field). C string pointers returned by `lnr_last_error_message`, `lnr_advertise_addr`, `lnr_bound_listen_addr`, and `lnr_published_addr` are stored in independent thread-local buffers and remain valid until the next call to the **same** function on the **same** thread (not invalidated by other threads).
+  - User **`receive_cb`** and **`status_cb`** callbacks are invoked **without** holding the client state mutex, so calling client getters, `send_to`, or `stop` directly from a callback does not deadlock. Do **not** spawn a helper thread from a callback that calls `stop` and synchronously join that helper thread inside the callback: the helper thread is not recognized as the stopping worker and will wait for an external `stop` to finish, causing a deadlock. Also, `status_cb` has no re-entrancy guard: calling `send_to` / `send_all` to the same full peer from an `LNR_SENDER_BUSY` callback will recursively re-enter `status_cb` until stack overflow.
   - Do **not** call `lnr_delete_client` concurrently with any other call on the same handle (including an in-progress `lnr_stop` on another thread).
 - The convenience Rust wrapper **`Liner`** still takes `&mut self` and is single-threaded.
 - After **`run`**, the **listener** and **sender** tasks share the client’s store handle (`Arc<Mutex<dyn Store>>`). They do **not** open a second independent store connection at startup.
@@ -85,7 +85,7 @@ Every synchronous API call that can fail sets a per-client **last error code**:
 - Rust: `Client::last_error` → `ErrorCode`
 - Python: `last_error_code`
 
-Successful calls clear it to **`LNR_OK`**. Detail text is available via **`lnr_last_error_message`** / `Client::last_error_message` (bare string), plus **stderr** or the process-global **log hook**.
+Successful calls clear it to **`LNR_OK`**. Detail text is available via **`lnr_last_error_message`** / `Client::last_error_message` (bare string), plus **stderr** or the process-global **log hook**. Error codes/messages are isolated per calling thread; pointers returned by C string getters (`lnr_last_error_message`, `lnr_advertise_addr`, `lnr_bound_listen_addr`, `lnr_published_addr`) stay valid until the next call to the same getter **on the same thread**.
 
 Full code table and per-function outcomes: [errors-and-logging.md](errors-and-logging.md).
 
@@ -226,6 +226,7 @@ All string pointers are valid **only during the call**.
 | `LNR_SENDER_STORE_ERROR` (6) | **Sender:** background store error (reconnect / persist) |
 | `LNR_SENDER_SEND_ERROR` (7) | **Sender:** write/flush failure after an accepted send, or sender worker panic |
 | `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** background store error (ack / lookup), `poll.poll` failure, or listener worker panic |
+| `LNR_SENDER_BUSY` (9) | **Sender:** in-memory send queue full for a peer (`max_send_queue`) |
 
 **Related-topic filter (peer kinds only):** `LNR_PEER_*` events are delivered only for topics this client has previously **sent to**, **subscribed to**, or **refreshed** via `refresh_address_topic`. The internal channel still fans out control events to all peers for cache refresh; the filter applies only to the user status callback. Local sender/listener error kinds are not filtered that way.
 

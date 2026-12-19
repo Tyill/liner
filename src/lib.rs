@@ -888,6 +888,32 @@ pub unsafe extern "C" fn lnr_last_error_code(client: *mut Client) -> i32 {
     })
 }
 
+thread_local! {
+    static FFI_STR_LAST_ERROR: std::cell::RefCell<CString> =
+        std::cell::RefCell::new(CString::default());
+    static FFI_STR_ADVERTISE: std::cell::RefCell<CString> =
+        std::cell::RefCell::new(CString::default());
+    static FFI_STR_BOUND_LISTEN: std::cell::RefCell<CString> =
+        std::cell::RefCell::new(CString::default());
+    static FFI_STR_PUBLISHED: std::cell::RefCell<CString> =
+        std::cell::RefCell::new(CString::default());
+}
+
+fn store_tls_cstr(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<CString>>,
+    s: &str,
+) -> *const i8 {
+    let c = CString::new(s).unwrap_or_else(|_| {
+        let cleaned: Vec<u8> = s.bytes().filter(|&b| b != 0).collect();
+        CString::new(cleaned).unwrap_or_default()
+    });
+    slot.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        *guard = c;
+        guard.as_ptr()
+    })
+}
+
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_last_error_message(client: *mut Client) -> *const i8 {
@@ -895,7 +921,8 @@ pub unsafe extern "C" fn lnr_last_error_message(client: *mut Client) -> *const i
         if !has_client(client) {
             return std::ptr::null();
         }
-        (*client).last_error_message_c_str()
+        let msg = (*client).last_error_message();
+        store_tls_cstr(&FFI_STR_LAST_ERROR, &msg)
     })
 }
 
@@ -960,7 +987,10 @@ pub unsafe extern "C" fn lnr_advertise_addr(client: *mut Client) -> *const i8 {
         if !has_client(client) {
             return std::ptr::null();
         }
-        (*client).advertise_addr_c_str()
+        match (*client).advertise_addr() {
+            Some(s) => store_tls_cstr(&FFI_STR_ADVERTISE, &s),
+            None => std::ptr::null(),
+        }
     })
 }
 
@@ -971,7 +1001,10 @@ pub unsafe extern "C" fn lnr_bound_listen_addr(client: *mut Client) -> *const i8
         if !has_client(client) {
             return std::ptr::null();
         }
-        (*client).bound_listen_addr_c_str()
+        match (*client).bound_listen_addr() {
+            Some(s) => store_tls_cstr(&FFI_STR_BOUND_LISTEN, &s),
+            None => std::ptr::null(),
+        }
     })
 }
 
@@ -982,7 +1015,10 @@ pub unsafe extern "C" fn lnr_published_addr(client: *mut Client) -> *const i8 {
         if !has_client(client) {
             return std::ptr::null();
         }
-        (*client).published_addr_c_str()
+        match (*client).published_addr() {
+            Some(s) => store_tls_cstr(&FFI_STR_PUBLISHED, &s),
+            None => std::ptr::null(),
+        }
     })
 }
 

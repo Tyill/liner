@@ -29,7 +29,8 @@ Notes:
 - The hook is **one per process**, not per client. Daemons typically install it once at startup.
 - Calling `lnr_set_log_cb` again **replaces** the previous callback and userdata.
 - `lnr_set_log_cb` always returns **`TRUE`** for a valid call (install or clear).
-- There is a public **`lnr_last_error_message`** / `Client::last_error_message` snapshot of the **bare** detail string (no `Error file:line:` prefix). Empty when `LNR_OK`. Pointer valid until the next sync API call or client delete. Stderr / log hook still get the prefixed line.
+- Re-entrant error logs emitted from inside the log callback on the same thread bypass the callback and write directly to `stderr` (preventing infinite recursion). Rust `extern "C"` log callbacks **must not panic**: on `rustc >= 1.81`, unwinding out of an `extern "C"` function aborts the process before the caller's `catch_unwind` can run.
+- There is a public **`lnr_last_error_message`** / `Client::last_error_message` snapshot of the **bare** detail string (no `Error file:line:` prefix). Empty when `LNR_OK`. The returned C pointer is valid until the next call to `lnr_last_error_message` **on the same thread**. Stderr / log hook still get the prefixed line.
 
 ---
 

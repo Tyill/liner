@@ -350,6 +350,16 @@ impl Listener {
     pub fn alive_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.is_alive)
     }
+    pub fn worker_thread_ids(&self) -> Vec<std::thread::ThreadId> {
+        let mut ids = Vec::with_capacity(2);
+        if let Some(ref h) = self.stream_thread {
+            ids.push(h.thread().id());
+        }
+        if let Some(ref h) = self.receive_thread {
+            ids.push(h.thread().id());
+        }
+        ids
+    }
     pub fn subscribe(&mut self, topic: &str, topic_key: i32){
         self.listener_topic.lock().unwrap_or_else(|e| e.into_inner()).insert(topic_key, topic_cstring(topic));
         if topic == INTERNAL_CHANNEL_TOPIC {

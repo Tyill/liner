@@ -110,10 +110,11 @@ enum {
     LNR_ERR_INTERNAL = 12
 };
 
-/// Last sync-API error code for this client (`LNR_OK` after success). See `LNR_ERR_*`.
+/// Last sync-API error code for this client on the current thread (`LNR_OK` after success). See `LNR_ERR_*`.
 LINER_API int lnr_last_error_code(lnr_hClient client);
 
-/// Detail for last sync failure. Empty when OK. NULL if bad handle. Valid until next sync call or delete.
+/// Detail for last sync failure on the current thread. Empty when OK. NULL if bad handle.
+/// Returned pointer is valid until the next `lnr_last_error_message` call on the same thread.
 LINER_API const char* lnr_last_error_message(lnr_hClient client);
 
 /// Run transfer data
@@ -220,6 +221,8 @@ typedef void(*lnr_status_cb)(int kind, const char* topic, const char* peer, cons
 LINER_API BOOL lnr_set_status_cb(lnr_hClient client, lnr_status_cb cb, lnr_uData);
 
 /// Process-global error log callback. Pass `cb == NULL` to restore stderr. Not per-client.
+/// Re-entrant error logs emitted from inside `cb` on the same thread bypass `cb` and go to stderr.
+/// Rust `extern "C"` callbacks must not unwind/panic (on rustc >= 1.81 a panic across `extern "C"` aborts).
 typedef void(*lnr_log_cb)(const char* message, lnr_uData);
 LINER_API BOOL lnr_set_log_cb(lnr_log_cb cb, lnr_uData);
 
@@ -253,12 +256,15 @@ LINER_API size_t lnr_get_max_send_queue(void);
 LINER_API BOOL lnr_set_advertise_addr(lnr_hClient client, const char* addr);
 
 /// Configured advertise string; NULL if never set / cleared. Independent of `lnr_published_addr`.
+/// Returned pointer is valid until the next `lnr_advertise_addr` call on the same thread.
 LINER_API const char* lnr_advertise_addr(lnr_hClient client);
 
 /// Last successful bind address (kept after `lnr_stop`); NULL if never run.
+/// Returned pointer is valid until the next `lnr_bound_listen_addr` call on the same thread.
 LINER_API const char* lnr_bound_listen_addr(lnr_hClient client);
 
 /// Address currently in the store catalog; NULL after `lnr_stop` / before first successful `lnr_run`.
+/// Returned pointer is valid until the next `lnr_published_addr` call on the same thread.
 LINER_API const char* lnr_published_addr(lnr_hClient client);
 
 

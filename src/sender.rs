@@ -399,6 +399,14 @@ impl Sender {
         Arc::clone(&self.is_alive)
     }
 
+    pub fn worker_thread_ids(&self) -> Vec<std::thread::ThreadId> {
+        let mut ids = Vec::with_capacity(1);
+        if let Some(ref h) = self.wdelay_thread {
+            ids.push(h.thread().id());
+        }
+        ids
+    }
+
     /// Enqueue message. Caller must have warm route (`ensure_send_route` or prior sends).
     pub fn send_to(
         &mut self,

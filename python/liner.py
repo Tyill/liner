@@ -1,5 +1,6 @@
 from __future__ import absolute_import
 import ctypes
+import threading
 from typing import Union
 
 
@@ -48,18 +49,28 @@ def set_log_callback(log_cback):
     LogCb = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_void_p)
     pfun = lib_.lnr_set_log_cb
     pfun.restype = ctypes.c_bool
-    pfun.argtypes = (LogCb, ctypes.c_void_p)
-    if log_cback is None:
-        _logCBack = None
-        pfun.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
-        return pfun(None, None)
+    with _logLock:
+        if log_cback is None:
+            pfun.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+            res = pfun(None, None)
+            if res:
+                if _logCBack is not None:
+                    _retiredLogCBacks.append(_logCBack)
+                _logCBack = None
+            return res
 
-    def c_cb(msg, _udata):
-        m = msg.decode("utf-8") if msg else ""
-        log_cback(m)
+        def c_cb(msg, _udata):
+            m = msg.decode("utf-8") if msg else ""
+            log_cback(m)
 
-    _logCBack = LogCb(c_cb)
-    return pfun(_logCBack, None)
+        new_cb = LogCb(c_cb)
+        pfun.argtypes = (LogCb, ctypes.c_void_p)
+        res = pfun(new_cb, None)
+        if res:
+            if _logCBack is not None:
+                _retiredLogCBacks.append(_logCBack)
+            _logCBack = new_cb
+        return res
 
 
 def set_max_message_size(bytes_: int) -> bool:
@@ -116,7 +127,9 @@ def get_max_send_queue() -> int:
     return int(pfun())
 
 
+_logLock = threading.Lock()
 _logCBack = None
+_retiredLogCBacks = []
 
 
 def loadLib(path : str):
@@ -269,7 +282,7 @@ class Client:
         """Register status/background-error callback: ``fn(kind: int, topic: str, peer: str, message: str)``.
 
         Pass ``None`` to clear. Peer events are filtered to related topics (sent/subscribed/refreshed).
-        Kind constants: module-level ``PEER_CONNECTED`` .. ``LISTENER_STORE_ERROR``.
+        Kind constants: module-level ``PEER_CONNECTED`` .. ``SENDER_BUSY``.
         """
         StatusCBackType = ctypes.CFUNCTYPE(
             None, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p

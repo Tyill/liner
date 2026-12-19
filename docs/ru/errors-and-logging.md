@@ -29,7 +29,8 @@ Error <file>:<line>: <message>
 - Hook **один на процесс**, не на клиент. Демоны обычно ставят его один раз при старте.
 - Повторный вызов `lnr_set_log_cb` **заменяет** предыдущий колбэк и userdata.
 - `lnr_set_log_cb` всегда возвращает **`TRUE`** при корректном вызове (установка или сброс).
-- Публичного API, который возвращает строку ошибки вызывающему коду, **нет**. Текст смотрите в stderr или в log hook; стабильный машинный код — через **`lnr_last_error_code`**.
+- Повторные логи ошибок, вызванные изнутри самого лог-колбэка в том же потоке, обходят колбэк и пишутся напрямую в `stderr` (защита от бесконечной рекурсии). Rust-колбэки с ABI `extern "C"` **не должны паниковать**: начиная с `rustc >= 1.81` раскрутка паники через границу `extern "C"` аварийно завершает процесс ещё до внешнего `catch_unwind`.
+- Есть публичный снимок **`lnr_last_error_message`** / `Client::last_error_message` с **голой** строкой деталей (без префикса `Error file:line:`). Пустая строка при `LNR_OK`. Возвращаемый C-указатель валиден до следующего вызова `lnr_last_error_message` **на том же потоке**. В stderr / log hook по-прежнему пишется строка с префиксом.
 
 ---
 
@@ -55,9 +56,9 @@ Error <file>:<line>: <message>
 
 **Доступ**
 
-- C: `int lnr_last_error_code(lnr_hClient client)` — для null handle возвращает `LNR_OK`
-- Rust: `Client::last_error() -> ErrorCode`
-- Python: `last_error_code() -> int`
+- C: `lnr_last_error_code` / `lnr_last_error_message` — код `LNR_OK` и `NULL` для null handle
+- Rust: `Client::last_error()` / `Client::last_error_message()`
+- Python: `last_error_code()` / `last_error_message()`
 
 ---
 
@@ -72,13 +73,17 @@ Error <file>:<line>: <message>
 | `lnr_run` | `TRUE`, если старт прошёл или клиент уже running (`LNR_OK`). `FALSE` + `LNR_ERR_BIND` / `LNR_ERR_STORE` при сбое bind или регистрации. `FALSE` + **`LNR_ERR_STARTUP`**, если после bind не удалось поднять listener (без паники). |
 | `lnr_stop` | `TRUE` (идемпотентно). Очищает `published_addr`, сохраняет `bound_listen_addr`. Ставит `LNR_OK`. |
 | `lnr_set_advertise_addr` | `TRUE` до `run` (включая сброс через `NULL`/`""`). `FALSE` + `LNR_ERR_ALREADY_RUNNING` во время running; `FALSE` + `LNR_ERR_INVALID_ARG` при плохом адресе. |
-| `lnr_last_error_code` | Код последнего sync-вызова; для null handle — `LNR_OK`. |
+| `lnr_last_error_code` | Код последнего sync-вызова для этого клиента; для null handle — `LNR_OK`. |
+| `lnr_last_error_message` | Голая строка деталей; пустая при `LNR_OK`; `NULL` при невалидном handle. Указатель валиден до следующего вызова `lnr_last_error_message` на том же потоке. |
+| `lnr_version` | Статическая строка `"x.y.z"` из слинкованного крейта. |
 | `lnr_set_log_cb` | Всегда `TRUE`; ставит или сбрасывает (`cb == NULL`) глобальный sink ошибок. |
 | `lnr_list_addresses` | `TRUE` и ноль или более вызовов `lnr_addr_cb` (пустой топик ⇒ без колбэков). `FALSE` + `LNR_ERR_STORE` при ошибке БД. |
 | `lnr_pending_count` | Неотрицательная глубина офлайн-блобов этого sender; `0` если пусто; `-1` при ошибке (тогда смотрите `lnr_last_error_code`). |
+| `lnr_pending_by_peer` | `TRUE` + ноль или более вызовов `lnr_pending_cb`; `FALSE` + `LNR_ERR_STORE` при ошибке БД. |
 | `lnr_set_max_message_size` / `lnr_set_compress_threshold` | Процессно-глобально. `FALSE` при `bytes == 0`. Лучше задавать до `run`. |
+| `lnr_set_max_send_queue` | Процессно-глобальный лимит in-memory очереди на пира; **`0` = без лимита** (по умолчанию). |
 | `lnr_set_status_cb` | `TRUE` при валидном handle; `FALSE` при null/неизвестном. Регистрирует или снимает (`cb == NULL`) status callback. |
-| `lnr_send_to`, `lnr_send_all`, subscribe, refresh, clear, … | `FALSE` при логических или I/O ошибках; смотрите **`lnr_last_error_code`** и stderr/log hook. |
+| `lnr_send_to`, `lnr_send_all`, subscribe, refresh, clear, … | `FALSE` при логических или I/O ошибках (включая **`LNR_ERR_BUSY`**); смотрите **`lnr_last_error_code`** / `lnr_last_error_message` и stderr/log hook. |
 
 ### Синхронный возврат vs status callback
 
@@ -89,6 +94,7 @@ Error <file>:<line>: <message>
 | Create / `run` / `send_*` / валидация subscribe / clear / advertise | Сразу **`NULL` / `FALSE`** + **`lnr_last_error_code`**, часто плюс stderr / log hook |
 | Peer connect / disconnect / subscribe / unsubscribe (только связанные топики) | Status callback `LNR_PEER_*` |
 | Сбой TCP connect / закрытие потока / flush / паника рабочего потока (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, плюс stderr / log hook |
+| Синхронная постановка в очередь отклонена из-за переполнения очереди пира | Синхронный **`LNR_ERR_BUSY`** и статус **`LNR_SENDER_BUSY`** (если установлен status callback) |
 | Фоновые ошибки хранилища на reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, плюс stderr / log hook |
 | Фоновые ошибки хранилища на ack/lookup, сбой `poll.poll` или паника рабочего потока (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, плюс stderr / log hook |
 
@@ -109,7 +115,9 @@ Status callback **не** заменяет sync-коды возврата. Вид
 | `set_status_cb` | для живого клиента всегда успешен (регистрация или сброс) | N/A (невалидный handle только через C `lnr_set_status_cb`) |
 | `list_addresses` | `Some(rows)`, в том числе пустой | `None` + `Store` |
 | `pending_count` | `Some(n)` (`0`, если пусто) | `None` + `Store` |
-| `send_to` / `send_all` | `true`, если путь отправки сообщил успех | `false` + last error (`NotRunning`, `SelfTopic`, `InvalidArg` если payload превышает max framed size, `NoAddr`, `Store`, …) |
+| `pending_by_peer` | `Some(rows)`, в том числе пустой | `None` + `Store` |
+| `last_error` / `last_error_message` | `ErrorCode` / `String` (пустая при `Ok`) | N/A |
+| `send_to` / `send_all` | `true`, если путь отправки сообщил успех | `false` + last error (`NotRunning`, `SelfTopic`, `InvalidArg` если payload превышает max framed size, `NoAddr`, `Busy`, `Store`, …) |
 | `subscribe` / `unsubscribe` | `true` | `false` + last error |
 | `refresh_address_topic` | `true`, если адреса найдены | `false` + `NoAddr` / `Store` |
 | `clear_stored_messages` / `clear_addresses_of_topic` | `true` только когда клиент **не** running | `false` + `ClearWhileRunning` или `Store` |

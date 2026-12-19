@@ -12,32 +12,91 @@ use crate::status::{
 };
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use mio::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::collections::{HashMap, HashSet};
 
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+const TLS_LAST_ERROR_CAP: usize = 64;
+
+thread_local! {
+    static TLS_LAST_ERROR: std::cell::RefCell<Vec<(u64, ErrorCode, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn tls_set_last_error(client_id: u64, code: ErrorCode, msg: &str) {
+    TLS_LAST_ERROR.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(pos) = map.iter().position(|(id, _, _)| *id == client_id) {
+            let mut entry = map.remove(pos);
+            entry.1 = code;
+            if msg.is_empty() {
+                entry.2.clear();
+            } else {
+                entry.2.clear();
+                entry.2.push_str(msg);
+            }
+            map.push(entry);
+        } else {
+            if map.len() >= TLS_LAST_ERROR_CAP {
+                map.remove(0);
+            }
+            map.push((client_id, code, msg.to_string()));
+        }
+    });
+}
+
+fn tls_get_last_error_code(client_id: u64) -> Option<ErrorCode> {
+    TLS_LAST_ERROR.with(|cell| {
+        cell.borrow()
+            .iter()
+            .rev()
+            .find(|(id, _, _)| *id == client_id)
+            .map(|(_, code, _)| *code)
+    })
+}
+
+fn tls_get_last_error_msg(client_id: u64) -> Option<String> {
+    TLS_LAST_ERROR.with(|cell| {
+        cell.borrow()
+            .iter()
+            .rev()
+            .find(|(id, _, _)| *id == client_id)
+            .map(|(_, _, msg)| msg.clone())
+    })
+}
+
+fn tls_remove_last_error(client_id: u64) {
+    TLS_LAST_ERROR.with(|cell| {
+        cell.borrow_mut().retain(|(id, _, _)| *id != client_id);
+    });
+}
+
 struct ClientState {
+    client_id: u64,
     /// Optional address published to the store catalog (see [`Client::set_advertise_addr`]).
     advertise: Option<String>,
-    c_advertise: Option<CString>,
     listener: Option<Listener>,
     sender: Option<Sender>,
     last_send_index: HashMap<String, usize>,
     is_run: bool,
+    /// True while `stop()` or `run()`-rollback is joining background workers outside `state`.
+    stopping: bool,
+    /// ThreadIds of active background workers (`stream_thread`, `receive_thread`, `wdelay_thread`).
+    worker_threads: Vec<std::thread::ThreadId>,
     address_topic: HashMap<String, Vec<String>>,
     /// Topics this client has sent to, subscribed to, or explicitly refreshed (status filter).
     related_topics: HashSet<String>,
     subscriptions: HashMap<i32, String>,
     /// Actual `SocketAddr` after `run` binds `localhost` (e.g. when port is `0`). Kept after `stop`.
     bound_listen_addr: Option<String>,
-    c_bound_listen_addr: Option<CString>,
     /// Address written to the store while registered; cleared on `stop`.
     published_addr: Option<String>,
-    c_published_addr: Option<CString>,
     last_error: ErrorCode,
     last_error_msg: String,
-    c_last_error_msg: Option<CString>,
 }
 
 impl ClientState {
@@ -57,12 +116,14 @@ impl ClientState {
 /// background threads only ever form shared `&ClientRepr` references.
 #[doc(hidden)]
 pub struct ClientRepr {
+    client_id: u64,
     unique_name: String,
     source_topic: String,
     /// TCP bind string from the constructor (not overwritten by advertise / ephemeral port).
     localhost: String,
     db: Arc<Mutex<dyn Store>>,
     state: Mutex<ClientState>,
+    lifecycle_cvar: Condvar,
     /// Lock-independent liveness snapshot updated only at `run()` / `stop()` boundaries
     /// (never held across store I/O or worker join), so `is_running()` never blocks on slow store calls.
     liveness: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>)>>,
@@ -70,13 +131,27 @@ pub struct ClientRepr {
     status_emitter: StatusEmitter,
 }
 
-fn cstring_lossy(s: &str) -> CString {
-    CString::new(s).unwrap_or_else(|_| CString::new("").unwrap_or_default())
+struct StopFinishGuard<'a> {
+    client: &'a ClientRepr,
+    clear_caches: bool,
 }
 
-fn empty_cstr() -> &'static CStr {
-    // SAFETY: single trailing NUL, no interior NUL.
-    unsafe { CStr::from_bytes_with_nul_unchecked(b"\0") }
+impl Drop for StopFinishGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.client.lock_state();
+        if self.clear_caches {
+            state.address_topic.clear();
+            state.last_send_index.clear();
+            self.client
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_topic_cache(None);
+        }
+        state.worker_threads.clear();
+        state.stopping = false;
+        self.client.lifecycle_cvar.notify_all();
+    }
 }
 
 /// Public client handle. Internally boxed so `run` may pass a stable `self` pointer
@@ -98,30 +173,32 @@ fn client_fields(
     localhost: String,
     db: Arc<Mutex<dyn Store>>,
 ) -> Client {
+    let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
     Client {
         inner: Box::new(ClientRepr {
+            client_id,
             unique_name,
             source_topic,
             localhost,
             db,
             state: Mutex::new(ClientState {
+                client_id,
                 advertise: None,
-                c_advertise: None,
                 listener: None,
                 sender: None,
                 last_send_index: HashMap::new(),
                 is_run: false,
+                stopping: false,
+                worker_threads: Vec::new(),
                 address_topic: HashMap::new(),
                 related_topics: HashSet::new(),
                 subscriptions: HashMap::new(),
                 bound_listen_addr: None,
-                c_bound_listen_addr: None,
                 published_addr: None,
-                c_published_addr: None,
                 last_error: ErrorCode::Ok,
                 last_error_msg: String::new(),
-                c_last_error_msg: None,
             }),
+            lifecycle_cvar: Condvar::new(),
             liveness: Mutex::new(None),
             receive_cb: Mutex::new((None, UData::null())),
             status_emitter: StatusEmitter::new(),
@@ -129,29 +206,22 @@ fn client_fields(
     }
 }
 
-fn set_ok(
-    last_error: &mut ErrorCode,
-    last_error_msg: &mut String,
-    c_last_error_msg: &mut Option<CString>,
-) {
+fn set_ok(client_id: u64, last_error: &mut ErrorCode, last_error_msg: &mut String) {
     *last_error = ErrorCode::Ok;
     last_error_msg.clear();
-    // Drop previous detail only when present — no empty CString alloc on warm OK path.
-    if c_last_error_msg.is_some() {
-        *c_last_error_msg = None;
-    }
+    tls_set_last_error(client_id, ErrorCode::Ok, "");
 }
 
 fn set_fail(
+    client_id: u64,
     last_error: &mut ErrorCode,
     last_error_msg: &mut String,
-    c_last_error_msg: &mut Option<CString>,
     code: ErrorCode,
     msg: &str,
 ) -> bool {
     *last_error = code;
     *last_error_msg = msg.to_string();
-    *c_last_error_msg = Some(cstring_lossy(msg));
+    tls_set_last_error(client_id, code, msg);
     print_error!(msg);
     false
 }
@@ -159,9 +229,9 @@ fn set_fail(
 macro_rules! client_ok {
     ($self:expr) => {
         set_ok(
+            $self.client_id,
             &mut $self.last_error,
             &mut $self.last_error_msg,
-            &mut $self.c_last_error_msg,
         )
     };
 }
@@ -169,9 +239,9 @@ macro_rules! client_ok {
 macro_rules! client_fail {
     ($self:expr, $code:expr, $msg:expr $(,)?) => {
         set_fail(
+            $self.client_id,
             &mut $self.last_error,
             &mut $self.last_error_msg,
-            &mut $self.c_last_error_msg,
             $code,
             $msg,
         )
@@ -277,21 +347,37 @@ impl ClientRepr {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Wait until any in-flight `stop()` / `run()`-rollback finishes.
+    /// Returns `(guard, true)` if the caller is one of the stopping worker threads
+    /// (must not wait on `lifecycle_cvar` to avoid deadlocking with `join()`).
+    fn lock_state_wait_stopping(&self) -> (std::sync::MutexGuard<'_, ClientState>, bool) {
+        let mut guard = self.lock_state();
+        let me = std::thread::current().id();
+        while guard.stopping {
+            if guard.worker_threads.contains(&me) {
+                return (guard, true);
+            }
+            guard = self
+                .lifecycle_cvar
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        (guard, false)
+    }
+
     pub fn last_error(&self) -> ErrorCode {
+        if let Some(code) = tls_get_last_error_code(self.client_id) {
+            return code;
+        }
         self.lock_state().last_error
     }
 
     /// Bare detail string for the last sync failure (empty when OK).
     pub fn last_error_message(&self) -> String {
+        if let Some(msg) = tls_get_last_error_msg(self.client_id) {
+            return msg;
+        }
         self.lock_state().last_error_msg.clone()
-    }
-
-    pub fn last_error_message_c_str(&self) -> *const i8 {
-        self.lock_state()
-            .c_last_error_msg
-            .as_ref()
-            .map(|c| c.as_ptr())
-            .unwrap_or_else(|| empty_cstr().as_ptr())
     }
 
     /// Record an internal error caught at the FFI boundary without re-logging.
@@ -299,7 +385,7 @@ impl ClientRepr {
         let mut state = self.lock_state();
         state.last_error = ErrorCode::Internal;
         state.last_error_msg = msg.to_string();
-        state.c_last_error_msg = Some(cstring_lossy(msg));
+        tls_set_last_error(self.client_id, ErrorCode::Internal, msg);
     }
 
     pub fn unique_name(&self) -> &str {
@@ -321,38 +407,14 @@ impl ClientRepr {
         self.lock_state().advertise.clone()
     }
 
-    pub fn advertise_addr_c_str(&self) -> *const i8 {
-        self.lock_state()
-            .c_advertise
-            .as_ref()
-            .map(|c| c.as_ptr())
-            .unwrap_or(std::ptr::null())
-    }
-
     /// After [`Client::run`], the resolved bind address if `localhost` used port `0`. Kept after [`Client::stop`].
     pub fn bound_listen_addr(&self) -> Option<String> {
         self.lock_state().bound_listen_addr.clone()
     }
 
-    pub fn bound_listen_addr_c_str(&self) -> *const i8 {
-        self.lock_state()
-            .c_bound_listen_addr
-            .as_ref()
-            .map(|c| c.as_ptr())
-            .unwrap_or(std::ptr::null())
-    }
-
     /// Catalog address while registered; `None` after [`Client::stop`] or before the first successful `run`.
     pub fn published_addr(&self) -> Option<String> {
         self.lock_state().published_addr.clone()
-    }
-
-    pub fn published_addr_c_str(&self) -> *const i8 {
-        self.lock_state()
-            .c_published_addr
-            .as_ref()
-            .map(|c| c.as_ptr())
-            .unwrap_or(std::ptr::null())
     }
 
     pub fn is_running(&self) -> bool {
@@ -366,10 +428,16 @@ impl ClientRepr {
     /// Address published to the store instead of the bind string. Call before [`Client::run`].
     /// `None` or empty clears advertise (publish bind / bound address again).
     pub fn set_advertise_addr(&self, addr: Option<&str>) -> bool {
-        let mut guard = self.lock_state();
+        let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
+        if is_stopping_worker {
+            return client_fail!(state,
+                ErrorCode::AlreadyRunning,
+                "you can't set_advertise_addr from a worker callback while stopping",
+            );
+        }
         if state.is_run {
-            return client_fail!(state, 
+            return client_fail!(state,
                 ErrorCode::AlreadyRunning,
                 "you can't set_advertise_addr because client already is running",
             );
@@ -377,13 +445,11 @@ impl ClientRepr {
         match addr {
             None => {
                 state.advertise = None;
-                state.c_advertise = None;
                 client_ok!(state);
                 true
             }
             Some(s) if s.is_empty() => {
                 state.advertise = None;
-                state.c_advertise = None;
                 client_ok!(state);
                 true
             }
@@ -395,7 +461,6 @@ impl ClientRepr {
                     );
                 }
                 state.advertise = Some(s.to_string());
-                state.c_advertise = Some(cstring_lossy(s));
                 client_ok!(state);
                 true
             }
@@ -409,8 +474,14 @@ impl ClientRepr {
 
     pub fn run(&self, receive_cb: UCbackIntern, udata: UData) -> bool {
         let client_ptr = std::ptr::from_ref(self);
-        let mut guard = self.lock_state();
+        let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
+        if is_stopping_worker {
+            return client_fail!(state,
+                ErrorCode::AlreadyRunning,
+                "you can't run client from a worker callback while stopping",
+            );
+        }
         if state.is_run {
             client_ok!(state);
             return true;
@@ -431,8 +502,7 @@ impl ClientRepr {
             }
         };
         let bound = tcp_listener.local_addr().ok().map(|a| a.to_string());
-        state.bound_listen_addr = bound.clone();
-        state.c_bound_listen_addr = bound.as_ref().map(|s| cstring_lossy(s));
+        state.bound_listen_addr = bound;
 
         let published = match compute_published_addr(
             state.advertise.as_deref(),
@@ -445,7 +515,6 @@ impl ClientRepr {
             }
         };
         state.published_addr = Some(published.clone());
-        state.c_published_addr = Some(cstring_lossy(&published));
 
         // Register only after bind so port-0 peers never see `host:0`.
         {
@@ -453,7 +522,6 @@ impl ClientRepr {
             db.set_source_localhost(&published);
             if let Err(err) = db.regist_topic(&self.source_topic) {
                 state.published_addr = None;
-                state.c_published_addr = None;
                 return client_fail!(state, ErrorCode::Store, &format!("{}", err));
             }
         }
@@ -473,17 +541,20 @@ impl ClientRepr {
             Ok(l) => l,
             Err(err) => {
                 state.published_addr = None;
-                state.c_published_addr = None;
                 let _ = self.db.lock().unwrap_or_else(|e| e.into_inner()).unregist_topic(&self.source_topic);
                 return client_fail!(state, ErrorCode::Startup, &err);
             }
         };
-        state.listener = Some(listener);
-        state.sender = Some(Sender::new(
+        let mut worker_ids = listener.worker_thread_ids();
+        let sender = Sender::new(
             self.db.clone(),
             &self.source_topic,
             self.status_emitter.clone(),
-        ));
+        );
+        worker_ids.extend(sender.worker_thread_ids());
+        state.worker_threads = worker_ids;
+        state.listener = Some(listener);
+        state.sender = Some(sender);
         if let Some(sender) = state.sender.as_mut() {
             sender.load_prev_connects(&mut *self.db.lock().unwrap_or_else(|e| e.into_inner()));
         }
@@ -506,9 +577,9 @@ impl ClientRepr {
                 &mut state.subscriptions,
             );
             state.is_run = false;
+            state.stopping = true;
             *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) = None;
             state.published_addr = None;
-            state.c_published_addr = None;
             let listener = state.listener.take();
             let sender = state.sender.take();
             client_fail!(state, 
@@ -517,6 +588,10 @@ impl ClientRepr {
             );
             // Join threads outside ClientRepr.state — receive path also locks it.
             drop(guard);
+            let _finish = StopFinishGuard {
+                client: self,
+                clear_caches: false,
+            };
             drop(listener);
             drop(sender);
             return false;
@@ -545,9 +620,9 @@ impl ClientRepr {
     /// Keeps [`Client::bound_listen_addr`]; clears [`Client::published_addr`].
     pub fn stop(&self) -> bool {
         let (listener, sender) = {
-            let mut guard = self.lock_state();
+            let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
             let state = &mut *guard;
-            if !state.is_run {
+            if is_stopping_worker || !state.is_run {
                 client_ok!(state);
                 return true;
             }
@@ -599,24 +674,19 @@ impl ClientRepr {
                 }
             }
             state.is_run = false;
+            state.stopping = true;
             *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) = None;
             state.published_addr = None;
-            state.c_published_addr = None;
             client_ok!(state);
             (state.listener.take(), state.sender.take())
+        };
+        let _finish = StopFinishGuard {
+            client: self,
+            clear_caches: true,
         };
         // Join threads outside ClientRepr.state — receive path also takes that lock.
         drop(listener);
         drop(sender);
-        // Workers are joined: nothing from the stopped run can repopulate the caches after this.
-        // Clear unconditionally so stale entries cannot survive a concurrent FFI run() during join.
-        let mut state = self.lock_state();
-        state.address_topic.clear();
-        state.last_send_index.clear();
-        self.db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear_topic_cache(None);
         true
     }
 
@@ -964,10 +1034,16 @@ impl ClientRepr {
     }
 
     pub fn clear_stored_messages(&self) -> bool {
-        let mut guard = self.lock_state();
+        let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
+        if is_stopping_worker {
+            return client_fail!(state,
+                ErrorCode::ClearWhileRunning,
+                "you can't clear_stored_messages from a worker callback while stopping",
+            );
+        }
         if state.is_run {
-            return client_fail!(state, 
+            return client_fail!(state,
                 ErrorCode::ClearWhileRunning,
                 "you can't clear_stored_messages because client already is running",
             );
@@ -979,10 +1055,16 @@ impl ClientRepr {
         true
     }
     pub fn clear_addresses_of_topic(&self) -> bool {
-        let mut guard = self.lock_state();
+        let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
+        if is_stopping_worker {
+            return client_fail!(state,
+                ErrorCode::ClearWhileRunning,
+                "you can't clear_addresses_of_topic from a worker callback while stopping",
+            );
+        }
         if state.is_run {
-            return client_fail!(state, 
+            return client_fail!(state,
                 ErrorCode::ClearWhileRunning,
                 "you can't clear_addresses_of_topic because client already is running",
             );
@@ -1601,6 +1683,7 @@ fn str_to_socket_addr(localhost: &str) -> Option<SocketAddr> {
 impl Drop for ClientRepr {
     fn drop(&mut self) {
         let _ = self.stop();
+        tls_remove_last_error(self.client_id);
     }
 }
 
@@ -4360,5 +4443,582 @@ mod tests {
     #[test]
     fn status_callback_busy_send_all_can_call_client_getters_without_deadlock() {
         assert_busy_status_cb_getters_without_deadlock(true);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn concurrent_stop_waits_for_active_receive_cb() {
+        struct Ctx {
+            entered: (Mutex<bool>, Condvar),
+            release: (Mutex<bool>, Condvar),
+            exited: AtomicBool,
+        }
+
+        extern "C" fn slow_cb(
+            _to: *const i8,
+            _from: *const i8,
+            _data: *const u8,
+            _size: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            {
+                let (lock, cv) = &ctx.entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &ctx.release;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                let (g, res) = cv.wait_timeout(released, Duration::from_secs(5)).unwrap();
+                released = g;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            ctx.exited.store(true, Ordering::SeqCst);
+        }
+
+        let _run_lock = client_run_test_lock();
+        let pid = std::process::id();
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("liner_conc_stop_{pid}_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+        let topic_r = format!("cstop_r_{pid}_{nanos}");
+        let topic_s = format!("cstop_s_{pid}_{nanos}");
+
+        let ctx = Box::new(Ctx {
+            entered: (Mutex::new(false), Condvar::new()),
+            release: (Mutex::new(false), Condvar::new()),
+            exited: AtomicBool::new(false),
+        });
+        let recv = Client::new_sqlite(&format!("cstop_r_{pid}"), &topic_r, "127.0.0.1:0", db, "")
+            .expect("recv");
+        let send = Client::new_sqlite(&format!("cstop_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+            .expect("send");
+        assert!(recv.run(slow_cb, UData((&*ctx as *const Ctx) as *mut libc::c_void)));
+        assert!(send.run(recv_ping_flag, UData::null()));
+        assert!(send.refresh_address_topic(&topic_r));
+        assert!(send.send_to(&topic_r, b"hello", false));
+
+        {
+            let (lock, cv) = &ctx.entered;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                g = ng;
+                assert!(!res.timed_out(), "receive_cb did not start in time");
+            }
+        }
+
+        let (stop1_tx, stop1_rx) = std::sync::mpsc::channel();
+        let (stop2_tx, stop2_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let ok = recv.stop();
+                let exited = ctx.exited.load(Ordering::SeqCst);
+                let _ = stop1_tx.send((ok, exited));
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            s.spawn(|| {
+                let ok = recv.stop();
+                let exited = ctx.exited.load(Ordering::SeqCst);
+                let _ = stop2_tx.send((ok, exited));
+            });
+
+            // Second stop() must NOT return while receive_cb is still executing.
+            assert!(
+                stop2_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+                "second concurrent stop() returned before receive_cb finished"
+            );
+
+            {
+                let (lock, cv) = &ctx.release;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+
+            let (ok1, ex1) = stop1_rx.recv_timeout(Duration::from_secs(5)).expect("stop1");
+            let (ok2, ex2) = stop2_rx.recv_timeout(Duration::from_secs(5)).expect("stop2");
+            assert!(ok1 && ex1, "stop1 must finish only after receive_cb exits");
+            assert!(ok2 && ex2, "stop2 must finish only after receive_cb exits");
+        });
+
+        drop(send);
+        drop(recv);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn reentrant_stop_from_receive_cb_with_external_stop_no_deadlock() {
+        struct Ctx {
+            client: *const ClientRepr,
+            entered: (Mutex<bool>, Condvar),
+            go_stop: (Mutex<bool>, Condvar),
+            cb_stop_ok: AtomicBool,
+        }
+        unsafe impl Sync for Ctx {}
+
+        extern "C" fn reentrant_stop_cb(
+            _to: *const i8,
+            _from: *const i8,
+            _data: *const u8,
+            _size: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            {
+                let (lock, cv) = &ctx.entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (lock, cv) = &ctx.go_stop;
+                let mut g = lock.lock().unwrap();
+                while !*g {
+                    let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                    g = ng;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+            let client = unsafe { &*ctx.client };
+            let ok = client.stop();
+            ctx.cb_stop_ok.store(ok, Ordering::SeqCst);
+        }
+
+        let _run_lock = client_run_test_lock();
+        let pid = std::process::id();
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("liner_reent_stop_{pid}_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+        let topic_r = format!("rstop_r_{pid}_{nanos}");
+        let topic_s = format!("rstop_s_{pid}_{nanos}");
+
+        let recv = Client::new_sqlite(&format!("rstop_r_{pid}"), &topic_r, "127.0.0.1:0", db, "")
+            .expect("recv");
+        let send = Client::new_sqlite(&format!("rstop_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+            .expect("send");
+        let ctx = Box::new(Ctx {
+            client: std::ptr::from_ref(&*recv),
+            entered: (Mutex::new(false), Condvar::new()),
+            go_stop: (Mutex::new(false), Condvar::new()),
+            cb_stop_ok: AtomicBool::new(false),
+        });
+
+        assert!(recv.run(
+            reentrant_stop_cb,
+            UData((&*ctx as *const Ctx) as *mut libc::c_void)
+        ));
+        assert!(send.run(recv_ping_flag, UData::null()));
+        assert!(send.refresh_address_topic(&topic_r));
+        assert!(send.send_to(&topic_r, b"trigger", false));
+
+        {
+            let (lock, cv) = &ctx.entered;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                g = ng;
+                assert!(!res.timed_out(), "receive_cb did not start in time");
+            }
+        }
+
+        let (ext_tx, ext_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let ok = recv.stop();
+                let _ = ext_tx.send(ok);
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            {
+                let (lock, cv) = &ctx.go_stop;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let ext_ok = ext_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("external stop deadlocked with reentrant stop");
+            assert!(ext_ok);
+        });
+        assert!(ctx.cb_stop_ok.load(Ordering::SeqCst));
+
+        drop(send);
+        drop(recv);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn concurrent_stop_serializes_with_run_and_clear() {
+        struct Ctx {
+            entered: (Mutex<bool>, Condvar),
+            release: (Mutex<bool>, Condvar),
+        }
+
+        extern "C" fn gate_cb(
+            _to: *const i8,
+            _from: *const i8,
+            _data: *const u8,
+            _size: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            {
+                let (lock, cv) = &ctx.entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &ctx.release;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                g = ng;
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+
+        let _run_lock = client_run_test_lock();
+        let pid = std::process::id();
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("liner_stop_ser_{pid}_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+        let topic_r = format!("sser_r_{pid}_{nanos}");
+        let topic_s = format!("sser_s_{pid}_{nanos}");
+
+        let recv = Client::new_sqlite(&format!("sser_r_{pid}"), &topic_r, "127.0.0.1:0", db, "")
+            .expect("recv");
+        let send = Client::new_sqlite(&format!("sser_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+            .expect("send");
+        assert!(send.run(recv_ping_flag, UData::null()));
+
+        // Phase 1: stop() vs clear_stored_messages()
+        let ctx1 = Box::new(Ctx {
+            entered: (Mutex::new(false), Condvar::new()),
+            release: (Mutex::new(false), Condvar::new()),
+        });
+        assert!(recv.run(gate_cb, UData((&*ctx1 as *const Ctx) as *mut libc::c_void)));
+        assert!(send.refresh_address_topic(&topic_r));
+        assert!(send.send_to(&topic_r, b"p1", false));
+        {
+            let (lock, cv) = &ctx1.entered;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                g = ng;
+                assert!(!res.timed_out());
+            }
+        }
+        let (clr_tx, clr_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(recv.stop());
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            s.spawn(|| {
+                let ok = recv.clear_stored_messages();
+                let _ = clr_tx.send(ok);
+            });
+            assert!(
+                clr_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+                "clear_stored_messages() must wait until stop() finishes"
+            );
+            {
+                let (lock, cv) = &ctx1.release;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            assert_eq!(clr_rx.recv_timeout(Duration::from_secs(5)), Ok(true));
+        });
+        drop(ctx1);
+
+        // Phase 2: stop() vs run() — new session must not lose its route cache after stop() finishes.
+        let ctx2 = Box::new(Ctx {
+            entered: (Mutex::new(false), Condvar::new()),
+            release: (Mutex::new(false), Condvar::new()),
+        });
+        assert!(recv.run(gate_cb, UData((&*ctx2 as *const Ctx) as *mut libc::c_void)));
+        assert!(send.refresh_address_topic(&topic_r));
+        assert!(send.send_to(&topic_r, b"p2", false));
+        {
+            let (lock, cv) = &ctx2.entered;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                g = ng;
+                assert!(!res.timed_out());
+            }
+        }
+        let (run_tx, run_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(recv.stop());
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            s.spawn(|| {
+                let ok = recv.run(recv_ping_flag, UData::null());
+                let refreshed = recv.refresh_address_topic(&topic_s);
+                let _ = run_tx.send((ok, refreshed));
+            });
+            assert!(
+                run_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+                "run() must wait until stop() finishes"
+            );
+            {
+                let (lock, cv) = &ctx2.release;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            assert_eq!(run_rx.recv_timeout(Duration::from_secs(5)), Ok((true, true)));
+        });
+        assert!(recv.is_running());
+        assert!(
+            !recv.lock_state().address_topic.is_empty(),
+            "new session route cache must not be wiped by finishing stop()"
+        );
+
+        assert!(recv.stop());
+        assert!(send.stop());
+        drop(send);
+        drop(recv);
+        drop(ctx2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn last_error_is_thread_isolated_and_ffi_cstr_ptrs_survive_peer_thread_mutation() {
+        use std::ffi::CString;
+
+        let pid = std::process::id();
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("liner_tls_err_{pid}_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+
+        let c_name = CString::new(format!("tlserr_{pid}")).unwrap();
+        let c_topic = CString::new(format!("tlserr_t_{pid}_{nanos}")).unwrap();
+        let c_host = CString::new("127.0.0.1:0").unwrap();
+        let c_db = CString::new(db).unwrap();
+        let c_empty = CString::new("").unwrap();
+        let c_adv = CString::new("127.0.0.1:23456").unwrap();
+        let c_other = CString::new("other").unwrap();
+
+        let client_ptr = unsafe {
+            crate::lnr_new_client_sqlite(
+                c_name.as_ptr(),
+                c_topic.as_ptr(),
+                c_host.as_ptr(),
+                c_db.as_ptr(),
+                c_empty.as_ptr(),
+            )
+        };
+        assert!(!client_ptr.is_null());
+        let client_addr = client_ptr as usize;
+
+        assert!(unsafe { crate::lnr_set_advertise_addr(client_ptr, c_adv.as_ptr()) });
+        assert!(!unsafe {
+            crate::lnr_send_to(client_ptr, c_other.as_ptr(), b"hi".as_ptr(), 2, false)
+        });
+        assert_eq!(
+            unsafe { crate::lnr_last_error_code(client_ptr) },
+            ErrorCode::NotRunning.as_i32()
+        );
+
+        let p_err = unsafe { crate::lnr_last_error_message(client_ptr) };
+        let p_adv = unsafe { crate::lnr_advertise_addr(client_ptr) };
+        assert!(!p_err.is_null());
+        assert!(!p_adv.is_null());
+        let err_msg_a = unsafe { CStr::from_ptr(p_err).to_str().unwrap().to_string() };
+        assert!(!err_msg_a.is_empty());
+
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let ptr = client_addr as *mut Client;
+                // Mutate advertise_addr and reset client-wide last_error to Ok on another thread.
+                assert!(unsafe { crate::lnr_set_advertise_addr(ptr, std::ptr::null()) });
+                assert_eq!(
+                    unsafe { crate::lnr_last_error_code(ptr) },
+                    ErrorCode::Ok.as_i32()
+                );
+                let p_b = unsafe { crate::lnr_last_error_message(ptr) };
+                assert!(!p_b.is_null());
+                assert_eq!(unsafe { CStr::from_ptr(p_b).to_str().unwrap() }, "");
+            });
+        });
+
+        // Thread A's last_error and TLS C-string pointers must remain intact.
+        assert_eq!(
+            unsafe { crate::lnr_last_error_code(client_ptr) },
+            ErrorCode::NotRunning.as_i32()
+        );
+        let s_err = unsafe { CStr::from_ptr(p_err).to_str().unwrap() };
+        let s_adv = unsafe { CStr::from_ptr(p_adv).to_str().unwrap() };
+        assert_eq!(s_err, err_msg_a);
+        assert_eq!(s_adv, "127.0.0.1:23456");
+
+        assert!(unsafe { crate::lnr_delete_client(client_ptr) });
+        // TLS pointers remain valid even after client deletion on the same thread.
+        assert_eq!(unsafe { CStr::from_ptr(p_err).to_str().unwrap() }, err_msg_a);
+        assert_eq!(
+            unsafe { CStr::from_ptr(p_adv).to_str().unwrap() },
+            "127.0.0.1:23456"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_cb_during_external_stop_rejects_run_clear_and_set_advertise() {
+        let dir = std::env::temp_dir().join(format!(
+            "liner_worker_stop_guards_{}_{}",
+            std::process::id(),
+            NEXT_CLIENT_ID.load(Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("store.sqlite");
+        let db_str = db_path.to_str().unwrap().to_string();
+
+        let srv = Arc::new(
+            Client::new_sqlite("srv_guards", "t_guard", "127.0.0.1:0", &db_str, "").unwrap(),
+        );
+        let cli =
+            Client::new_sqlite("cli_guards", "t_cli", "127.0.0.1:0", &db_str, "").unwrap();
+
+        struct GuardCtx {
+            srv: Arc<Client>,
+            entered: (Mutex<bool>, Condvar),
+            allow_proceed: (Mutex<bool>, Condvar),
+            run_res: Mutex<Option<(bool, ErrorCode)>>,
+            clear_msg_res: Mutex<Option<(bool, ErrorCode)>>,
+            clear_addr_res: Mutex<Option<(bool, ErrorCode)>>,
+            set_adv_res: Mutex<Option<(bool, ErrorCode)>>,
+        }
+
+        let ctx = Arc::new(GuardCtx {
+            srv: Arc::clone(&srv),
+            entered: (Mutex::new(false), Condvar::new()),
+            allow_proceed: (Mutex::new(false), Condvar::new()),
+            run_res: Mutex::new(None),
+            clear_msg_res: Mutex::new(None),
+            clear_addr_res: Mutex::new(None),
+            set_adv_res: Mutex::new(None),
+        });
+
+        extern "C" fn noop_cb(
+            _to: *const i8,
+            _from: *const i8,
+            _data: *const u8,
+            _dsize: usize,
+            _udata: *mut libc::c_void,
+        ) {
+        }
+
+        extern "C" fn guard_cb(
+            _to: *const i8,
+            _from: *const i8,
+            _data: *const u8,
+            _dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let ctx = unsafe { &*(udata as *const GuardCtx) };
+            {
+                let (m, cv) = &ctx.entered;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (m, cv) = &ctx.allow_proceed;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            let r_run = ctx.srv.run(noop_cb, UData::null());
+            *ctx.run_res.lock().unwrap() = Some((r_run, ctx.srv.last_error()));
+
+            let r_cm = ctx.srv.clear_stored_messages();
+            *ctx.clear_msg_res.lock().unwrap() = Some((r_cm, ctx.srv.last_error()));
+
+            let r_ca = ctx.srv.clear_addresses_of_topic();
+            *ctx.clear_addr_res.lock().unwrap() = Some((r_ca, ctx.srv.last_error()));
+
+            let r_adv = ctx.srv.set_advertise_addr(Some("127.0.0.1:29999"));
+            *ctx.set_adv_res.lock().unwrap() = Some((r_adv, ctx.srv.last_error()));
+        }
+
+        assert!(srv.run(
+            guard_cb,
+            UData(Arc::as_ptr(&ctx) as *mut libc::c_void)
+        ));
+        assert!(cli.run(noop_cb, UData::null()));
+        assert!(cli.send_to("t_guard", b"ping", false));
+
+        {
+            let (m, cv) = &ctx.entered;
+            let mut g = m.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                assert!(!res.timed_out(), "guard_cb was not invoked");
+                g = ng;
+            }
+        }
+
+        let srv_for_stop = Arc::clone(&srv);
+        let stop_handle = std::thread::spawn(move || {
+            srv_for_stop.stop();
+        });
+
+        // Wait until the external stop() has set state.stopping = true.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if srv.lock_state().stopping {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "external stop did not enter stopping state"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        {
+            let (m, cv) = &ctx.allow_proceed;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+
+        stop_handle.join().unwrap();
+        cli.stop();
+
+        assert_eq!(
+            *ctx.run_res.lock().unwrap(),
+            Some((false, ErrorCode::AlreadyRunning))
+        );
+        assert_eq!(
+            *ctx.clear_msg_res.lock().unwrap(),
+            Some((false, ErrorCode::ClearWhileRunning))
+        );
+        assert_eq!(
+            *ctx.clear_addr_res.lock().unwrap(),
+            Some((false, ErrorCode::ClearWhileRunning))
+        );
+        assert_eq!(
+            *ctx.set_adv_res.lock().unwrap(),
+            Some((false, ErrorCode::AlreadyRunning))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
