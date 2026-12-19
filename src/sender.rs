@@ -42,8 +42,9 @@ struct WriteStream{
     is_closed: bool,
     /// At-least-once messages already written to TCP, waiting for the listener ACK
     /// (`last_mess_number`). Ascending `number_mess`. Kept out of the send slot so each
-    /// write does not rescan them and `max_send_queue` counts only unsent messages.
+    /// write does not rescan them; counted toward `max_send_queue` via `unacked_count`.
     unacked: VecDeque<Message>,
+    unacked_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 impl WriteStream {
     pub fn new() -> WriteStream {          
@@ -59,13 +60,19 @@ impl WriteStream {
             has_close_request: true,
             is_closed: true,
             unacked: VecDeque::new(),
+            unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
+    }
+    fn sync_unacked_count(&self) {
+        self.unacked_count.store(self.unacked.len(), Ordering::Release);
     }
     /// Record the listener ACK; returns the unacked messages it covers (caller frees them).
     fn apply_ack(&mut self, last_mess_number: u64) -> Vec<Message> {
         self.last_mess_number = last_mess_number;
         let acked = self.unacked.partition_point(|m| m.number_mess <= last_mess_number);
-        self.unacked.drain(..acked).collect()
+        let drained = self.unacked.drain(..acked).collect();
+        self.sync_unacked_count();
+        drained
     }
 }
 
@@ -75,6 +82,7 @@ struct Address{
     connection_key: i32,
     address: String,
     topic: RouteTopic,
+    unacked_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 type MempoolList = Vec<Arc<Mutex<Mempool>>>;
@@ -92,6 +100,7 @@ pub struct Sender{
     connection_key: Vec<i32>,
     slot_connection_keys: Arc<Mutex<Vec<i32>>>,
     peer_mempools: Vec<Arc<Mutex<Mempool>>>,
+    unacked_counts: Vec<Arc<std::sync::atomic::AtomicUsize>>,
     topic_keys: HashMap<String, i32>, // listener_topic -> wire topic_key
     failed_addrs: Arc<Mutex<HashSet<String>>>,
     has_failed_addrs: Arc<AtomicBool>,
@@ -257,6 +266,7 @@ impl Sender {
             slot_connection_keys,
             peer_mempools: Vec::new(),
             topic_keys: HashMap::new(),
+            unacked_counts: Vec::new(),
             failed_addrs,
             has_failed_addrs,
             is_new_addr,
@@ -360,6 +370,7 @@ impl Sender {
                 connection_key,
                 address: addr_to.to_string(),
                 topic,
+                unacked_count: self.unacked_counts[ix].clone(),
             });
             self.is_new_addr.store(true, Ordering::Relaxed);
         }
@@ -468,7 +479,12 @@ impl Sender {
         let mut _started = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut mess_lock = self.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = mess_lock.get_mut(ix) {
-            let depth = slot.as_ref().map(|v| v.len()).unwrap_or(0);
+            let unacked = self
+                .unacked_counts
+                .get(ix)
+                .map(|c| c.load(Ordering::Acquire))
+                .unwrap_or(0);
+            let depth = slot.as_ref().map(|v| v.len()).unwrap_or(0) + unacked;
             if cap > 0 && depth >= cap {
                 drop(mess);
                 return EnqueueResult::Busy;
@@ -549,6 +565,7 @@ impl Sender {
         self.connection_key.push(connection_key);
         self.last_mess_number.push(last_mess_num);
         self.peer_mempools.push(mempool.clone());
+        self.unacked_counts.push(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         self.mempools.lock().unwrap_or_else(|e| e.into_inner()).push(mempool);
         {
             let mut messages = self.messages.lock().unwrap_or_else(|e| e.into_inner());
@@ -599,7 +616,8 @@ impl Sender {
                         self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address{ix,
                                                                     connection_key,
                                                                     address: t.0.clone(),
-                                                                    topic: self.route_topics[ix].clone()});
+                                                                    topic: self.route_topics[ix].clone(),
+                                                                    unacked_count: self.unacked_counts[ix].clone()});
                         self.addrs_for.insert(t.0, ix);
                     }
                 }
@@ -891,7 +909,8 @@ fn append_streams(streams: &mut WriteStreamList,
                                                        last_send_mess_number: last_ack_mess_number,
                                                        last_mess_number: last_ack_mess_number,
                                                        is_active: false, has_close_request: false, is_closed: false,
-                                                       unacked: VecDeque::new()};
+                                                       unacked: VecDeque::new(),
+                                                       unacked_count: addr.unacked_count.clone()};
                 while addr.ix >= streams.len() {
                     streams.push(Arc::new(Mutex::new(WriteStream::new())));
                 }
@@ -1105,6 +1124,7 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
                             mess_for_free.push(mess);
                         }
                     }
+                    stream.sync_unacked_count();
                 }else{
                     // Poisoned: ACK state unknown — keep what may still need delivery in the slot.
                     while let Some(mess) = guard.buff.pop_front() {
@@ -1175,6 +1195,7 @@ fn check_streams_close(streams: &mut WriteStreamList,
             let topic = stream.topic.clone();
             // Unacked numbers precede everything still queued in the slot.
             let mut mess: Vec<Message> = stream.unacked.drain(..).collect();
+            stream.sync_unacked_count();
             {
                 let mut ml = messages.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = ml.get_mut(ix) {
@@ -1198,7 +1219,13 @@ fn check_streams_close(streams: &mut WriteStreamList,
             addrs_new
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(Address{ix, connection_key, address, topic});
+                .push(Address{
+                    ix,
+                    connection_key,
+                    address,
+                    topic,
+                    unacked_count: stream.unacked_count.clone(),
+                });
         
             stream.is_closed = true;
         }
@@ -1290,7 +1317,12 @@ fn close_streams(streams: &WriteStreamList,
         for (ix, mess) in messages.iter_mut().enumerate() {
             let mut mess_for_send: Vec<Message> = streams
                 .get(ix)
-                .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()).unacked.drain(..).collect())
+                .map(|s| {
+                    let mut st = s.lock().unwrap_or_else(|e| e.into_inner());
+                    let drained = st.unacked.drain(..).collect();
+                    st.sync_unacked_count();
+                    drained
+                })
                 .unwrap_or_default();
             if let Some(mut queued) = mess.take() {
                 mess_for_send.append(&mut queued);
@@ -1546,6 +1578,7 @@ mod tests {
             has_close_request: false,
             is_closed: false,
             unacked: VecDeque::new(),
+            unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let stream = Arc::new(Mutex::new(ws));
 
@@ -1611,6 +1644,7 @@ mod tests {
             has_close_request: false,
             is_closed: false,
             unacked: VecDeque::new(),
+            unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let stream = Arc::new(Mutex::new(ws));
 
@@ -1636,6 +1670,79 @@ mod tests {
         // outside the send slot.
         assert!(messages.lock().unwrap()[0].is_none(), "send slot holds only unsent messages");
         assert_eq!(stream.lock().unwrap().unacked.len(), 1, "expected message held until ACK");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn max_send_queue_counts_unacked_messages() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        server.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+
+        let mut raw_db = crate::store::sqlite::Sqlite::new("tx_unacked", ":memory:").unwrap();
+        raw_db.set_source_topic("tx_unacked");
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(raw_db));
+        let mut sender = Sender::new(db, "tx_unacked", StatusEmitter::new());
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let unacked_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        sender.messages.lock().unwrap().push(None);
+        sender.mempools.lock().unwrap().push(mempool.clone());
+        sender.peer_mempools.push(mempool.clone());
+        sender.unacked_counts.push(unacked_count.clone());
+
+        let m1 = Message::new(mempool.clone(), 999, 7, 1, b"ack-1", true).unwrap();
+        assert_eq!(sender.send_mess_notify(m1, 0, 1), EnqueueResult::Ok);
+
+        let ws = WriteStream {
+            ix: 0,
+            connection_key: 999,
+            address: addr.to_string(),
+            topic: route_topic("test_topic"),
+            stream: Arc::new(Some(server)),
+            last_send_mess_number: 0,
+            last_mess_number: 0,
+            is_active: false,
+            has_close_request: false,
+            is_closed: false,
+            unacked: VecDeque::new(),
+            unacked_count: unacked_count.clone(),
+        };
+        let stream = Arc::new(Mutex::new(ws));
+
+        let cvar: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+        write_stream(&stream, &sender.messages, &sender.mempools, cvar, StatusEmitter::new());
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                let s = stream.lock().unwrap();
+                s.last_send_mess_number >= 1 && !s.is_active
+            }),
+            "write_stream did not finish in time"
+        );
+        // Unsent slot is drained, but 1 at-least-once message is still unacked.
+        assert!(sender.messages.lock().unwrap()[0].is_none());
+        assert_eq!(unacked_count.load(Ordering::Acquire), 1);
+
+        let m2 = Message::new(mempool.clone(), 999, 7, 2, b"blocked", true).unwrap();
+        assert_eq!(
+            sender.send_mess_notify(m2, 0, 1),
+            EnqueueResult::Busy,
+            "unacked message must count toward max_send_queue"
+        );
+
+        let freed = stream.lock().unwrap().apply_ack(1);
+        assert_eq!(freed.len(), 1);
+        drop(freed);
+        assert_eq!(unacked_count.load(Ordering::Acquire), 0);
+
+        let m3 = Message::new(mempool.clone(), 999, 7, 2, b"accepted", true).unwrap();
+        assert_eq!(
+            sender.send_mess_notify(m3, 0, 1),
+            EnqueueResult::Ok,
+            "enqueue must succeed again after ACK drains unacked"
+        );
     }
 
     #[test]
@@ -1668,6 +1775,7 @@ mod tests {
             has_close_request: false,
             is_closed: false,
             unacked: VecDeque::new(),
+            unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let stream = Arc::new(Mutex::new(ws));
 
@@ -1742,6 +1850,7 @@ mod tests {
             has_close_request: false,
             is_closed: false,
             unacked: VecDeque::new(),
+            unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         ws.unacked.push_back(Message::new(mempool.clone(), 5, 7, 1, b"sent", true).unwrap());
         let stream = Arc::new(Mutex::new(ws));
@@ -1830,6 +1939,7 @@ mod tests {
             has_close_request: false,
             is_closed: false,
             unacked: VecDeque::new(),
+            unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         let streams: WriteStreamList = vec![Arc::new(Mutex::new(ws))];
 
@@ -2047,6 +2157,7 @@ mod tests {
             connection_key: 55,
             address: addr.clone(),
             topic: Arc::new(Mutex::new("rx_poison".to_string())),
+            unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }]));
         let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![Some(Vec::new())]));
         let failed_addrs = Arc::new(Mutex::new(HashSet::new()));

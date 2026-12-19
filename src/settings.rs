@@ -21,6 +21,8 @@ pub const SENDER_THREAD_WAIT_TIMEOUT_MS: u64 = 100;
 /// (and again after the cut, before giving up on it).
 pub const SENDER_CLOSE_WAIT_MS: u64 = 1000;
 pub const LISTENER_THREAD_WAIT_TIMEOUT_MS: u64 = 100;
+/// Timeout for incoming TCP connections in `AwaitingKey` before closing them.
+pub const LISTENER_HANDSHAKE_TIMEOUT_MS: u64 = 10 * 1000; // 10s
 /// Backoff when the sender loop has no writable work (avoids tight lock contention).
 pub const SENDER_THREAD_IDLE_BACKOFF_MS: u64 = 1;
 /// Default zstd threshold (also initial value of [`compress_threshold`]).

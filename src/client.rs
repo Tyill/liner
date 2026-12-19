@@ -278,6 +278,7 @@ impl ClientRepr {
 
     /// Record an internal error caught at the FFI boundary without re-logging.
     pub(crate) fn set_panic_error(&mut self, msg: &str) {
+        let _lock = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
         self.last_error = ErrorCode::Internal;
         self.last_error_msg = msg.to_string();
         self.c_last_error_msg = Some(cstring_lossy(msg));
@@ -382,9 +383,7 @@ impl ClientRepr {
 
     /// Set or clear the status / background-error callback. Pass `None` to clear.
     pub fn set_status_cb(&mut self, cb: Option<StatusCbackIntern>, udata: UData) {
-        let _lock = self.mtx.lock();
-        self.status_emitter
-            .set_callback(cb, udata);
+        self.status_emitter.set_callback(cb, udata);
     }
 
     pub fn run(&mut self, receive_cb: UCbackIntern, udata: UData) -> bool {
@@ -517,10 +516,10 @@ impl ClientRepr {
                 client_ok!(self);
                 return true;
             }
-            // Drop extra catalog registrations (subscribe topics). Do not emit
-            // "unsubscribed" here — crash/teardown must keep sender_listener so
-            // at-least-once offline delivery still works; only explicit
-            // `unsubscribe` clears those routes via the internal event.
+            // Drop extra catalog registrations (subscribe topics). Do not call
+            // `remove_listener_routes_for_topic` or emit "unsubscribed" here —
+            // crash/teardown must keep sender_listener so at-least-once offline
+            // delivery still works; only explicit `unsubscribe` clears those routes.
             let extra: Vec<String> = self
                 .subscriptions
                 .values()
@@ -855,6 +854,14 @@ impl ClientRepr {
         ) {
             return client_fail!(self, ErrorCode::Store, "unsubscribe failed");
         }
+        if let Err(err) = self
+            .db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_listener_routes_for_topic(topic)
+        {
+            print_error!(&format!("remove_listener_routes_for_topic: {}", err));
+        }
         if self.is_run {
             emit_internal_event(
                 self.is_run,
@@ -1135,22 +1142,21 @@ fn subscribe_inner(
         print_error!("you can't subscribe on your own topic");
         return false;
     }
-    if let Err(err) = db.regist_topic(topic) {
-        print_error!(&format!("{}", err));
-        return false;
-    }
-    match db.get_topic_key(topic) {
-        Ok(topic_key) => {
-            if is_run {
-                listener.as_mut().unwrap().subscribe(topic, topic_key);
-            }
-            subscriptions.insert(topic_key, topic.to_owned());
-        }
+    let topic_key = match db.get_topic_key(topic) {
+        Ok(k) => k,
         Err(err) => {
             print_error!(&format!("{}", err));
             return false;
         }
+    };
+    if let Err(err) = db.regist_topic(topic) {
+        print_error!(&format!("{}", err));
+        return false;
     }
+    if is_run {
+        listener.as_mut().unwrap().subscribe(topic, topic_key);
+    }
+    subscriptions.insert(topic_key, topic.to_owned());
     true
 }
 
@@ -1986,6 +1992,60 @@ mod tests {
             "send_to should fail when topic has no subscribers"
         );
 
+        drop(listener);
+        drop(sender);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn shared_sqlite_unsubscribe_clears_offline_sender_routes() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_unsub_off_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shared.sqlite");
+        let db = db_path.to_str().unwrap();
+        let pid = std::process::id();
+        let sub_topic = format!("topic_sub_off_{pid}");
+        let sender_name = format!("sender_off_{pid}");
+        let sender_topic = format!("topic_s_off_{pid}");
+
+        let mut listener = Client::new_sqlite(
+            &format!("listener_off_{pid}"),
+            &format!("topic_l_off_{pid}"),
+            "127.0.0.1:0",
+            db,
+            "",
+        )
+        .expect("listener");
+        assert!(listener.run(recv_noop, UData::null()));
+        assert!(listener.subscribe(&sub_topic));
+
+        let mut sender = Client::new_sqlite(&sender_name, &sender_topic, "127.0.0.1:0", db, "")
+            .expect("sender");
+        assert!(sender.run(recv_noop, UData::null()));
+        assert!(sender.refresh_address_topic(&sub_topic));
+        assert!(sender.send_to(&sub_topic, b"one", true));
+
+        // Sender goes offline before listener unsubscribes, so it misses the internal event.
+        assert!(sender.stop());
+        assert!(listener.unsubscribe(&sub_topic));
+
+        // Store route for the offline sender must already be cleared.
+        let mut inspect = crate::store::sqlite::Sqlite::new(&sender_name, db).unwrap();
+        inspect.set_source_topic(&sender_topic);
+        let routes = inspect.get_listeners_of_sender().unwrap();
+        assert!(
+            !routes.iter().any(|(_, t)| t == &sub_topic),
+            "offline sender still has unsubscribed route: {:?}",
+            routes
+        );
+
+        drop(inspect);
         drop(listener);
         drop(sender);
         let _ = std::fs::remove_dir_all(&dir);

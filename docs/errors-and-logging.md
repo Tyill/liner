@@ -135,7 +135,7 @@ Prefer **`Client::new_*` directly** if you need non-panicking construction and t
 
 Production code paths do not call `Mutex::lock().unwrap()`. Critical paths (internal channel handling, session startup, offline queue persistence, client/store locks) recover from poisoned mutexes via `unwrap_or_else(|e| e.into_inner())` instead of panicking, while C FFI entry points, background worker roots, and callback wrappers catch panics with `catch_unwind` (logging the panic and, on client FFI calls other than `lnr_delete_client`, `lnr_last_error_code`, and `lnr_last_error_message`, setting `LNR_ERR_INTERNAL` / `lnr_last_error_message`).
 
-If a mutex does become poisoned, it indicates an earlier panic in the process (unrelated to Redis/SQLite/Postgres being “busy”); the affected client can continue or be cleanly stopped and recreated.
+If a mutex does become poisoned, it indicates an earlier panic in the process (unrelated to Redis/SQLite/Postgres being “busy”). Most critical locks recover in place so the client can be cleanly stopped and recreated; if an internal `Mempool` mutex is poisoned, that pool refuses further allocations/frees rather than risking corrupted free-list indices, so stopping and recreating the client is recommended.
 
 ---
 

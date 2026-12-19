@@ -147,15 +147,14 @@ impl StatusEmitter {
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.shared.enabled.load(Ordering::Relaxed)
+        self.shared.enabled.load(Ordering::Acquire)
     }
 
     pub fn set_callback(&self, cb: Option<StatusCbackIntern>, udata: UData) {
-        self.shared.enabled.store(cb.is_some(), Ordering::Relaxed);
-        if let Ok(mut inner) = self.shared.inner.lock() {
-            inner.cb = cb;
-            inner.udata = udata;
-        }
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cb = cb;
+        inner.udata = udata;
+        self.shared.enabled.store(cb.is_some(), Ordering::Release);
     }
 
     /// Emit with a raw detail string (e.g. internal-channel event name).
@@ -176,11 +175,12 @@ impl StatusEmitter {
     }
 
     fn emit_locked(&self, kind: i32, topic: &str, peer: &str, message: &str) {
-        let Ok(inner) = self.shared.inner.lock() else {
-            return;
-        };
-        let Some(cb) = inner.cb else {
-            return;
+        let (cb, udata) = {
+            let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cb) = inner.cb else {
+                return;
+            };
+            (cb, inner.udata.0)
         };
         // Empty strings: borrow static NUL, avoid three heap CString allocs on sparse fields.
         let topic_owned;
@@ -204,7 +204,12 @@ impl StatusEmitter {
             message_owned = CString::new(message).unwrap_or_default();
             message_owned.as_ptr()
         };
-        cb(kind, topic_p, peer_p, message_p, inner.udata.0);
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb(kind, topic_p, peer_p, message_p, udata);
+        })) {
+            let detail = panic_payload_message(payload.as_ref());
+            crate::print_error!(&format!("panic in status callback: {detail}"));
+        }
     }
 }
 

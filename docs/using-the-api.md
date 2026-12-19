@@ -37,9 +37,9 @@ Use this sequence for a normal integration:
 
 ## Threading
 
-- The Rust **`Client`** serializes API calls with an internal **`Mutex`**. Concurrent calls from multiple threads are safe at the Rust level, but you must still avoid deadlocks: do not call back into the same client from inside a receive or status callback if that path already holds the client lock in your integration.
+- A single Rust **`Client`** / **`Liner`** or C **`lnr_hClient`** is **not** intended for concurrent calls from multiple user threads without external synchronization. The internal **`Mutex`** in `Client` serializes the user thread with the background `__#internal_channel` receive path; you must also avoid calling back into the same client from inside a receive or status callback if that path already holds the client lock.
 - After **`run`**, the **listener** and **sender** tasks share the client’s store handle (`Arc<Mutex<dyn Store>>`). They do **not** open a second independent store connection at startup.
-- **C / Python / other FFI:** treat a given **`lnr_hClient`** as **single-threaded** unless you add your own synchronization around the binding. Even though Rust serializes entry points, language wrappers (Python GIL, C++ wrappers, etc.) may not be safe to share across threads without care.
+- **C / Python / C++ / other FFI:** treat a given **`lnr_hClient`** as **single-threaded** unless you add your own synchronization around the binding.
 
 ---
 
@@ -118,11 +118,11 @@ Process-global tunables:
 |---------|---------|-------------------|
 | Max framed TCP message size | 1 GiB | `lnr_set_max_message_size` / `lnr_get_max_message_size` |
 | Min payload size before zstd is attempted | 1 MiB | `lnr_set_compress_threshold` / `lnr_get_compress_threshold` |
-| Max in-memory **unsent** sender messages **per peer** | unlimited (`0`) | `lnr_set_max_send_queue` / `lnr_get_max_send_queue` |
+| Max in-memory sender messages (**unsent + unacked**) **per peer** | unlimited (`0`) | `lnr_set_max_send_queue` / `lnr_get_max_send_queue` |
 
 - Size setters reject **`0`** (`FALSE`), except **`max_send_queue`** where **`0` means unlimited**.
 - Prefer setting values **before** `run`. Changing later is allowed, but only **new** frames / enqueues see the new values.
-- When `max_send_queue > 0` and a peer’s in-memory worklist is full, `send_to` / `send_all` return **`FALSE`** + **`LNR_ERR_BUSY`** (and may emit **`LNR_SENDER_BUSY`**). Other peers are unaffected. At-least-once messages already written to TCP and waiting for the peer ACK (≈ `UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS`, 1 s) are not counted.
+- When `max_send_queue > 0` and a peer’s in-memory queue (**unsent** messages plus **at-least-once** messages written to TCP and awaiting the peer ACK) reaches the limit, `send_to` / `send_all` return **`FALSE`** + **`LNR_ERR_BUSY`** (and may emit **`LNR_SENDER_BUSY`**). Other peers are unaffected.
 - Stream-check / would-block waits stay at **10 s** (crate constants, not public tunables).
 - Details: [capacity-and-limits.md](capacity-and-limits.md).
 

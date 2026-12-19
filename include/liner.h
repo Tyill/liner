@@ -207,11 +207,15 @@ enum {
 };
 
 /// Asynchronous status and background errors. Pointers are valid only for the duration of the call.
+/// May be invoked concurrently from multiple background threads (sender, listener, internal channel);
+/// the callback and `udata` must be thread-safe.
 /// Peer events are filtered to topics this client has sent to, subscribed to, or refreshed.
 typedef void(*lnr_status_cb)(int kind, const char* topic, const char* peer, const char* message, lnr_uData);
 
 /// Set or clear the status / background-error callback (additive; does not change `lnr_run`).
 /// Pass `cb == NULL` to clear. Safe before or after `lnr_run`.
+/// When changing or clearing `udata` while running, keep the previous `udata` valid until any
+/// concurrently started callback invocations finish (or until `lnr_stop`).
 /// @return true - ok
 LINER_API BOOL lnr_set_status_cb(lnr_hClient client, lnr_status_cb cb, lnr_uData);
 

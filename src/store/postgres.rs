@@ -41,9 +41,13 @@ fn encode_and_free_messages(mempool: &Arc<Mutex<Mempool>>, mess: Vec<Message>) -
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(mess.len());
     for m in mess {
         let mut buf: Vec<u8> = Vec::new();
-        m.to_stream(mempool, &mut buf);
+        let ok = m.to_stream(mempool, &mut buf);
         m.free(mempool);
-        out.push(buf);
+        if ok {
+            out.push(buf);
+        } else {
+            print_error!("!Message::to_stream");
+        }
     }
     out
 }
@@ -322,6 +326,21 @@ impl Store for Postgres {
         Ok(())
     }
 
+    fn remove_listener_routes_for_topic(&mut self, topic: &str) -> DbResult<()> {
+        let localhost = self.source_localhost.clone();
+        let unique = self.unique_name.clone();
+        map_pg(self.client.execute(
+            "DELETE FROM sender_listener
+             WHERE listener_topic = $1
+               AND (
+                 ($2 != '' AND client_name = $2)
+                 OR (client_name = '' AND $3 != '' AND addr = $3)
+               )",
+            &[&topic, &unique, &localhost],
+        ))?;
+        Ok(())
+    }
+
     fn clear_addresses_of_topic(&mut self) -> DbResult<()> {
         let topic = self.source_topic.clone();
         map_pg(
@@ -410,7 +429,7 @@ impl Store for Postgres {
              WHERE sender_key = $1
                AND listener_topic = $2
                AND (
-                 client_name = $3
+                 ($3 != '' AND client_name = $3)
                  OR (client_name = '' AND $4 != '' AND addr = $4)
                )",
             &[&sk, &listener_topic, &listener_name, &listener_addr],
@@ -509,11 +528,20 @@ impl Store for Postgres {
             return map_pg(row.try_get(0));
         }
         let id = self.next_connection_id()?;
-        map_pg(self.client.execute(
-            "INSERT INTO conn_key_map (composite, connection_key, sender_name, source_topic) VALUES ($1, $2, $3, $4)",
+        let inserted = map_pg(self.client.execute(
+            "INSERT INTO conn_key_map (composite, connection_key, sender_name, source_topic)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (composite) DO NOTHING",
             &[&composite, &id, &self.unique_name, &self.source_topic],
         ))?;
-        Ok(id)
+        if inserted > 0 {
+            return Ok(id);
+        }
+        let row = map_pg(self.client.query_one(
+            "SELECT connection_key FROM conn_key_map WHERE composite = $1",
+            &[&composite],
+        ))?;
+        map_pg(row.try_get(0))
     }
 
     fn get_topic_key(&mut self, topic: &str) -> DbResult<i32> {
@@ -528,12 +556,21 @@ impl Store for Postgres {
             return Ok(k);
         }
         let id = self.next_connection_id()?;
-        map_pg(self.client.execute(
-            "INSERT INTO topic_key (topic, k) VALUES ($1, $2)",
+        let inserted = map_pg(self.client.execute(
+            "INSERT INTO topic_key (topic, k) VALUES ($1, $2) ON CONFLICT (topic) DO NOTHING",
             &[&topic, &id],
         ))?;
-        self.topic_key_cache.insert(topic.to_owned(), id);
-        Ok(id)
+        let key = if inserted > 0 {
+            id
+        } else {
+            let row = map_pg(self.client.query_one(
+                "SELECT k FROM topic_key WHERE topic = $1",
+                &[&topic],
+            ))?;
+            map_pg(row.try_get(0))?
+        };
+        self.topic_key_cache.insert(topic.to_owned(), key);
+        Ok(key)
     }
 
     fn set_sender_topic_by_connection_key_from_sender(
@@ -919,5 +956,38 @@ mod tests {
 
         assert_eq!(s1.count_pending_messages(ck1).unwrap(), 0);
         assert_eq!(s2.count_pending_messages(ck2).unwrap(), 1);
+    }
+
+    #[test]
+    fn postgres_remove_listener_routes_for_topic_clears_all_senders_and_keeps_other_topics() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        test_reset_tables_inner(&url);
+
+        let mut s1 = Postgres::new("sender1", &url).unwrap();
+        s1.set_source_topic("t_s1");
+        let mut s2 = Postgres::new("sender2", &url).unwrap();
+        s2.set_source_topic("t_s2");
+        let mut listener = Postgres::new("peer1", &url).unwrap();
+        listener.set_source_topic("t_peer1");
+        listener.set_source_localhost("127.0.0.1:1");
+
+        s1.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1").unwrap();
+        s1.save_listener_for_sender("127.0.0.1:1", "topic_b", "peer1").unwrap();
+        s1.save_listener_for_sender("127.0.0.1:2", "topic_a", "peer2").unwrap();
+        s2.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1").unwrap();
+
+        listener.remove_listener_routes_for_topic("topic_a").unwrap();
+
+        let mut s1_left = s1.get_listeners_of_sender().unwrap();
+        s1_left.sort();
+        assert_eq!(
+            s1_left,
+            vec![
+                ("127.0.0.1:1".to_string(), "topic_b".to_string()),
+                ("127.0.0.1:2".to_string(), "topic_a".to_string()),
+            ]
+        );
+        assert!(s2.get_listeners_of_sender().unwrap().is_empty());
     }
 }

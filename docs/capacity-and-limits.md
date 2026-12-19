@@ -111,7 +111,7 @@ These affect syscall batching, not the logical max message size.
 
 ### Send queue and timeouts
 
-- **`max_send_queue`** (default **`0` = unlimited**): max in-memory **unsent** messages **per peer slot** (at-least-once messages already on the wire and awaiting ACK are not counted). Full queue → `LNR_ERR_BUSY` / `LNR_SENDER_BUSY`.
+- **`max_send_queue`** (default **`0` = unlimited**): max in-memory **unsent + unacked** messages **per peer slot** (includes at-least-once messages already written to TCP and awaiting the peer ACK). Full queue → `LNR_ERR_BUSY` / `LNR_SENDER_BUSY`.
 - Stream-check / would-block timeouts default to 10 s (crate constants; not runtime-tunable on the public API).
 
 ---

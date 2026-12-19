@@ -80,19 +80,16 @@ fn register_live_client(ptr: *mut Client) {
     if ptr.is_null() {
         return;
     }
-    if let Ok(mut live) = live_clients().lock() {
-        live.insert(ptr as usize);
-    }
+    let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
+    live.insert(ptr as usize);
 }
 
 fn take_live_client(ptr: *mut Client) -> bool {
     if ptr.is_null() {
         return false;
     }
-    live_clients()
-        .lock()
-        .map(|mut live| live.remove(&(ptr as usize)))
-        .unwrap_or(false)
+    let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
+    live.remove(&(ptr as usize))
 }
 
 fn cstring_or_empty(s: &str) -> CString {
@@ -140,10 +137,16 @@ unsafe fn ffi_catch_client<T, F: FnOnce() -> T>(
     }
 }
 
+struct LinerCallbacks {
+    recv: Mutex<Option<UCback>>,
+    status: Mutex<Option<StatusUCback>>,
+}
+
 extern "C" fn cb_(to: *const i8, from: *const i8,  data: *const u8, dsize: usize, udata: *mut libc::c_void){
     ffi_catch("cb_", (), || unsafe {
-        if let Some(liner) = udata.cast::<Liner>().as_mut(){
-            if let Some(ucback) = liner.ucback.as_mut(){
+        if let Some(cbs) = udata.cast::<LinerCallbacks>().as_ref(){
+            let mut guard = cbs.recv.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ucback) = guard.as_mut(){
                 let Ok(to) = CStr::from_ptr(to).to_str() else { return; };
                 let Ok(from) = CStr::from_ptr(from).to_str() else { return; };
                 (ucback)(to, from, std::slice::from_raw_parts(data, dsize));
@@ -160,8 +163,9 @@ extern "C" fn status_cb_(
     udata: *mut libc::c_void,
 ) {
     ffi_catch("status_cb_", (), || unsafe {
-        if let Some(liner) = udata.cast::<Liner>().as_mut() {
-            if let Some(cb) = liner.status_ucback.as_mut() {
+        if let Some(cbs) = udata.cast::<LinerCallbacks>().as_ref() {
+            let mut guard = cbs.status.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cb) = guard.as_mut() {
                 let topic = if topic.is_null() {
                     ""
                 } else {
@@ -185,8 +189,7 @@ extern "C" fn status_cb_(
 
 pub struct Liner{
     hclient: *mut Client,
-    ucback: Option<UCback>,
-    status_ucback: Option<StatusUCback>,
+    callbacks: Box<LinerCallbacks>,
 }
 
 impl Liner {
@@ -265,8 +268,10 @@ impl Liner {
         }
         Self {
             hclient,
-            ucback: None,
-            status_ucback: None,
+            callbacks: Box::new(LinerCallbacks {
+                recv: Mutex::new(None),
+                status: Mutex::new(None),
+            }),
         }
     }
 
@@ -274,12 +279,17 @@ impl Liner {
     /// Peer events are filtered to topics this client has sent to, subscribed to, or refreshed.
     pub fn set_status_callback(&mut self, cb: Option<Box<dyn FnMut(i32, &str, &str, &str)>>) {
         unsafe {
-            self.status_ucback = cb;
-            if self.status_ucback.is_some() {
-                let ud = self as *const Self as *mut libc::c_void;
+            if cb.is_some() {
+                {
+                    let mut guard = self.callbacks.status.lock().unwrap_or_else(|e| e.into_inner());
+                    *guard = cb;
+                }
+                let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
                 lnr_set_status_cb(self.hclient, Some(status_cb_), ud);
             } else {
                 lnr_set_status_cb(self.hclient, None, std::ptr::null_mut());
+                let mut guard = self.callbacks.status.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
             }
         }
     }
@@ -366,10 +376,13 @@ impl Liner {
         unsafe { lnr_is_running(self.hclient) }
     }
 
-    pub fn run(&mut self, ucback: UCback)->bool{        
+    pub fn run(&mut self, ucback: UCback)->bool{
         unsafe{
-            self.ucback = Some(ucback);
-            let ud = self as *const Self as *mut libc::c_void;
+            {
+                let mut guard = self.callbacks.recv.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(ucback);
+            }
+            let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
             lnr_run(self.hclient, cb_, ud)
         }
     }
@@ -1257,16 +1270,18 @@ mod tests {
 
     #[test]
     fn ffi_callbacks_contain_rust_closure_panics() {
-        let mut liner = Liner {
+        let liner = Liner {
             hclient: std::ptr::null_mut(),
-            ucback: Some(Box::new(|_, _, _| panic!("cb panic"))),
-            status_ucback: Some(Box::new(|_, _, _, _| panic!("status panic"))),
+            callbacks: Box::new(LinerCallbacks {
+                recv: Mutex::new(Some(Box::new(|_, _, _| panic!("cb panic")))),
+                status: Mutex::new(Some(Box::new(|_, _, _, _| panic!("status panic")))),
+            }),
         };
         let to = CString::new("topic_to").unwrap();
         let from = CString::new("topic_from").unwrap();
         let msg = CString::new("event").unwrap();
         let payload = b"hello";
-        let udata = (&mut liner as *mut Liner).cast::<libc::c_void>();
+        let udata = (&*liner.callbacks as *const LinerCallbacks) as *mut libc::c_void;
 
         cb_(to.as_ptr(), from.as_ptr(), payload.as_ptr(), payload.len(), udata);
         status_cb_(1, to.as_ptr(), from.as_ptr(), msg.as_ptr(), udata);
@@ -1382,10 +1397,8 @@ fn has_client(client: *mut Client)->bool{
         print_error!("client was not created");
         return false;
     }
-    live_clients()
-        .lock()
-        .map(|live| live.contains(&(client as usize)))
-        .unwrap_or(false)
+    let live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
+    live.contains(&(client as usize))
 }
 
 #[macro_export]

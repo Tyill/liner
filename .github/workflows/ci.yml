@@ -24,9 +24,9 @@ jobs:
 
       - name: Check optional backends
         run: |
-          cargo check --no-default-features --features sqlite
-          cargo check --no-default-features --features redis
-          cargo check --no-default-features --features postgres
+          cargo check --no-default-features --features sqlite --tests
+          cargo check --no-default-features --features redis --tests
+          cargo check --no-default-features --features postgres --tests
 
       - name: Test
         run: cargo test

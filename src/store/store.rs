@@ -51,6 +51,7 @@ pub trait Store: Send {
 
     fn regist_topic(&mut self, topic: &str) -> DbResult<()>;
     fn unregist_topic(&mut self, topic: &str) -> DbResult<()>;
+    fn remove_listener_routes_for_topic(&mut self, topic: &str) -> DbResult<()>;
     fn clear_addresses_of_topic(&mut self) -> DbResult<()>;
     fn clear_stored_messages(&mut self) -> DbResult<()>;
 

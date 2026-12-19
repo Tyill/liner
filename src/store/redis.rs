@@ -108,8 +108,48 @@ impl Redis {
         let localhost = self.source_localhost.to_string();
         let topic_k = redis_safe(topic);
         let dbconn = self.get_dbconn()?;
-        let () = dbconn.hdel(&format!("lnr_topic:{topic_k}:addr"), localhost)?;
+        let () = dbconn.hdel(&format!("lnr_topic:{topic_k}:addr"), &localhost)?;
         self.init_addresses_of_topic(topic)?;
+        Ok(())
+    }
+    pub fn remove_listener_routes_for_topic(&mut self, topic: &str) -> RedisResult<()> {
+        let localhost = self.source_localhost.to_string();
+        let unique_name = self.unique_name.clone();
+        let dbconn = self.get_dbconn()?;
+        let mut cursor: u64 = 0;
+        let mut listener_keys: Vec<String> = Vec::new();
+        loop {
+            let (next_cursor, batch): (u64, Vec<String>) = redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("MATCH")
+                .arg("lnr_sender:*:listener")
+                .arg("COUNT")
+                .arg(100)
+                .query(dbconn)?;
+            listener_keys.extend(batch);
+            cursor = next_cursor;
+            if cursor == 0 {
+                break;
+            }
+        }
+        for hash_key in listener_keys {
+            let raw: Vec<(String, String)> = dbconn.hgetall(&hash_key)?;
+            for (field, value) in raw {
+                let (stored_topic, stored_name) = value
+                    .split_once('\x1f')
+                    .unwrap_or((value.as_str(), ""));
+                if stored_topic != topic {
+                    continue;
+                }
+                let matches = (!unique_name.is_empty() && stored_name == unique_name)
+                    || (stored_name.is_empty()
+                        && !localhost.is_empty()
+                        && listener_field_addr(&field) == localhost);
+                if matches {
+                    let () = dbconn.hdel(&hash_key, field)?;
+                }
+            }
+        }
         Ok(())
     }
     pub fn clear_addresses_of_topic(&mut self)->RedisResult<()>{
@@ -242,7 +282,7 @@ impl Redis {
             if stored_topic != listener_topic {
                 continue;
             }
-            let matches = stored_name == listener_name
+            let matches = (!listener_name.is_empty() && stored_name == listener_name)
                 || (stored_name.is_empty()
                     && !listener_addr.is_empty()
                     && listener_field_addr(&field) == listener_addr);
@@ -349,16 +389,16 @@ impl Redis {
             redis_safe(&self.source_topic),
             redis_safe(listener_name)
         );
-        let dbconn = self.get_dbconn()?; 
-        let res: RedisResult<String> = dbconn.get(format!("lnr_connection:{key}:key"));
-        if let Ok(res) = res{
+        let dbconn = self.get_dbconn()?;
+        let res: Option<String> = dbconn.get(format!("lnr_connection:{key}:key"))?;
+        if let Some(res) = res{
             parse_i32_res(&res, "invalid connection key")
         }else{
             let mut value = 0;
             self.init_connection_key(listener_name, &mut value)?;
             Ok(value)
         }
-    }        
+    }
     fn init_connection_key(&mut self, listener_name: &str, value: &mut i32)->RedisResult<()>{
         let key = format!(
             "{}:{}:{}",
@@ -366,20 +406,28 @@ impl Redis {
             redis_safe(&self.source_topic),
             redis_safe(listener_name)
         );
-        let dbconn = self.get_dbconn()?; 
-        *value = dbconn.incr("lnr_unique_key", 1)?;
-        dbconn.set::<_,_,()>(&format!("lnr_connection:{key}:key"), value)?;
-        Ok(())
+        let redis_key = format!("lnr_connection:{key}:key");
+        let dbconn = self.get_dbconn()?;
+        let candidate: i32 = dbconn.incr("lnr_unique_key", 1)?;
+        let inserted: bool = dbconn.set_nx(&redis_key, candidate)?;
+        if inserted {
+            *value = candidate;
+            Ok(())
+        } else {
+            let existing: String = dbconn.get(&redis_key)?;
+            *value = parse_i32_res(&existing, "invalid connection key")?;
+            Ok(())
+        }
     }
-        
+
     pub fn get_topic_key(&mut self, topic: &str)->RedisResult<i32>{
         if let Some(key) = self.topic_key_cache.get(topic){
             Ok(*key)
         }else{
-            let dbconn = self.get_dbconn()?; 
+            let dbconn = self.get_dbconn()?;
             let topic_k = redis_safe(topic);
-            let res: RedisResult<String> = dbconn.get(&format!("lnr_topic:{topic_k}:key"));
-            if let Ok(key) = res{
+            let res: Option<String> = dbconn.get(&format!("lnr_topic:{topic_k}:key"))?;
+            if let Some(key) = res{
                 let value = parse_i32_res(&key, "invalid topic key")?;
                 self.topic_key_cache.insert(topic.to_owned(), value);
                 Ok(value)
@@ -392,11 +440,19 @@ impl Redis {
         }
     }
     fn init_topic_key(&mut self, topic: &str, value: &mut i32)->RedisResult<()>{
-        let dbconn = self.get_dbconn()?; 
-        *value = dbconn.incr("lnr_unique_key", 1)?;
+        let dbconn = self.get_dbconn()?;
+        let candidate: i32 = dbconn.incr("lnr_unique_key", 1)?;
         let topic_k = redis_safe(topic);
-        dbconn.set::<_,_,()>(&format!("lnr_topic:{topic_k}:key"), value)?;
-        Ok(())
+        let redis_key = format!("lnr_topic:{topic_k}:key");
+        let inserted: bool = dbconn.set_nx(&redis_key, candidate)?;
+        if inserted {
+            *value = candidate;
+            Ok(())
+        } else {
+            let existing: String = dbconn.get(&redis_key)?;
+            *value = parse_i32_res(&existing, "invalid topic key")?;
+            Ok(())
+        }
     }
 
     pub fn set_sender_topic_by_connection_key_from_sender(&mut self, connection_key: i32)->RedisResult<()>{
@@ -448,11 +504,12 @@ impl Redis {
     }
 
     pub fn save_messages_from_sender(&mut self, mempool: &Arc<Mutex<Mempool>>, connection_key: i32, mess: Vec<Message>)->RedisResult<()>{
-        let dbconn = self.get_dbconn()?; 
         let encoded = encode_and_free_messages(mempool, mess);
-        for buf in encoded {
-            let () = dbconn.rpush(&format!("lnr_connection:{}:messages", connection_key), buf)?;
-        }        
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        let dbconn = self.get_dbconn()?;
+        let () = dbconn.rpush(&format!("lnr_connection:{}:messages", connection_key), encoded)?;
         Ok(())
     }
 
@@ -525,6 +582,10 @@ impl Store for Redis {
 
     fn unregist_topic(&mut self, topic: &str) -> DbResult<()> {
         map_db(Redis::unregist_topic(self, topic))
+    }
+
+    fn remove_listener_routes_for_topic(&mut self, topic: &str) -> DbResult<()> {
+        map_db(Redis::remove_listener_routes_for_topic(self, topic))
     }
 
     fn clear_addresses_of_topic(&mut self) -> DbResult<()> {
@@ -670,9 +731,13 @@ fn encode_and_free_messages(mempool: &Arc<Mutex<Mempool>>, mess: Vec<Message>) -
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(mess.len());
     for m in mess {
         let mut buf: Vec<u8> = Vec::new();
-        m.to_stream(mempool, &mut buf);
+        let ok = m.to_stream(mempool, &mut buf);
         m.free(mempool);
-        out.push(buf);
+        if ok {
+            out.push(buf);
+        } else {
+            print_error!("!Message::to_stream");
+        }
     }
     out
 }
@@ -852,5 +917,57 @@ mod tests {
         let conn_key2 = format!("lnr_connection:{other_name}:{other_topic}:peer_a:key");
         let db = s1.get_dbconn().unwrap();
         let _: () = db.del(&[conn_key1, conn_key2]).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn redis_remove_listener_routes_for_topic_via_real_redis() {
+        let redis_url =
+            std::env::var("LINER_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        );
+        let s1_name = format!("it_rm_s1_{suffix}");
+        let s2_name = format!("it_rm_s2_{suffix}");
+        let peer1_name = format!("it_rm_p1_{suffix}");
+        let peer2_name = format!("it_rm_p2_{suffix}");
+        let topic_a = format!("it_rm_ta_{suffix}");
+        let topic_b = format!("it_rm_tb_{suffix}");
+
+        let mut s1 = Redis::new(&s1_name, &redis_url).expect("redis connect s1");
+        s1.set_source_topic(&s1_name);
+        s1.set_source_localhost("127.0.0.1:0");
+
+        let mut s2 = Redis::new(&s2_name, &redis_url).expect("redis connect s2");
+        s2.set_source_topic(&s2_name);
+        s2.set_source_localhost("127.0.0.1:0");
+
+        let mut listener = Redis::new(&peer1_name, &redis_url).expect("redis connect listener");
+        listener.set_source_topic(&peer1_name);
+        listener.set_source_localhost("127.0.0.1:1");
+
+        s1.save_listener_for_sender("127.0.0.1:1", &topic_a, &peer1_name).unwrap();
+        s1.save_listener_for_sender("127.0.0.1:1", &topic_b, &peer1_name).unwrap();
+        s1.save_listener_for_sender("127.0.0.1:2", &topic_a, &peer2_name).unwrap();
+        s2.save_listener_for_sender("127.0.0.1:1", &topic_a, &peer1_name).unwrap();
+
+        listener.remove_listener_routes_for_topic(&topic_a).unwrap();
+
+        let mut s1_left = s1.get_listeners_of_sender().unwrap();
+        s1_left.sort();
+        assert_eq!(
+            s1_left,
+            vec![
+                ("127.0.0.1:1".to_string(), topic_b.clone()),
+                ("127.0.0.1:2".to_string(), topic_a.clone()),
+            ]
+        );
+        assert!(s2.get_listeners_of_sender().unwrap().is_empty());
+
+        // Cleanup remaining test keys.
+        let _ = s1.remove_sender_listener(&topic_b, &peer1_name, "127.0.0.1:1");
+        let _ = s1.remove_sender_listener(&topic_a, &peer2_name, "127.0.0.1:2");
     }
 }

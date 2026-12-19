@@ -69,7 +69,10 @@ const WAKER: Token = Token(usize::MAX - 1);
 /// Several TCPs may be bound to the same `PeerSlot`: after a reconnect the old TCP
 /// keeps draining to EOF next to the new one.
 enum Conn {
-    AwaitingKey(TcpStream),
+    AwaitingKey {
+        tcp: TcpStream,
+        accepted_at: std::time::Instant,
+    },
     Bound {
         tcp: TcpStream,
         slot: Arc<PeerSlot>,
@@ -207,7 +210,7 @@ impl Listener {
                     let poll_res = if test_take_err_listener_poll() {
                         Err(std::io::Error::other("injected poll.poll error"))
                     } else {
-                        poll.poll(&mut events, None)
+                        poll.poll(&mut events, conns.next_handshake_timeout())
                     };
                     if let Err(err) = poll_res{
                         if err.kind() != std::io::ErrorKind::Interrupted{
@@ -241,6 +244,7 @@ impl Listener {
                     if has_wake{
                         break;
                     }
+                    conns.evict_expired_handshakes(&poll);
                 }
                 poll_err_msg
             }));
@@ -597,7 +601,13 @@ impl Conns {
                         self.seq = self.seq.wrapping_add(1);
                     }
                     if let Ok(()) = poll.registry().register(&mut tcp, token, Interest::READABLE){
-                        self.map.insert(token, Conn::AwaitingKey(tcp));
+                        self.map.insert(
+                            token,
+                            Conn::AwaitingKey {
+                                tcp,
+                                accepted_at: std::time::Instant::now(),
+                            },
+                        );
                     }else{
                         print_error!(format!("couldn't poll.registry() stream"));
                     }
@@ -625,10 +635,10 @@ impl Conns {
         let Some(mut conn) = self.map.remove(&token) else {
             return;
         };
-        if let Conn::AwaitingKey(mut tcp) = conn {
+        if let Conn::AwaitingKey { mut tcp, accepted_at } = conn {
             match peek_connection_key(&tcp, read_closed) {
                 Peek::Wait => {
-                    self.map.insert(token, Conn::AwaitingKey(tcp));
+                    self.map.insert(token, Conn::AwaitingKey { tcp, accepted_at });
                     return;
                 }
                 Peek::Drop => {
@@ -663,6 +673,36 @@ impl Conns {
             frame.abort(&slot.mempool);
             let _ = poll.registry().deregister(&mut tcp);
         }
+    }
+
+    /// Remaining time until the oldest `AwaitingKey` connection times out, or `None` if none.
+    fn next_handshake_timeout(&self) -> Option<Duration> {
+        let limit = Duration::from_millis(settings::LISTENER_HANDSHAKE_TIMEOUT_MS);
+        let now = std::time::Instant::now();
+        self.map
+            .values()
+            .filter_map(|conn| match conn {
+                Conn::AwaitingKey { accepted_at, .. } => {
+                    Some(limit.saturating_sub(now.saturating_duration_since(*accepted_at)))
+                }
+                Conn::Bound { .. } => None,
+            })
+            .min()
+    }
+
+    /// Close and deregister any `AwaitingKey` connections that exceeded the handshake timeout.
+    fn evict_expired_handshakes(&mut self, poll: &Poll) {
+        let limit = Duration::from_millis(settings::LISTENER_HANDSHAKE_TIMEOUT_MS);
+        let now = std::time::Instant::now();
+        self.map.retain(|_, conn| {
+            if let Conn::AwaitingKey { tcp, accepted_at } = conn {
+                if now.saturating_duration_since(*accepted_at) >= limit {
+                    let _ = poll.registry().deregister(tcp);
+                    return false;
+                }
+            }
+            true
+        });
     }
 
     /// Drop every TCP bound to `connection_key`.
@@ -1571,13 +1611,60 @@ mod tests {
         client.write_all(&[0, 0, 0]).unwrap();
         h.pump_until(|h| h.conns.map.len() == 1);
         assert!(
-            h.conns.map.values().all(|c| matches!(c, Conn::AwaitingKey(_))),
+            h.conns.map.values().all(|c| matches!(c, Conn::AwaitingKey { .. })),
             "partial header waits unbound"
         );
 
         drop(client);
         h.pump_until(|h| h.conns.map.is_empty());
         assert!(h.ctx.peers.lock().unwrap().is_empty(), "no slot for an unidentified peer");
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn awaiting_key_connection_evicted_after_handshake_timeout() {
+        use std::io::{Read, Write};
+        let mut h = Harness::new();
+
+        // One bound connection (must survive eviction) and one silent awaiting-key connection.
+        let _bound = connect_and_send(h.addr(), 42, 1);
+        h.pump_until(|h| h.received(42) == vec![1]);
+        assert!(
+            h.conns.next_handshake_timeout().is_none(),
+            "bound connections do not arm handshake timeout"
+        );
+
+        let mut silent = std::net::TcpStream::connect(h.addr()).unwrap();
+        silent.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        silent.write_all(&[0, 0, 0]).unwrap();
+        h.pump_until(|h| h.conns.map.len() == 2);
+
+        let timeout = h.conns.next_handshake_timeout().expect("awaiting-key timeout");
+        assert!(timeout <= Duration::from_millis(settings::LISTENER_HANDSHAKE_TIMEOUT_MS));
+
+        // Backdate accepted_at past the handshake limit to avoid a 10 s wall-clock wait.
+        let expired = std::time::Instant::now()
+            - Duration::from_millis(settings::LISTENER_HANDSHAKE_TIMEOUT_MS + 100);
+        for conn in h.conns.map.values_mut() {
+            if let Conn::AwaitingKey { accepted_at, .. } = conn {
+                *accepted_at = expired;
+            }
+        }
+        assert_eq!(h.conns.next_handshake_timeout(), Some(Duration::ZERO));
+
+        h.conns.evict_expired_handshakes(&h.poll);
+
+        assert_eq!(h.conns.map.len(), 1, "only the bound connection should remain");
+        assert!(h.conns.map.values().all(|c| matches!(c, Conn::Bound { .. })));
+        assert!(h.conns.next_handshake_timeout().is_none());
+
+        let mut buf = [0u8; 8];
+        let closed = match silent.read(&mut buf) {
+            Ok(0) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
+            other => panic!("expected EOF or ConnectionReset for evicted peer, got {:?}", other),
+        };
+        assert!(closed);
     }
 
     #[cfg(feature = "sqlite")]
@@ -2048,6 +2135,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn poisoned_peers_and_slot_state_recover_session_and_ack() {
         let ctx = test_ctx();
@@ -2101,6 +2189,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn poisoned_receive_thread_cvar_stays_alive_and_exits_cleanly() {
         extern "C" fn noop_cb(

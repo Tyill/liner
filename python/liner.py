@@ -153,6 +153,8 @@ class Client:
 
         if not self.hClient_:
             raise Exception('error init client, check redisPath') 
+        self.statusCBack_ = None
+        self._retiredStatusCBacks = []
 
     @classmethod
     def new_sqlite(
@@ -184,6 +186,8 @@ class Client:
         )
         if not inst.hClient_:
             raise Exception('error init sqlite client, check sqlite_path / receivers_json')
+        inst.statusCBack_ = None
+        inst._retiredStatusCBacks = []
         return inst
 
     @classmethod
@@ -214,6 +218,8 @@ class Client:
         )
         if not inst.hClient_:
             raise Exception('error init postgres client, check postgres_url')
+        inst.statusCBack_ = None
+        inst._retiredStatusCBacks = []
         return inst
                  
     def __enter__(self):
@@ -253,10 +259,15 @@ class Client:
         pfun.argtypes = (ctypes.c_void_p, StatusCBackType, ctypes.c_void_p)
 
         if status_cback is None:
-            self.statusCBack_ = None
+            old_cb = self.statusCBack_
             # NULL function pointer clears the callback (Option::None on Rust side).
             pfun.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
-            return pfun(self.hClient_, None, None)
+            res = pfun(self.hClient_, None, None)
+            if res:
+                if old_cb is not None:
+                    self._retiredStatusCBacks.append(old_cb)
+                self.statusCBack_ = None
+            return res
 
         def c_scb(kind: ctypes.c_int, topic: ctypes.c_char_p, peer: ctypes.c_char_p,
                   message: ctypes.c_char_p, udata: ctypes.c_void_p):
@@ -265,8 +276,14 @@ class Client:
             m = message.decode("utf-8") if message else ""
             status_cback(int(kind), t, p, m)
 
-        self.statusCBack_ = StatusCBackType(c_scb)
-        return pfun(self.hClient_, self.statusCBack_, ctypes.c_void_p())
+        old_cb = self.statusCBack_
+        new_cb = StatusCBackType(c_scb)
+        res = pfun(self.hClient_, new_cb, ctypes.c_void_p())
+        if res:
+            if old_cb is not None:
+                self._retiredStatusCBacks.append(old_cb)
+            self.statusCBack_ = new_cb
+        return res
 
     def last_error_code(self) -> int:
         """Last sync API error code (``OK`` / ``ERR_*``). Detail text via stderr / log callback / ``last_error_message``."""
@@ -348,7 +365,10 @@ class Client:
         pfun = lib_.lnr_stop
         pfun.restype = ctypes.c_bool
         pfun.argtypes = (ctypes.c_void_p,)
-        return pfun(self.hClient_)
+        res = pfun(self.hClient_)
+        if res:
+            self._retiredStatusCBacks.clear()
+        return res
 
     def is_running(self)->bool:
         pfun = lib_.lnr_is_running
@@ -447,3 +467,5 @@ class Client:
             pfun.argtypes = (ctypes.c_void_p,)
             pfun(self.hClient_)
             self.hClient_ = None
+            self.statusCBack_ = None
+            self._retiredStatusCBacks.clear()

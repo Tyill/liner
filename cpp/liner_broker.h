@@ -4,6 +4,7 @@
 
 #include <string>
 #include <functional>
+#include <mutex>
 
 class LinerBroker {
 
@@ -84,11 +85,19 @@ public:
       if (!m_hClient){
           return false;
       }
-      m_statusCBack = std::move(cb);
-      if (m_statusCBack){
+      if (cb){
+          {
+              std::lock_guard<std::mutex> lock(m_statusMtx);
+              m_statusCBack = std::move(cb);
+          }
           return lnr_set_status_cb(m_hClient, statusCb, this);
       }
-      return lnr_set_status_cb(m_hClient, nullptr, nullptr);
+      bool ok = lnr_set_status_cb(m_hClient, nullptr, nullptr);
+      {
+          std::lock_guard<std::mutex> lock(m_statusMtx);
+          m_statusCBack = nullptr;
+      }
+      return ok;
   }
 
   /// Matches C `lnr_send_to` last argument. Default `true` (at-least-once). Use `false` when peers
@@ -157,8 +166,13 @@ public:
     static void statusCb(int kind, const char* topic, const char* peer, const char* message, void* udata){
         if (udata){
             auto clt = static_cast<LinerBroker*>(udata);
-            if (clt->m_statusCBack){
-                clt->m_statusCBack(
+            StatusCBack cb;
+            {
+                std::lock_guard<std::mutex> lock(clt->m_statusMtx);
+                cb = clt->m_statusCBack;
+            }
+            if (cb){
+                cb(
                     kind,
                     topic ? topic : "",
                     peer ? peer : "",
@@ -168,6 +182,7 @@ public:
     }
     lnr_hClient m_hClient{};
     ReceiveCBack m_receiveCBack{};
+    std::mutex m_statusMtx{};
     StatusCBack m_statusCBack{};
 
 };
