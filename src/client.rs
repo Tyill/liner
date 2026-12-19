@@ -17,23 +17,14 @@ use mio::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::collections::{HashMap, HashSet};
 
-/// Heap-stable state. `Client` is a thin `Box` wrapper so moving the handle
-/// after `run` does not invalidate the raw pointer passed to listener threads.
-#[doc(hidden)]
-pub struct ClientRepr {
-    unique_name: String,
-    source_topic: String,
-    /// TCP bind string from the constructor (not overwritten by advertise / ephemeral port).
-    localhost: String,
+struct ClientState {
     /// Optional address published to the store catalog (see [`Client::set_advertise_addr`]).
     advertise: Option<String>,
     c_advertise: Option<CString>,
-    db: Arc<Mutex<dyn Store>>,
     listener: Option<Listener>,
     sender: Option<Sender>,
     last_send_index: HashMap<String, usize>,
     is_run: bool,
-    mtx: Mutex<()>,
     address_topic: HashMap<String, Vec<String>>,
     /// Topics this client has sent to, subscribed to, or explicitly refreshed (status filter).
     related_topics: HashSet<String>,
@@ -47,8 +38,35 @@ pub struct ClientRepr {
     last_error: ErrorCode,
     last_error_msg: String,
     c_last_error_msg: Option<CString>,
-    user_receive_cb: Option<UCbackIntern>,
-    user_receive_udata: UData,
+}
+
+impl ClientState {
+    fn workers_alive(&self) -> bool {
+        self.listener.as_ref().is_some_and(|l| l.is_alive())
+            && self.sender.as_ref().is_some_and(|s| s.is_alive())
+    }
+
+    fn is_running(&self) -> bool {
+        self.is_run && self.workers_alive()
+    }
+}
+
+/// Heap-stable state. `Client` is a thin `Box` wrapper so moving the handle
+/// after `run` does not invalidate the raw pointer passed to listener threads.
+/// All mutable fields live behind interior mutability (`Mutex`) so FFI and
+/// background threads only ever form shared `&ClientRepr` references.
+#[doc(hidden)]
+pub struct ClientRepr {
+    unique_name: String,
+    source_topic: String,
+    /// TCP bind string from the constructor (not overwritten by advertise / ephemeral port).
+    localhost: String,
+    db: Arc<Mutex<dyn Store>>,
+    state: Mutex<ClientState>,
+    /// Lock-independent liveness snapshot updated only at `run()` / `stop()` boundaries
+    /// (never held across store I/O or worker join), so `is_running()` never blocks on slow store calls.
+    liveness: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>)>>,
+    receive_cb: Mutex<(Option<UCbackIntern>, UData)>,
     status_emitter: StatusEmitter,
 }
 
@@ -74,12 +92,6 @@ impl std::ops::Deref for Client {
     }
 }
 
-impl std::ops::DerefMut for Client {
-    fn deref_mut(&mut self) -> &mut ClientRepr {
-        &mut self.inner
-    }
-}
-
 fn client_fields(
     unique_name: String,
     source_topic: String,
@@ -91,26 +103,27 @@ fn client_fields(
             unique_name,
             source_topic,
             localhost,
-            advertise: None,
-            c_advertise: None,
             db,
-            listener: None,
-            sender: None,
-            last_send_index: HashMap::new(),
-            is_run: false,
-            mtx: Mutex::new(()),
-            address_topic: HashMap::new(),
-            related_topics: HashSet::new(),
-            subscriptions: HashMap::new(),
-            bound_listen_addr: None,
-            c_bound_listen_addr: None,
-            published_addr: None,
-            c_published_addr: None,
-            last_error: ErrorCode::Ok,
-            last_error_msg: String::new(),
-            c_last_error_msg: None,
-            user_receive_cb: None,
-            user_receive_udata: UData::null(),
+            state: Mutex::new(ClientState {
+                advertise: None,
+                c_advertise: None,
+                listener: None,
+                sender: None,
+                last_send_index: HashMap::new(),
+                is_run: false,
+                address_topic: HashMap::new(),
+                related_topics: HashSet::new(),
+                subscriptions: HashMap::new(),
+                bound_listen_addr: None,
+                c_bound_listen_addr: None,
+                published_addr: None,
+                c_published_addr: None,
+                last_error: ErrorCode::Ok,
+                last_error_msg: String::new(),
+                c_last_error_msg: None,
+            }),
+            liveness: Mutex::new(None),
+            receive_cb: Mutex::new((None, UData::null())),
             status_emitter: StatusEmitter::new(),
         }),
     }
@@ -260,28 +273,33 @@ impl Client {
 }
 
 impl ClientRepr {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ClientState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn last_error(&self) -> ErrorCode {
-        self.last_error
+        self.lock_state().last_error
     }
 
     /// Bare detail string for the last sync failure (empty when OK).
-    pub fn last_error_message(&self) -> &str {
-        &self.last_error_msg
+    pub fn last_error_message(&self) -> String {
+        self.lock_state().last_error_msg.clone()
     }
 
     pub fn last_error_message_c_str(&self) -> *const i8 {
-        self.c_last_error_msg
+        self.lock_state()
+            .c_last_error_msg
             .as_ref()
             .map(|c| c.as_ptr())
             .unwrap_or_else(|| empty_cstr().as_ptr())
     }
 
     /// Record an internal error caught at the FFI boundary without re-logging.
-    pub(crate) fn set_panic_error(&mut self, msg: &str) {
-        let _lock = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
-        self.last_error = ErrorCode::Internal;
-        self.last_error_msg = msg.to_string();
-        self.c_last_error_msg = Some(cstring_lossy(msg));
+    pub(crate) fn set_panic_error(&self, msg: &str) {
+        let mut state = self.lock_state();
+        state.last_error = ErrorCode::Internal;
+        state.last_error_msg = msg.to_string();
+        state.c_last_error_msg = Some(cstring_lossy(msg));
     }
 
     pub fn unique_name(&self) -> &str {
@@ -299,104 +317,108 @@ impl ClientRepr {
     }
 
     /// Configured advertise string, if any (`None` when cleared / never set).
-    pub fn advertise_addr(&self) -> Option<&str> {
-        self.advertise.as_deref()
+    pub fn advertise_addr(&self) -> Option<String> {
+        self.lock_state().advertise.clone()
     }
 
     pub fn advertise_addr_c_str(&self) -> *const i8 {
-        self.c_advertise
+        self.lock_state()
+            .c_advertise
             .as_ref()
             .map(|c| c.as_ptr())
             .unwrap_or(std::ptr::null())
     }
 
     /// After [`Client::run`], the resolved bind address if `localhost` used port `0`. Kept after [`Client::stop`].
-    pub fn bound_listen_addr(&self) -> Option<&str> {
-        self.bound_listen_addr.as_deref()
+    pub fn bound_listen_addr(&self) -> Option<String> {
+        self.lock_state().bound_listen_addr.clone()
     }
 
     pub fn bound_listen_addr_c_str(&self) -> *const i8 {
-        self.c_bound_listen_addr
+        self.lock_state()
+            .c_bound_listen_addr
             .as_ref()
             .map(|c| c.as_ptr())
             .unwrap_or(std::ptr::null())
     }
 
     /// Catalog address while registered; `None` after [`Client::stop`] or before the first successful `run`.
-    pub fn published_addr(&self) -> Option<&str> {
-        self.published_addr.as_deref()
+    pub fn published_addr(&self) -> Option<String> {
+        self.lock_state().published_addr.clone()
     }
 
     pub fn published_addr_c_str(&self) -> *const i8 {
-        self.c_published_addr
+        self.lock_state()
+            .c_published_addr
             .as_ref()
             .map(|c| c.as_ptr())
             .unwrap_or(std::ptr::null())
     }
 
-    fn workers_alive(&self) -> bool {
-        self.listener.as_ref().is_some_and(|l| l.is_alive())
-            && self.sender.as_ref().is_some_and(|s| s.is_alive())
-    }
-
     pub fn is_running(&self) -> bool {
-        self.is_run && self.workers_alive()
+        let guard = self.liveness.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|(l, s)| {
+            l.load(std::sync::atomic::Ordering::Acquire)
+                && s.load(std::sync::atomic::Ordering::Acquire)
+        })
     }
 
     /// Address published to the store instead of the bind string. Call before [`Client::run`].
     /// `None` or empty clears advertise (publish bind / bound address again).
-    pub fn set_advertise_addr(&mut self, addr: Option<&str>) -> bool {
-        let _lock = self.mtx.lock();
-        if self.is_run {
-            return client_fail!(self, 
+    pub fn set_advertise_addr(&self, addr: Option<&str>) -> bool {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        if state.is_run {
+            return client_fail!(state, 
                 ErrorCode::AlreadyRunning,
                 "you can't set_advertise_addr because client already is running",
             );
         }
         match addr {
             None => {
-                self.advertise = None;
-                self.c_advertise = None;
-                client_ok!(self);
+                state.advertise = None;
+                state.c_advertise = None;
+                client_ok!(state);
                 true
             }
             Some(s) if s.is_empty() => {
-                self.advertise = None;
-                self.c_advertise = None;
-                client_ok!(self);
+                state.advertise = None;
+                state.c_advertise = None;
+                client_ok!(state);
                 true
             }
             Some(s) => {
                 if str_to_socket_addr(s).is_none() {
-                    return client_fail!(self, 
+                    return client_fail!(state, 
                         ErrorCode::InvalidArg,
                         &format!("invalid advertise address: {}", s),
                     );
                 }
-                self.advertise = Some(s.to_string());
-                self.c_advertise = Some(cstring_lossy(s));
-                client_ok!(self);
+                state.advertise = Some(s.to_string());
+                state.c_advertise = Some(cstring_lossy(s));
+                client_ok!(state);
                 true
             }
         }
     }
 
     /// Set or clear the status / background-error callback. Pass `None` to clear.
-    pub fn set_status_cb(&mut self, cb: Option<StatusCbackIntern>, udata: UData) {
+    pub fn set_status_cb(&self, cb: Option<StatusCbackIntern>, udata: UData) {
         self.status_emitter.set_callback(cb, udata);
     }
 
-    pub fn run(&mut self, receive_cb: UCbackIntern, udata: UData) -> bool {
-        let client_ptr = std::ptr::from_mut(self);
-        let _lock = self.mtx.lock();
-        if self.is_run {
-            client_ok!(self);
+    pub fn run(&self, receive_cb: UCbackIntern, udata: UData) -> bool {
+        let client_ptr = std::ptr::from_ref(self);
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        if state.is_run {
+            client_ok!(state);
             return true;
         }
         let sa = match str_to_socket_addr(&self.localhost) {
             Some(sa) => sa,
             None => {
-                return client_fail!(self, 
+                return client_fail!(state, 
                     ErrorCode::Bind,
                     &format!("invalid bind address: {}", self.localhost),
                 );
@@ -405,72 +427,74 @@ impl ClientRepr {
         let tcp_listener = match TcpListener::bind(sa) {
             Ok(l) => l,
             Err(err) => {
-                return client_fail!(self, ErrorCode::Bind, &format!("{}", err));
+                return client_fail!(state, ErrorCode::Bind, &format!("{}", err));
             }
         };
         let bound = tcp_listener.local_addr().ok().map(|a| a.to_string());
-        self.bound_listen_addr = bound.clone();
-        self.c_bound_listen_addr = bound.as_ref().map(|s| cstring_lossy(s));
+        state.bound_listen_addr = bound.clone();
+        state.c_bound_listen_addr = bound.as_ref().map(|s| cstring_lossy(s));
 
         let published = match compute_published_addr(
-            self.advertise.as_deref(),
-            self.bound_listen_addr.as_deref(),
+            state.advertise.as_deref(),
+            state.bound_listen_addr.as_deref(),
             &self.localhost,
         ) {
             Ok(p) => p,
             Err(msg) => {
-                return client_fail!(self, ErrorCode::InvalidArg, &msg);
+                return client_fail!(state, ErrorCode::InvalidArg, &msg);
             }
         };
-        self.published_addr = Some(published.clone());
-        self.c_published_addr = Some(cstring_lossy(&published));
+        state.published_addr = Some(published.clone());
+        state.c_published_addr = Some(cstring_lossy(&published));
 
         // Register only after bind so port-0 peers never see `host:0`.
         {
             let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             db.set_source_localhost(&published);
             if let Err(err) = db.regist_topic(&self.source_topic) {
-                self.published_addr = None;
-                self.c_published_addr = None;
-                return client_fail!(self, ErrorCode::Store, &format!("{}", err));
+                state.published_addr = None;
+                state.c_published_addr = None;
+                return client_fail!(state, ErrorCode::Store, &format!("{}", err));
             }
         }
-        self.user_receive_cb = Some(receive_cb);
-        self.user_receive_udata = udata;
+        {
+            let mut cb_guard = self.receive_cb.lock().unwrap_or_else(|e| e.into_inner());
+            *cb_guard = (Some(receive_cb), udata);
+        }
         let listener = match Listener::new(
             tcp_listener,
             self.db.clone(),
             &self.source_topic,
-            &self.subscriptions,
+            &state.subscriptions,
             client_receive_wrapper,
             UData(client_ptr as *mut libc::c_void),
             self.status_emitter.clone(),
         ) {
             Ok(l) => l,
             Err(err) => {
-                self.published_addr = None;
-                self.c_published_addr = None;
+                state.published_addr = None;
+                state.c_published_addr = None;
                 let _ = self.db.lock().unwrap_or_else(|e| e.into_inner()).unregist_topic(&self.source_topic);
-                return client_fail!(self, ErrorCode::Startup, &err);
+                return client_fail!(state, ErrorCode::Startup, &err);
             }
         };
-        self.listener = Some(listener);
-        self.sender = Some(Sender::new(
+        state.listener = Some(listener);
+        state.sender = Some(Sender::new(
             self.db.clone(),
             &self.source_topic,
             self.status_emitter.clone(),
         ));
-        if let Some(sender) = self.sender.as_mut() {
+        if let Some(sender) = state.sender.as_mut() {
             sender.load_prev_connects(&mut *self.db.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        self.is_run = true;
+        state.is_run = true;
         if !subscribe_inner(
             INTERNAL_CHANNEL_TOPIC,
             &self.source_topic,
             &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
-            self.is_run,
-            &mut self.listener,
-            &mut self.subscriptions,
+            state.is_run,
+            &mut state.listener,
+            &mut state.subscriptions,
         ) {
             // Catalog was registered before listener start; `stop()` is a no-op
             // when `is_run` is false, so roll back here (same as LNR_ERR_STARTUP).
@@ -478,49 +502,60 @@ impl ClientRepr {
                 &self.db,
                 &self.source_topic,
                 true,
-                &mut self.listener,
-                &mut self.subscriptions,
+                &mut state.listener,
+                &mut state.subscriptions,
             );
-            self.is_run = false;
-            self.published_addr = None;
-            self.c_published_addr = None;
-            drop(self.listener.take());
-            drop(self.sender.take());
-            return client_fail!(self, 
+            state.is_run = false;
+            *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            state.published_addr = None;
+            state.c_published_addr = None;
+            let listener = state.listener.take();
+            let sender = state.sender.take();
+            client_fail!(state, 
                 ErrorCode::Store,
                 "failed to subscribe to internal channel",
             );
+            // Join threads outside ClientRepr.state — receive path also locks it.
+            drop(guard);
+            drop(listener);
+            drop(sender);
+            return false;
+        }
+        if let (Some(l), Some(s)) = (state.listener.as_ref(), state.sender.as_ref()) {
+            *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((l.alive_flag(), s.alive_flag()));
         }
         emit_internal_event(
-            self.is_run,
+            state.is_run,
             &self.unique_name,
             &self.source_topic,
-            self.published_addr.as_deref(),
-            &mut self.address_topic,
+            state.published_addr.as_deref(),
+            &mut state.address_topic,
             &self.db,
-            self.sender.as_mut().unwrap(),
+            state.sender.as_mut().unwrap(),
             "client_connected",
             None,
         );
 
-        client_ok!(self);
+        client_ok!(state);
         true
     }
 
     /// Stop listener/sender threads and unregister from the store. Idempotent.
     /// Keeps [`Client::bound_listen_addr`]; clears [`Client::published_addr`].
-    pub fn stop(&mut self) -> bool {
+    pub fn stop(&self) -> bool {
         let (listener, sender) = {
-            let _lock = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
-            if !self.is_run {
-                client_ok!(self);
+            let mut guard = self.lock_state();
+            let state = &mut *guard;
+            if !state.is_run {
+                client_ok!(state);
                 return true;
             }
             // Drop extra catalog registrations (subscribe topics). Do not call
             // `remove_listener_routes_for_topic` or emit "unsubscribed" here —
             // crash/teardown must keep sender_listener so at-least-once offline
             // delivery still works; only explicit `unsubscribe` clears those routes.
-            let extra: Vec<String> = self
+            let extra: Vec<String> = state
                 .subscriptions
                 .values()
                 .filter(|t| t.as_str() != INTERNAL_CHANNEL_TOPIC)
@@ -531,9 +566,9 @@ impl ClientRepr {
                     &topic,
                     &self.source_topic,
                     &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
-                    self.is_run,
-                    &mut self.listener,
-                    &mut self.subscriptions,
+                    state.is_run,
+                    &mut state.listener,
+                    &mut state.subscriptions,
                 );
             }
             // Unregister before announcing disconnect so peers refresh a catalog without us.
@@ -544,18 +579,18 @@ impl ClientRepr {
                 INTERNAL_CHANNEL_TOPIC,
                 &self.source_topic,
                 &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
-                self.is_run,
-                &mut self.listener,
-                &mut self.subscriptions,
+                state.is_run,
+                &mut state.listener,
+                &mut state.subscriptions,
             );
-            if let Some(sender) = self.sender.as_mut() {
+            if let Some(sender) = state.sender.as_mut() {
                 if sender.is_alive() {
                     emit_internal_event(
-                        self.is_run,
+                        state.is_run,
                         &self.unique_name,
                         &self.source_topic,
-                        self.published_addr.as_deref(),
-                        &mut self.address_topic,
+                        state.published_addr.as_deref(),
+                        &mut state.address_topic,
                         &self.db,
                         sender,
                         "client_disconnected",
@@ -563,20 +598,21 @@ impl ClientRepr {
                     );
                 }
             }
-            self.is_run = false;
-            self.published_addr = None;
-            self.c_published_addr = None;
-            client_ok!(self);
-            (self.listener.take(), self.sender.take())
+            state.is_run = false;
+            *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            state.published_addr = None;
+            state.c_published_addr = None;
+            client_ok!(state);
+            (state.listener.take(), state.sender.take())
         };
-        // Join threads outside Client.mtx — receive path also takes that lock.
+        // Join threads outside ClientRepr.state — receive path also takes that lock.
         drop(listener);
         drop(sender);
         // Workers are joined: nothing from the stopped run can repopulate the caches after this.
         // Clear unconditionally so stale entries cannot survive a concurrent FFI run() during join.
-        let _lock = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
-        self.address_topic.clear();
-        self.last_send_index.clear();
+        let mut state = self.lock_state();
+        state.address_topic.clear();
+        state.last_send_index.clear();
         self.db
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -584,26 +620,27 @@ impl ClientRepr {
         true
     }
 
-    pub fn send_to(&mut self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
-        // Hold mtx for route + ensure + enqueue so concurrent FFI calls stay serialized
+    pub fn send_to(&self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
+        // Hold state lock for route + ensure + enqueue so concurrent FFI calls stay serialized
         // (see docs/using-the-api.md). Store is still only locked briefly in ensure_send_route.
-        let _lock = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_running() {
-            return client_fail!(self, 
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        if !state.is_running() {
+            return client_fail!(state, 
                 ErrorCode::NotRunning,
                 "you can't send_to because client not is running",
             );
         }
         if topic == self.source_topic {
-            return client_fail!(self, ErrorCode::SelfTopic, "you can't send on your own topic");
+            return client_fail!(state, ErrorCode::SelfTopic, "you can't send on your own topic");
         }
         if data.is_empty() {
-            return client_fail!(self, ErrorCode::InvalidArg,
+            return client_fail!(state, ErrorCode::InvalidArg,
                 "payload empty",
             );
         }
         if message::payload_exceeds_max_message_size(data.len()) {
-            return client_fail!(self, ErrorCode::InvalidArg,
+            return client_fail!(state, ErrorCode::InvalidArg,
                 &format!(
                     "payload too large for max_message_size (payload {}, framed body {}, max {})",
                     data.len(),
@@ -612,9 +649,9 @@ impl ClientRepr {
                 ),
             );
         }
-        apply_failed_routes(&mut self.address_topic, self.sender.as_mut());
+        apply_failed_routes(&mut state.address_topic, state.sender.as_mut());
         // Resolve routes first so round-robin can borrow the address without cloning.
-        if self
+        if state
             .address_topic
             .get(topic)
             .map(|a| a.is_empty())
@@ -623,84 +660,88 @@ impl ClientRepr {
             match resolve_send_addresses(
                 topic,
                 at_least_once_delivery,
-                &mut self.address_topic,
+                &mut state.address_topic,
                 &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
             ) {
                 ResolveAddrs::Ok(_) => {}
                 ResolveAddrs::NoAddr => {
-                    self.address_topic.remove(topic);
-                    return client_fail!(self, 
+                    state.address_topic.remove(topic);
+                    return client_fail!(state, 
                         ErrorCode::NoAddr,
                         &format!("not found addr for topic {}", topic),
                     );
                 }
                 ResolveAddrs::Store(err) => {
-                    self.address_topic.remove(topic);
-                    return client_fail!(self, ErrorCode::Store, &err);
+                    state.address_topic.remove(topic);
+                    return client_fail!(state, ErrorCode::Store, &err);
                 }
             }
         }
-        let addr_len = self.address_topic.get(topic).map(|a| a.len()).unwrap_or(0);
+        let addr_len = state.address_topic.get(topic).map(|a| a.len()).unwrap_or(0);
         if addr_len == 0 {
-            return client_fail!(self, 
+            return client_fail!(state, 
                 ErrorCode::NoAddr,
                 &format!("not found addr for topic {}", topic),
             );
         }
-        mark_related_topic(&mut self.related_topics, topic);
-        let index = if let Some(slot) = self.last_send_index.get_mut(topic) {
+        mark_related_topic(&mut state.related_topics, topic);
+        let index = if let Some(slot) = state.last_send_index.get_mut(topic) {
             let i = *slot % addr_len;
             *slot = (i + 1) % addr_len;
             i
         } else {
-            self.last_send_index.insert(topic.to_owned(), if addr_len > 1 { 1 } else { 0 });
+            state.last_send_index.insert(topic.to_owned(), if addr_len > 1 { 1 } else { 0 });
             0
         };
-        let addr = self.address_topic.get(topic).unwrap()[index].as_str();
-        let sender = self.sender.as_mut().unwrap();
+        let addr = state.address_topic.get(topic).unwrap()[index].as_str();
+        let sender = state.sender.as_mut().unwrap();
         if sender.needs_store_for_send(addr, topic) {
             let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             if !sender.ensure_send_route(&mut *db, addr, topic) {
-                return client_fail!(self, ErrorCode::Store, "ensure_send_route failed");
+                return client_fail!(state, ErrorCode::Store, "ensure_send_route failed");
             }
         }
         match sender.send_to(addr, topic, data, at_least_once_delivery) {
             EnqueueResult::Ok => {
-                client_ok!(self);
+                client_ok!(state);
                 true
             }
             EnqueueResult::Busy => {
+                let busy_addr = addr.to_owned();
+                let res = client_fail!(state, ErrorCode::Busy, "send queue full");
+                drop(guard);
                 self.status_emitter.emit_msg(
                     LNR_SENDER_BUSY,
                     topic,
-                    addr,
+                    &busy_addr,
                     StatusMsg::SendQueueFull,
                     &[],
                 );
-                client_fail!(self, ErrorCode::Busy, "send queue full")
+                res
             }
-            EnqueueResult::Fail => client_fail!(self, ErrorCode::Store, "send_to failed"),
+            EnqueueResult::Fail => client_fail!(state, ErrorCode::Store, "send_to failed"),
         }
     }
 
-    pub fn send_all(&mut self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
-        let _lock = self.mtx.lock().unwrap_or_else(|e| e.into_inner());
-        if !self.is_running() {
-            return client_fail!(self, 
+    pub fn send_all(&self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        if !state.is_running() {
+            return client_fail!(state, 
                 ErrorCode::NotRunning,
                 "you can't send_all because client not is running",
             );
         }
         if topic == self.source_topic {
-            return client_fail!(self, ErrorCode::SelfTopic, "you can't send on your own topic");
+            return client_fail!(state, ErrorCode::SelfTopic, "you can't send on your own topic");
         }
         if data.is_empty() {
-            return client_fail!(self, ErrorCode::InvalidArg,
+            return client_fail!(state, ErrorCode::InvalidArg,
                 "payload empty",
             );
         }
         if message::payload_exceeds_max_message_size(data.len()) {
-            return client_fail!(self, ErrorCode::InvalidArg,
+            return client_fail!(state, ErrorCode::InvalidArg,
                 &format!(
                     "payload too large for max_message_size (payload {}, framed body {}, max {})",
                     data.len(),
@@ -709,9 +750,9 @@ impl ClientRepr {
                 ),
             );
         }
-        apply_failed_routes(&mut self.address_topic, self.sender.as_mut());
+        apply_failed_routes(&mut state.address_topic, state.sender.as_mut());
         // Populate cache without retaining a borrow across the sender loop.
-        if !self
+        if !state
             .address_topic
             .get(topic)
             .is_some_and(|a| !a.is_empty())
@@ -719,32 +760,32 @@ impl ClientRepr {
             match resolve_send_addresses(
                 topic,
                 at_least_once_delivery,
-                &mut self.address_topic,
+                &mut state.address_topic,
                 &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
             ) {
                 ResolveAddrs::Ok(_) => {}
                 ResolveAddrs::NoAddr => {
-                    self.address_topic.remove(topic);
-                    return client_fail!(self, ErrorCode::NoAddr,
+                    state.address_topic.remove(topic);
+                    return client_fail!(state, ErrorCode::NoAddr,
                         &format!("not found addr for topic {}", topic),
                     );
                 }
                 ResolveAddrs::Store(err) => {
-                    self.address_topic.remove(topic);
-                    return client_fail!(self, ErrorCode::Store, &err);
+                    state.address_topic.remove(topic);
+                    return client_fail!(state, ErrorCode::Store, &err);
                 }
             }
         }
-        let addr_len = self.address_topic.get(topic).map(|a| a.len()).unwrap_or(0);
+        let addr_len = state.address_topic.get(topic).map(|a| a.len()).unwrap_or(0);
         if addr_len == 0 {
-            return client_fail!(self, ErrorCode::NoAddr,
+            return client_fail!(state, ErrorCode::NoAddr,
                 &format!("not found addr for topic {}", topic),
             );
         }
-        mark_related_topic(&mut self.related_topics, topic);
+        mark_related_topic(&mut state.related_topics, topic);
         // Disjoint field borrows: addresses from cache, mutable sender — no addr Vec clone.
-        let addrs = self.address_topic.get(topic).unwrap().as_slice();
-        let sender = self.sender.as_mut().unwrap();
+        let addrs = state.address_topic.get(topic).unwrap().as_slice();
+        let sender = state.sender.as_mut().unwrap();
         let warm_ok = if addrs
             .iter()
             .any(|addr| sender.needs_store_for_send(addr, topic))
@@ -764,6 +805,7 @@ impl ClientRepr {
         };
         let mut ok = true;
         let mut saw_busy = false;
+        let mut busy_addrs: Vec<String> = Vec::new();
         for (i, addr) in addrs.iter().enumerate() {
             if warm_ok.as_ref().is_some_and(|w| !w[i]) {
                 ok = false;
@@ -774,39 +816,45 @@ impl ClientRepr {
                 EnqueueResult::Busy => {
                     ok = false;
                     saw_busy = true;
-                    self.status_emitter.emit_msg(
-                        LNR_SENDER_BUSY,
-                        topic,
-                        addr,
-                        StatusMsg::SendQueueFull,
-                        &[],
-                    );
+                    busy_addrs.push(addr.clone());
                 }
                 EnqueueResult::Fail => {
                     ok = false;
                 }
             }
         }
-        if ok {
-            client_ok!(self);
+        let res = if ok {
+            client_ok!(state);
             true
         } else if saw_busy {
-            client_fail!(self, ErrorCode::Busy, "send queue full")
+            client_fail!(state, ErrorCode::Busy, "send queue full")
         } else {
-            client_fail!(self, ErrorCode::Store, "send_all failed for one or more peers")
+            client_fail!(state, ErrorCode::Store, "send_all failed for one or more peers")
+        };
+        drop(guard);
+        for addr in &busy_addrs {
+            self.status_emitter.emit_msg(
+                LNR_SENDER_BUSY,
+                topic,
+                addr,
+                StatusMsg::SendQueueFull,
+                &[],
+            );
         }
+        res
     }
 
-    pub fn subscribe(&mut self, topic: &str) -> bool {
-        let _lock = self.mtx.lock();
+    pub fn subscribe(&self, topic: &str) -> bool {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
         if topic == self.source_topic {
-            return client_fail!(self, 
+            return client_fail!(state, 
                 ErrorCode::SelfTopic,
                 "you can't subscribe on your own topic",
             );
         }
         if topic == INTERNAL_CHANNEL_TOPIC {
-            return client_fail!(self, 
+            return client_fail!(state, 
                 ErrorCode::InternalTopic,
                 "you can't subscribe on internal channel topic",
             );
@@ -815,40 +863,41 @@ impl ClientRepr {
             topic,
             &self.source_topic,
             &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
-            self.is_run,
-            &mut self.listener,
-            &mut self.subscriptions,
+            state.is_run,
+            &mut state.listener,
+            &mut state.subscriptions,
         ) {
-            return client_fail!(self, ErrorCode::Store, "subscribe failed");
+            return client_fail!(state, ErrorCode::Store, "subscribe failed");
         }
-        mark_related_topic(&mut self.related_topics, topic);
-        if self.is_run {
+        mark_related_topic(&mut state.related_topics, topic);
+        if state.is_run {
             emit_internal_event(
-                self.is_run,
+                state.is_run,
                 &self.unique_name,
                 &self.source_topic,
-                self.published_addr.as_deref(),
-                &mut self.address_topic,
+                state.published_addr.as_deref(),
+                &mut state.address_topic,
                 &self.db,
-                self.sender.as_mut().unwrap(),
+                state.sender.as_mut().unwrap(),
                 "subscribed",
                 Some(topic),
             );
         }
-        client_ok!(self);
+        client_ok!(state);
         true
     }
 
-    pub fn unsubscribe(&mut self, topic: &str) -> bool {
-        let _lock = self.mtx.lock();
+    pub fn unsubscribe(&self, topic: &str) -> bool {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
         if topic == self.source_topic {
-            return client_fail!(self, 
+            return client_fail!(state, 
                 ErrorCode::SelfTopic,
                 "you can't unsubscribe on your own topic",
             );
         }
         if topic == INTERNAL_CHANNEL_TOPIC {
-            return client_fail!(self, 
+            return client_fail!(state, 
                 ErrorCode::InternalTopic,
                 "you can't unsubscribe on internal channel topic",
             );
@@ -857,11 +906,11 @@ impl ClientRepr {
             topic,
             &self.source_topic,
             &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
-            self.is_run,
-            &mut self.listener,
-            &mut self.subscriptions,
+            state.is_run,
+            &mut state.listener,
+            &mut state.subscriptions,
         ) {
-            return client_fail!(self, ErrorCode::Store, "unsubscribe failed");
+            return client_fail!(state, ErrorCode::Store, "unsubscribe failed");
         }
         let routes_err = self
             .db
@@ -869,114 +918,119 @@ impl ClientRepr {
             .unwrap_or_else(|e| e.into_inner())
             .remove_listener_routes_for_topic(topic)
             .err();
-        if self.is_run {
+        if state.is_run {
             emit_internal_event(
-                self.is_run,
+                state.is_run,
                 &self.unique_name,
                 &self.source_topic,
-                self.published_addr.as_deref(),
-                &mut self.address_topic,
+                state.published_addr.as_deref(),
+                &mut state.address_topic,
                 &self.db,
-                self.sender.as_mut().unwrap(),
+                state.sender.as_mut().unwrap(),
                 "unsubscribed",
                 Some(topic),
             );
         }
         if let Some(err) = routes_err {
             return client_fail!(
-                self,
+                state,
                 ErrorCode::Store,
                 &format!("remove_listener_routes_for_topic: {}", err),
             );
         }
-        client_ok!(self);
+        client_ok!(state);
         true
     }
 
-    pub fn refresh_address_topic(&mut self, topic: &str) -> bool {
-        let _lock = self.mtx.lock();
+    pub fn refresh_address_topic(&self, topic: &str) -> bool {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
         match refresh_address_topic_cache(
-            &mut self.address_topic,
+            &mut state.address_topic,
             &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
             topic,
         ) {
             RefreshResult::Ok => {
-                mark_related_topic(&mut self.related_topics, topic);
-                client_ok!(self);
+                mark_related_topic(&mut state.related_topics, topic);
+                client_ok!(state);
                 true
             }
-            RefreshResult::NoAddr => client_fail!(self, 
+            RefreshResult::NoAddr => client_fail!(state, 
                 ErrorCode::NoAddr,
                 &format!("not found addr for topic {}", topic),
             ),
-            RefreshResult::Store(err) => client_fail!(self, ErrorCode::Store, &err),
+            RefreshResult::Store(err) => client_fail!(state, ErrorCode::Store, &err),
         }
     }
 
-    pub fn clear_stored_messages(&mut self) -> bool {
-        let _lock = self.mtx.lock();
-        if self.is_run {
-            return client_fail!(self, 
+    pub fn clear_stored_messages(&self) -> bool {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        if state.is_run {
+            return client_fail!(state, 
                 ErrorCode::ClearWhileRunning,
                 "you can't clear_stored_messages because client already is running",
             );
         }
         if let Err(err) = self.db.lock().unwrap_or_else(|e| e.into_inner()).clear_stored_messages() {
-            return client_fail!(self, ErrorCode::Store, &format!("{}", err));
+            return client_fail!(state, ErrorCode::Store, &format!("{}", err));
         }
-        client_ok!(self);
+        client_ok!(state);
         true
     }
-    pub fn clear_addresses_of_topic(&mut self) -> bool {
-        let _lock = self.mtx.lock();
-        if self.is_run {
-            return client_fail!(self, 
+    pub fn clear_addresses_of_topic(&self) -> bool {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        if state.is_run {
+            return client_fail!(state, 
                 ErrorCode::ClearWhileRunning,
                 "you can't clear_addresses_of_topic because client already is running",
             );
         }
         if let Err(err) = self.db.lock().unwrap_or_else(|e| e.into_inner()).clear_addresses_of_topic() {
-            return client_fail!(self, ErrorCode::Store, &format!("{}", err));
+            return client_fail!(state, ErrorCode::Store, &format!("{}", err));
         }
-        self.address_topic.clear();
-        self.last_send_index.clear();
+        state.address_topic.clear();
+        state.last_send_index.clear();
         self.db
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear_topic_cache(None);
-        client_ok!(self);
+        client_ok!(state);
         true
     }
 
     /// Topic directory from the store: `(addr, unique_name)` pairs (empty vec is success).
-    pub fn list_addresses(&mut self, topic: &str) -> Option<Vec<(String, String)>> {
-        let _lock = self.mtx.lock();
+    pub fn list_addresses(&self, topic: &str) -> Option<Vec<(String, String)>> {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
         match self.db.lock().unwrap_or_else(|e| e.into_inner()).get_topic_directory(topic) {
             Ok(rows) => {
                 let addrs: Vec<String> = rows.iter().map(|(a, _)| a.clone()).collect();
                 if addrs.is_empty() {
-                    self.address_topic.remove(topic);
+                    state.address_topic.remove(topic);
                 } else {
-                    self.address_topic.insert(topic.to_string(), addrs);
+                    state.address_topic.insert(topic.to_string(), addrs);
                 }
-                client_ok!(self);
+                client_ok!(state);
                 Some(rows)
             }
             Err(err) => {
-                client_fail!(self, ErrorCode::Store, &format!("{}", err));
+                client_fail!(state, ErrorCode::Store, &format!("{}", err));
                 None
             }
         }
     }
 
     /// Sum of offline queued message blobs for this sender identity.
-    pub fn pending_count(&mut self) -> Option<u64> {
-        let _lock = self.mtx.lock();
+    pub fn pending_count(&self) -> Option<u64> {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
         let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let listeners = match db.get_listeners_of_sender() {
             Ok(l) => l,
             Err(err) => {
-                client_fail!(self, ErrorCode::Store, &format!("{}", err));
+                client_fail!(state, ErrorCode::Store, &format!("{}", err));
                 return None;
             }
         };
@@ -990,7 +1044,7 @@ impl ClientRepr {
             let Some(ck) = (match db.find_connection_key_for_sender(&name) {
                 Ok(v) => v,
                 Err(err) => {
-                    client_fail!(self, ErrorCode::Store, &format!("{}", err));
+                    client_fail!(state, ErrorCode::Store, &format!("{}", err));
                     return None;
                 }
             }) else {
@@ -1003,20 +1057,21 @@ impl ClientRepr {
             match db.count_pending_messages(ck) {
                 Ok(n) => total = total.saturating_add(n as u64),
                 Err(err) => {
-                    client_fail!(self, ErrorCode::Store, &format!("{}", err));
+                    client_fail!(state, ErrorCode::Store, &format!("{}", err));
                     return None;
                 }
             }
         }
-        client_ok!(self);
+        client_ok!(state);
         Some(total)
     }
 
     /// App-facing subscriptions (excludes `__#internal_channel`).
     #[cfg(test)]
     pub(crate) fn list_subscriptions(&self) -> Vec<String> {
-        let _lock = self.mtx.lock();
-        self.subscriptions
+        let state = self.lock_state();
+        state
+            .subscriptions
             .values()
             .filter(|t| t.as_str() != INTERNAL_CHANNEL_TOPIC)
             .cloned()
@@ -1026,18 +1081,19 @@ impl ClientRepr {
     /// Topics this client has sent to, subscribed to, or refreshed (status peer filter).
     #[cfg(test)]
     pub(crate) fn list_related_topics(&self) -> Vec<String> {
-        let _lock = self.mtx.lock();
-        self.related_topics.iter().cloned().collect()
+        let state = self.lock_state();
+        state.related_topics.iter().cloned().collect()
     }
 
     /// Per-peer offline queue depths for this sender (`sender_listener` routes).
-    pub fn pending_by_peer(&mut self) -> Option<Vec<(String, String, String, u64)>> {
-        let _lock = self.mtx.lock();
+    pub fn pending_by_peer(&self) -> Option<Vec<(String, String, String, u64)>> {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
         let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let listeners = match db.get_listeners_of_sender() {
             Ok(l) => l,
             Err(err) => {
-                client_fail!(self, ErrorCode::Store, &format!("{}", err));
+                client_fail!(state, ErrorCode::Store, &format!("{}", err));
                 return None;
             }
         };
@@ -1054,7 +1110,7 @@ impl ClientRepr {
             let Some(ck) = (match db.find_connection_key_for_sender(&name) {
                 Ok(v) => v,
                 Err(err) => {
-                    client_fail!(self, ErrorCode::Store, &format!("{}", err));
+                    client_fail!(state, ErrorCode::Store, &format!("{}", err));
                     return None;
                 }
             }) else {
@@ -1066,20 +1122,20 @@ impl ClientRepr {
             match db.count_pending_messages(ck) {
                 Ok(n) => rows.push((addr, listener_topic, name, n as u64)),
                 Err(err) => {
-                    client_fail!(self, ErrorCode::Store, &format!("{}", err));
+                    client_fail!(state, ErrorCode::Store, &format!("{}", err));
                     return None;
                 }
             }
         }
-        client_ok!(self);
+        client_ok!(state);
         Some(rows)
     }
 
     /// Total in-memory sender queue depth (not store/offline). `0` if not running.
     #[cfg(test)]
     pub(crate) fn send_queue_depth(&self) -> u64 {
-        let _lock = self.mtx.lock();
-        match &self.sender {
+        let state = self.lock_state();
+        match &state.sender {
             Some(s) => s.send_queue_depth(),
             None => 0,
         }
@@ -1088,8 +1144,8 @@ impl ClientRepr {
     /// Per-peer in-memory sender queue depths for known routes. Empty if not running.
     #[cfg(test)]
     pub(crate) fn send_queue_depth_by_peer(&self) -> Vec<(String, u64)> {
-        let _lock = self.mtx.lock();
-        match &self.sender {
+        let state = self.lock_state();
+        match &state.sender {
             Some(s) => s.send_queue_depth_by_peer(),
             None => Vec::new(),
         }
@@ -1285,21 +1341,25 @@ extern "C" fn client_receive_wrapper(
     dsize: usize,
     udata: *mut libc::c_void,
 ) {
-    let client = udata as *mut ClientRepr;
+    let client = udata as *const ClientRepr;
     if client.is_null() {
         return;
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        let client = &*client;
         if let Ok(to_str) = CStr::from_ptr(to).to_str() {
             if to_str == INTERNAL_CHANNEL_TOPIC {
                 let slice = std::slice::from_raw_parts(data, dsize);
-                let _lock = (*client).mtx.lock().unwrap_or_else(|e| e.into_inner());
-                apply_internal_channel_event(&mut *client, slice);
+                apply_internal_channel_event(client, slice);
                 return;
             }
         }
-        if let Some(user_cb) = (*client).user_receive_cb {
-            user_cb(to, from, data, dsize, (*client).user_receive_udata.0);
+        let (user_cb, user_udata) = {
+            let cb_guard = client.receive_cb.lock().unwrap_or_else(|e| e.into_inner());
+            (cb_guard.0, cb_guard.1 .0)
+        };
+        if let Some(user_cb) = user_cb {
+            user_cb(to, from, data, dsize, user_udata);
         }
     }));
     if result.is_err() {
@@ -1307,7 +1367,7 @@ extern "C" fn client_receive_wrapper(
     }
 }
 
-fn apply_internal_channel_event(client: &mut ClientRepr, data: &[u8]) {
+fn apply_internal_channel_event(client: &ClientRepr, data: &[u8]) {
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
         return;
     };
@@ -1326,46 +1386,50 @@ fn apply_internal_channel_event(client: &mut ClientRepr, data: &[u8]) {
         .get("addr")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let related = is_related_topic(topic, &client.related_topics);
-    if !topic.is_empty() && topic != INTERNAL_CHANNEL_TOPIC {
-        let _ = refresh_address_topic_cache(
-            &mut client.address_topic,
-            &mut *client.db.lock().unwrap_or_else(|e| e.into_inner()),
-            topic,
-        );
-        // Only the unsubscribing peer's route: other subscribers keep offline delivery.
-        if event == "unsubscribed" && !peer.is_empty() {
-            let _ = client
-                .db
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove_sender_listener(topic, peer, peer_addr);
-            // Remaining subscribers are saved again on the next send to the topic.
-            if let Some(sender) = client.sender.as_mut() {
-                sender.forget_routes_of_topic(topic);
+    let pending_kind = {
+        let mut guard = client.lock_state();
+        let state = &mut *guard;
+        let related = is_related_topic(topic, &state.related_topics);
+        if !topic.is_empty() && topic != INTERNAL_CHANNEL_TOPIC {
+            let _ = refresh_address_topic_cache(
+                &mut state.address_topic,
+                &mut *client.db.lock().unwrap_or_else(|e| e.into_inner()),
+                topic,
+            );
+            // Only the unsubscribing peer's route: other subscribers keep offline delivery.
+            if event == "unsubscribed" && !peer.is_empty() {
+                let _ = client
+                    .db
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove_sender_listener(topic, peer, peer_addr);
+                // Remaining subscribers are saved again on the next send to the topic.
+                if let Some(sender) = state.sender.as_mut() {
+                    sender.forget_routes_of_topic(topic);
+                }
             }
         }
-    }
-    if matches!(event, "client_connected" | "client_disconnected") {
-        let _ = refresh_address_topic_cache(
-            &mut client.address_topic,
-            &mut *client.db.lock().unwrap_or_else(|e| e.into_inner()),
-            INTERNAL_CHANNEL_TOPIC,
-        );
-    }
-    if related {
-        let kind = match event {
-            "client_connected" => Some(LNR_PEER_CONNECTED),
-            "client_disconnected" => Some(LNR_PEER_DISCONNECTED),
-            "subscribed" => Some(LNR_PEER_SUBSCRIBED),
-            "unsubscribed" => Some(LNR_PEER_UNSUBSCRIBED),
-            _ => None,
-        };
-        if let Some(kind) = kind {
-            client
-                .status_emitter
-                .emit(kind, topic, peer, event);
+        if matches!(event, "client_connected" | "client_disconnected") {
+            let _ = refresh_address_topic_cache(
+                &mut state.address_topic,
+                &mut *client.db.lock().unwrap_or_else(|e| e.into_inner()),
+                INTERNAL_CHANNEL_TOPIC,
+            );
         }
+        if related {
+            match event {
+                "client_connected" => Some(LNR_PEER_CONNECTED),
+                "client_disconnected" => Some(LNR_PEER_DISCONNECTED),
+                "subscribed" => Some(LNR_PEER_SUBSCRIBED),
+                "unsubscribed" => Some(LNR_PEER_UNSUBSCRIBED),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(kind) = pending_kind {
+        client.status_emitter.emit(kind, topic, peer, event);
     }
 }
 
@@ -1611,7 +1675,7 @@ mod tests {
     #[test]
     fn run_maps_listener_startup_err_to_startup_code() {
         let _run_lock = client_run_test_lock();
-        let mut c = Client::new_sqlite("u_startup", "t_startup", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_startup", "t_startup", "127.0.0.1:0", ":memory:", "")
             .expect("sqlite client");
         let _force = crate::listener::test_force_listener_new_error();
         let ok = c.run(recv_noop, UData::null());
@@ -1638,7 +1702,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let topic = "t_int_sub_fail";
         let name = "u_int_sub_fail";
-        let mut c = Client::new_sqlite(name, topic, "127.0.0.1:0", &path, "")
+        let c = Client::new_sqlite(name, topic, "127.0.0.1:0", &path, "")
             .expect("sqlite client");
         {
             let _force = test_force_internal_subscribe_error();
@@ -1669,7 +1733,7 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn send_to_not_running_sets_last_error() {
-        let mut c = Client::new_sqlite("u_err", "t", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_err", "t", "127.0.0.1:0", ":memory:", "")
             .expect("sqlite client");
         assert!(!c.send_to("other", b"x", false));
         assert_eq!(c.last_error(), ErrorCode::NotRunning);
@@ -1682,7 +1746,7 @@ mod tests {
     fn send_rejects_empty_or_oversized_payload() {
         let _run_lock = client_run_test_lock();
         let _limits = crate::settings::test_limits_lock();
-        let mut c = Client::new_sqlite("u_max", "t_max", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_max", "t_max", "127.0.0.1:0", ":memory:", "")
             .expect("sqlite client");
         assert!(c.run(recv_noop, UData::null()));
         assert!(!c.send_to("other", b"", false));
@@ -1704,7 +1768,7 @@ mod tests {
     #[test]
     fn advertise_while_running_sets_already_running() {
         let _run_lock = client_run_test_lock();
-        let mut c = Client::new_sqlite("u_adv", "t_adv", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_adv", "t_adv", "127.0.0.1:0", ":memory:", "")
             .expect("sqlite client");
         assert!(c.run(recv_noop, UData::null()));
         assert!(!c.set_advertise_addr(Some("127.0.0.1:1")));
@@ -1716,7 +1780,7 @@ mod tests {
     #[test]
     fn run_idempotent_clears_last_error_to_ok() {
         let _run_lock = client_run_test_lock();
-        let mut c = Client::new_sqlite("u_idemp", "t_idemp", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_idemp", "t_idemp", "127.0.0.1:0", ":memory:", "")
             .expect("sqlite client");
         assert!(c.run(recv_noop, UData::null()));
         let _ = c.send_to("missing", b"x", false);
@@ -1736,18 +1800,18 @@ mod tests {
             std::process::id()
         );
         let _ = std::fs::remove_file(&path);
-        let mut c = Client::new_sqlite("u_stop", "t_stop", "127.0.0.1:0", &path, "")
+        let c = Client::new_sqlite("u_stop", "t_stop", "127.0.0.1:0", &path, "")
             .expect("sqlite client");
         assert!(c.set_advertise_addr(Some("127.0.0.1:0")));
         assert!(c.run(recv_noop, UData::null()));
         assert!(c.is_running());
-        let bound = c.bound_listen_addr().map(|s| s.to_string());
+        let bound = c.bound_listen_addr();
         assert!(bound.is_some());
         assert!(c.published_addr().is_some());
-        assert_eq!(c.published_addr(), bound.as_deref());
+        assert_eq!(c.published_addr(), bound);
         assert!(c.stop());
         assert!(!c.is_running());
-        assert_eq!(c.bound_listen_addr(), bound.as_deref());
+        assert_eq!(c.bound_listen_addr(), bound);
         assert!(c.published_addr().is_none());
         assert!(c.clear_stored_messages());
         assert_eq!(c.last_error(), ErrorCode::Ok);
@@ -1770,7 +1834,7 @@ mod tests {
             std::process::id()
         );
         let _ = std::fs::remove_file(&path);
-        let mut c = Client::new_sqlite("u_adv2", "t_adv2", "0.0.0.0:0", &path, "")
+        let c = Client::new_sqlite("u_adv2", "t_adv2", "0.0.0.0:0", &path, "")
             .expect("sqlite client");
         assert!(c.set_advertise_addr(Some("127.0.0.1:0")));
         assert!(c.run(recv_noop, UData::null()));
@@ -1808,7 +1872,7 @@ mod tests {
         let flag = Box::new(AtomicBool::new(false));
         let raw_flag = Box::into_raw(flag);
 
-        let mut client_a = Client::new_postgres(
+        let client_a = Client::new_postgres(
             &format!("pg_a_{}", std::process::id()),
             &topic_a,
             "127.0.0.1:0",
@@ -1821,7 +1885,7 @@ mod tests {
         ));
         assert!(client_a.bound_listen_addr().is_some());
 
-        let mut client_b = Client::new_postgres(
+        let client_b = Client::new_postgres(
             &format!("pg_b_{}", std::process::id()),
             &topic_b,
             "127.0.0.1:0",
@@ -1878,7 +1942,7 @@ mod tests {
         let flag = Box::new(AtomicBool::new(false));
         let raw_flag = Box::into_raw(flag);
 
-        let mut client_a = Client::new_sqlite(
+        let client_a = Client::new_sqlite(
             "unique_a_iso",
             topic_a,
             "127.0.0.1:0",
@@ -1905,7 +1969,7 @@ mod tests {
         std::fs::write(&catalog_path, serde_json::to_string(&catalog).unwrap()).unwrap();
 
         let catalog = std::fs::read_to_string(&catalog_path).unwrap();
-        let mut client_b = Client::new_sqlite(
+        let client_b = Client::new_sqlite(
             "unique_b_iso",
             "topic_iso_b",
             "127.0.0.1:0",
@@ -1951,7 +2015,7 @@ mod tests {
             .unwrap_or_else(|_| "redis://127.0.0.1/".to_string());
         let pid = std::process::id();
         let topic = format!("__redis_probe_{pid}");
-        let mut client = Client::new_redis(
+        let client = Client::new_redis(
             &format!("__redis_probe_{pid}"),
             &topic,
             "127.0.0.1:0",
@@ -1978,7 +2042,7 @@ mod tests {
         let db = db_path.to_str().unwrap();
         let sub_topic = format!("topic_sub_rt_{}", std::process::id());
 
-        let mut listener = Client::new_sqlite(
+        let listener = Client::new_sqlite(
             &format!("listener_{}", std::process::id()),
             &format!("topic_l_{}", std::process::id()),
             "127.0.0.1:0",
@@ -1989,7 +2053,7 @@ mod tests {
         assert!(listener.run(recv_noop, UData::null()));
         assert!(listener.subscribe(&sub_topic));
 
-        let mut sender = Client::new_sqlite(
+        let sender = Client::new_sqlite(
             &format!("sender_{}", std::process::id()),
             &format!("topic_s_{}", std::process::id()),
             "127.0.0.1:0",
@@ -2034,7 +2098,7 @@ mod tests {
         let sender_name = format!("sender_off_{pid}");
         let sender_topic = format!("topic_s_off_{pid}");
 
-        let mut listener = Client::new_sqlite(
+        let listener = Client::new_sqlite(
             &format!("listener_off_{pid}"),
             &format!("topic_l_off_{pid}"),
             "127.0.0.1:0",
@@ -2045,7 +2109,7 @@ mod tests {
         assert!(listener.run(recv_noop, UData::null()));
         assert!(listener.subscribe(&sub_topic));
 
-        let mut sender = Client::new_sqlite(&sender_name, &sender_topic, "127.0.0.1:0", db, "")
+        let sender = Client::new_sqlite(&sender_name, &sender_topic, "127.0.0.1:0", db, "")
             .expect("sender");
         assert!(sender.run(recv_noop, UData::null()));
         assert!(sender.refresh_address_topic(&sub_topic));
@@ -2091,14 +2155,14 @@ mod tests {
         let flag = Box::new(AtomicBool::new(false));
         let raw_flag = Box::into_raw(flag);
 
-        let mut listener = Client::new_sqlite(&name_l, &listener_topic, "127.0.0.1:0", db, "")
+        let listener = Client::new_sqlite(&name_l, &listener_topic, "127.0.0.1:0", db, "")
             .expect("listener");
         assert!(listener.run(
             recv_ping_flag,
             UData(raw_flag as *mut libc::c_void),
         ));
 
-        let mut sender = Client::new_sqlite(
+        let sender = Client::new_sqlite(
             &format!("re_sender_{pid}"),
             &sender_topic,
             "127.0.0.1:0",
@@ -2125,7 +2189,7 @@ mod tests {
             (*raw_flag).store(false, Ordering::SeqCst);
         }
 
-        let mut listener = Client::new_sqlite(&name_l, &listener_topic, "127.0.0.1:0", db, "")
+        let listener = Client::new_sqlite(&name_l, &listener_topic, "127.0.0.1:0", db, "")
             .expect("listener restart");
         assert!(listener.run(
             recv_ping_flag,
@@ -2166,7 +2230,7 @@ mod tests {
         let _run_lock = client_run_test_lock();
         let pid = std::process::id();
         let topic = format!("int_invalid_{pid}");
-        let mut client = Client::new_sqlite(
+        let client = Client::new_sqlite(
             &format!("int_invalid_{pid}"),
             &topic,
             "127.0.0.1:0",
@@ -2175,8 +2239,8 @@ mod tests {
         )
         .expect("client");
         assert!(client.run(recv_noop, UData::null()));
-        apply_internal_channel_event(&mut *client, b"not-json");
-        apply_internal_channel_event(&mut *client, br#"{"topic":"x"}"#);
+        apply_internal_channel_event(&client, b"not-json");
+        apply_internal_channel_event(&client, br#"{"topic":"x"}"#);
         drop(client);
     }
 
@@ -2186,7 +2250,7 @@ mod tests {
         let _run_lock = client_run_test_lock();
         let pid = std::process::id();
         let topic = format!("int_unsub_{pid}");
-        let mut client = Client::new_sqlite(
+        let client = Client::new_sqlite(
             &format!("int_unsub_{pid}"),
             &topic,
             "127.0.0.1:0",
@@ -2205,7 +2269,7 @@ mod tests {
 
         // Event with addr removes only the matching peer's unnamed row.
         apply_internal_channel_event(
-            &mut *client,
+            &client,
             br#"{"event":"unsubscribed","client":"peer1","topic":"news","addr":"127.0.0.1:1001"}"#,
         );
         let after_first = client.db.lock().unwrap().get_listeners_of_sender().unwrap();
@@ -2219,7 +2283,7 @@ mod tests {
 
         // Older peer event without addr removes named rows only and preserves unnamed rows.
         apply_internal_channel_event(
-            &mut *client,
+            &client,
             br#"{"event":"unsubscribed","client":"peer2","topic":"news"}"#,
         );
         let after_second = client.db.lock().unwrap().get_listeners_of_sender().unwrap();
@@ -2255,7 +2319,7 @@ mod tests {
         };
         let pid = std::process::id();
         let topic = format!("int_wrap_{pid}");
-        let mut client = Client::new_redis(
+        let client = Client::new_redis(
             &format!("int_wrap_{pid}"),
             &topic,
             "127.0.0.1:0",
@@ -2269,7 +2333,7 @@ mod tests {
             UData(raw_called as *mut libc::c_void),
         ));
 
-        let client_ptr = &mut *client as *mut ClientRepr as *mut libc::c_void;
+        let client_ptr = &*client as *const ClientRepr as *mut libc::c_void;
         let internal_to = std::ffi::CString::new(INTERNAL_CHANNEL_TOPIC).unwrap();
         let app_to = std::ffi::CString::new(topic.as_str()).unwrap();
         let from = std::ffi::CString::new("peer").unwrap();
@@ -2326,7 +2390,7 @@ mod tests {
         let called = Box::new(AtomicBool::new(false));
         let raw_called = Box::into_raw(called);
 
-        let mut client = Client::new_redis(
+        let client = Client::new_redis(
             &format!("int_solo_{pid}"),
             &topic,
             "127.0.0.1:0",
@@ -2369,7 +2433,7 @@ mod tests {
         let flag = Box::new(AtomicBool::new(false));
         let raw_flag = Box::into_raw(flag);
 
-        let mut client_a = Client::new_redis(
+        let client_a = Client::new_redis(
             &format!("int_peer_a_{pid}"),
             &topic_a,
             "127.0.0.1:0",
@@ -2378,7 +2442,7 @@ mod tests {
         .expect("client_a");
         assert!(client_a.run(recv_noop, UData::null()));
 
-        let mut client_b = Client::new_redis(
+        let client_b = Client::new_redis(
             &format!("int_peer_b_{pid}"),
             &topic_b,
             "127.0.0.1:0",
@@ -2457,7 +2521,7 @@ mod tests {
         let _run_lock = client_run_test_lock();
         let pid = std::process::id();
         let topic = format!("st_unrel_{pid}");
-        let mut client = Client::new_sqlite(
+        let client = Client::new_sqlite(
             &format!("st_unrel_{pid}"),
             &topic,
             "127.0.0.1:0",
@@ -2476,7 +2540,7 @@ mod tests {
         assert!(client.run(recv_noop, UData::null()));
 
         let payload = br#"{"event":"client_disconnected","client":"other","topic":"not_related_topic"}"#;
-        apply_internal_channel_event(&mut *client, payload);
+        apply_internal_channel_event(&client, payload);
         assert!(
             unsafe { (*raw).kinds.lock().unwrap().is_empty() },
             "unrelated peer events must not reach status callback"
@@ -2495,7 +2559,7 @@ mod tests {
         let pid = std::process::id();
         let topic = format!("st_rel_{pid}");
         let peer_topic = format!("st_peer_{pid}");
-        let mut client = Client::new_sqlite(
+        let client = Client::new_sqlite(
             &format!("st_rel_{pid}"),
             &topic,
             "127.0.0.1:0",
@@ -2512,12 +2576,12 @@ mod tests {
             UData(raw as *mut libc::c_void),
         );
         assert!(client.run(recv_noop, UData::null()));
-        client.related_topics.insert(peer_topic.clone());
+        client.lock_state().related_topics.insert(peer_topic.clone());
 
         let payload = format!(
             r#"{{"event":"client_disconnected","client":"peer_x","topic":"{peer_topic}"}}"#
         );
-        apply_internal_channel_event(&mut *client, payload.as_bytes());
+        apply_internal_channel_event(&client, payload.as_bytes());
         let events = unsafe { (*raw).kinds.lock().unwrap().clone() };
         assert!(
             events.iter().any(|(k, t, p)| {
@@ -2549,7 +2613,7 @@ mod tests {
         let listener_topic = format!("rl_l_{pid}");
         let sender_topic = format!("rl_s_{pid}");
 
-        let mut listener = Client::new_sqlite(
+        let listener = Client::new_sqlite(
             &format!("rl_listener_{pid}"),
             &listener_topic,
             "127.0.0.1:0",
@@ -2560,7 +2624,7 @@ mod tests {
         assert!(listener.run(recv_noop, UData::null()));
         let peer_addr = listener.bound_listen_addr().unwrap().to_string();
 
-        let mut sender = Client::new_sqlite(
+        let sender = Client::new_sqlite(
             &format!("rl_sender_{pid}"),
             &sender_topic,
             "127.0.0.1:0",
@@ -2586,10 +2650,13 @@ mod tests {
         drop(listener);
         // Keep a cached route so send still enqueues to the dead TCP peer (Drop clears the store
         // catalog; without this, send_to fails before any write/reconnect → no SENDER_ROUTE_LOST).
-        sender
-            .address_topic
-            .insert(listener_topic.clone(), vec![peer_addr.clone()]);
-        mark_related_topic(&mut sender.related_topics, &listener_topic);
+        {
+            let mut state = sender.lock_state();
+            state
+                .address_topic
+                .insert(listener_topic.clone(), vec![peer_addr.clone()]);
+            mark_related_topic(&mut state.related_topics, &listener_topic);
+        }
 
         for _ in 0..160 {
             let _ = sender.send_to(&listener_topic, b"again", false);
@@ -2637,10 +2704,10 @@ mod tests {
         let topic_b = format!("list_b_{pid}");
         let name_a = format!("list_peer_a_{pid}");
 
-        let mut a = Client::new_sqlite(&name_a, &topic_a, "127.0.0.1:0", db, "").expect("a");
+        let a = Client::new_sqlite(&name_a, &topic_a, "127.0.0.1:0", db, "").expect("a");
         assert!(a.run(recv_noop, UData::null()));
 
-        let mut b = Client::new_sqlite(
+        let b = Client::new_sqlite(
             &format!("list_peer_b_{pid}"),
             &topic_b,
             "127.0.0.1:0",
@@ -2681,7 +2748,7 @@ mod tests {
         let listener_topic = format!("pend_l_{pid}");
         let sender_topic = format!("pend_s_{pid}");
 
-        let mut listener = Client::new_sqlite(
+        let listener = Client::new_sqlite(
             &format!("pend_listener_{pid}"),
             &listener_topic,
             "127.0.0.1:0",
@@ -2692,7 +2759,7 @@ mod tests {
         assert!(listener.run(recv_noop, UData::null()));
         let peer_addr = listener.bound_listen_addr().unwrap().to_string();
 
-        let mut sender = Client::new_sqlite(
+        let sender = Client::new_sqlite(
             &format!("pend_sender_{pid}"),
             &sender_topic,
             "127.0.0.1:0",
@@ -2707,6 +2774,7 @@ mod tests {
 
         drop(listener);
         sender
+            .lock_state()
             .address_topic
             .insert(listener_topic.clone(), vec![peer_addr]);
         assert!(sender.send_to(&listener_topic, b"offline-1", true));
@@ -2751,13 +2819,13 @@ mod tests {
         let pid = std::process::id();
         let listener_topic = format!("route_l_{pid}");
 
-        let mut listener =
+        let listener =
             Client::new_sqlite(&format!("route_listener_{pid}"), &listener_topic, "127.0.0.1:0", db, "")
                 .expect("listener");
         assert!(listener.run(recv_noop, UData::null()));
         let peer_addr = listener.bound_listen_addr().unwrap().to_string();
 
-        let mut sender =
+        let sender =
             Client::new_sqlite(&format!("route_sender_{pid}"), &format!("route_s_{pid}"), "127.0.0.1:0", db, "")
                 .expect("sender");
         assert!(sender.run(recv_noop, UData::null()));
@@ -2775,7 +2843,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
 
         drop(listener);
-        sender.address_topic.remove(&listener_topic);
+        sender.lock_state().address_topic.remove(&listener_topic);
         // Catalog has no address any more: the at-least-once fallback finds the saved route.
         assert!(sender.send_to(&listener_topic, b"offline", true));
         assert!(sender.stop());
@@ -2807,7 +2875,7 @@ mod tests {
         let topic_b = format!("ls_b_{pid}");
         let sub = format!("ls_sub_{pid}");
 
-        let mut a = Client::new_sqlite(
+        let a = Client::new_sqlite(
             &format!("ls_a_{pid}"),
             &topic_a,
             "127.0.0.1:0",
@@ -2821,7 +2889,7 @@ mod tests {
         assert!(subs.contains(&sub));
         assert!(!subs.iter().any(|t| t == INTERNAL_CHANNEL_TOPIC));
 
-        let mut b = Client::new_sqlite(
+        let b = Client::new_sqlite(
             &format!("ls_b_{pid}"),
             &topic_b,
             "127.0.0.1:0",
@@ -2867,16 +2935,16 @@ mod tests {
         let topic_b = format!("busy_b_{pid}");
         let topic_s = format!("busy_s_{pid}");
 
-        let mut a = Client::new_sqlite(&format!("busy_a_{pid}"), &topic_a, "127.0.0.1:0", db, "")
+        let a = Client::new_sqlite(&format!("busy_a_{pid}"), &topic_a, "127.0.0.1:0", db, "")
             .expect("a");
-        let mut b = Client::new_sqlite(&format!("busy_b_{pid}"), &topic_b, "127.0.0.1:0", db, "")
+        let b = Client::new_sqlite(&format!("busy_b_{pid}"), &topic_b, "127.0.0.1:0", db, "")
             .expect("b");
 
         assert!(a.run(recv_noop, UData::null()));
         assert!(b.run(recv_noop, UData::null()));
         let addr_a = a.bound_listen_addr().unwrap().to_string();
         let addr_b = b.bound_listen_addr().unwrap().to_string();
-        let mut s = Client::new_sqlite(&format!("busy_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+        let s = Client::new_sqlite(&format!("busy_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
             .expect("s");
         assert!(s.run(recv_noop, UData::null()));
         assert!(s.refresh_address_topic(&topic_a));
@@ -2928,12 +2996,12 @@ mod tests {
         let db = dir.join("g.sqlite");
         let db = db.to_str().unwrap();
         let topic = format!("g_topic_{}", std::process::id());
-        let mut c = Client::new_sqlite("g_client", &topic, "127.0.0.1:0", db, "").expect("c");
+        let c = Client::new_sqlite("g_client", &topic, "127.0.0.1:0", db, "").expect("c");
         assert_eq!(c.topic(), topic.as_str());
         assert_eq!(c.bind_addr(), "127.0.0.1:0");
         assert!(c.advertise_addr().is_none());
         assert!(c.set_advertise_addr(Some("127.0.0.1:9")));
-        assert_eq!(c.advertise_addr(), Some("127.0.0.1:9"));
+        assert_eq!(c.advertise_addr().as_deref(), Some("127.0.0.1:9"));
         assert!(c.set_advertise_addr(None));
         assert!(c.advertise_addr().is_none());
         assert_eq!(c.send_queue_depth(), 0);
@@ -3028,10 +3096,10 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite("p_wd_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite("p_wd_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite("p_wd_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite("p_wd_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
@@ -3069,9 +3137,9 @@ mod tests {
         drop(rx);
 
         // Second pair on the same SQLite store must deliver every accepted message.
-        let mut rx2 = Client::new_sqlite("p_wd_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite("p_wd_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
-        let mut tx2 = Client::new_sqlite("p_wd_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx2");
+        let tx2 = Client::new_sqlite("p_wd_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx2");
         assert!(tx2.run(recv_noop, UData::null()));
         assert!(tx2.refresh_address_topic(rx_topic));
 
@@ -3109,10 +3177,10 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db, "").expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(&rx_topic));
@@ -3225,11 +3293,11 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db, "").expect("rx");
         rx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db, "").expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(&rx_topic));
         assert!(tx.send_to(&rx_topic, b"warmup", true));
@@ -3266,9 +3334,9 @@ mod tests {
         drop(tx);
         drop(rx);
 
-        let mut rx2 = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db, "").expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
-        let mut tx2 = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db, "").expect("tx2");
+        let tx2 = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db, "").expect("tx2");
         assert!(tx2.run(recv_noop, UData::null()));
         assert!(tx2.refresh_address_topic(&rx_topic));
 
@@ -3316,11 +3384,11 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
         rx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
         assert!(tx.send_to(rx_topic, b"warmup", true));
@@ -3353,9 +3421,9 @@ mod tests {
         drop(tx);
         drop(rx);
 
-        let mut rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
-        let mut tx2 = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx2");
+        let tx2 = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx2");
         assert!(tx2.run(recv_noop, UData::null()));
         assert!(tx2.refresh_address_topic(rx_topic));
 
@@ -3391,10 +3459,10 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
@@ -3439,9 +3507,9 @@ mod tests {
         );
         drop(st);
 
-        let mut rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
-        let mut tx2 = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx2");
+        let tx2 = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx2");
         assert!(tx2.run(recv_noop, UData::null()));
         assert!(tx2.refresh_address_topic(rx_topic));
 
@@ -3478,10 +3546,10 @@ mod tests {
         let statuses_ptr =
             (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
@@ -3505,7 +3573,7 @@ mod tests {
         rx.stop();
         drop(rx);
 
-        let mut rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
 
         // Internal channel event must be accepted by start_session and processed by
@@ -3594,7 +3662,7 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
         // Poison receiver's db before any sender connects.
@@ -3608,7 +3676,7 @@ mod tests {
         assert!(rx.db.is_poisoned());
 
         // Fresh sender establishes a brand-new session to receiver with poisoned db.
-        let mut tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
 
@@ -3648,10 +3716,10 @@ mod tests {
         let statuses_ptr =
             (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
@@ -3661,22 +3729,22 @@ mod tests {
         }));
         statuses.lock().unwrap().clear();
 
-        // Poison tx.mtx so client_receive_wrapper must recover via into_inner().
-        let mtx = &tx.mtx;
+        // Poison tx.state so client_receive_wrapper must recover via into_inner().
+        let state = &tx.state;
         let res = std::thread::scope(|s| {
             s.spawn(|| {
-                let _lock = mtx.lock().unwrap();
-                panic!("injected panic under client.mtx");
+                let _lock = state.lock().unwrap();
+                panic!("injected panic under client.state");
             })
             .join()
         });
         assert!(res.is_err());
-        assert!(tx.mtx.is_poisoned());
+        assert!(tx.state.is_poisoned());
 
         rx.stop();
         drop(rx);
 
-        let mut rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
 
         assert!(
@@ -3711,10 +3779,10 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
         assert!(tx.send_to(rx_topic, b"before", true));
@@ -3736,7 +3804,7 @@ mod tests {
         assert!(!rx.is_running());
         drop(rx);
 
-        let mut rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
         assert!(tx.refresh_address_topic(rx_topic));
         assert!(tx.send_to(rx_topic, b"after_recreate", true));
@@ -3766,10 +3834,10 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite("p_rerun_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite("p_rerun_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite("p_rerun_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite("p_rerun_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
         assert!(tx.send_to(rx_topic, b"before", true));
@@ -3823,24 +3891,24 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite("p_mtx_stop_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite("p_mtx_stop_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let mut tx = Client::new_sqlite("p_mtx_stop_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite("p_mtx_stop_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
 
-        // Poison `rx.mtx`.
+        // Poison `rx.state`.
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _lock = rx.mtx.lock().unwrap();
-            panic!("injected panic under client.mtx");
+            let _lock = rx.state.lock().unwrap();
+            panic!("injected panic under client.state");
         }));
         assert!(res.is_err());
-        assert!(rx.mtx.is_poisoned());
+        assert!(rx.state.is_poisoned());
 
-        assert!(rx.stop(), "stop must succeed on poisoned client.mtx");
+        assert!(rx.stop(), "stop must succeed on poisoned client.state");
         assert!(!rx.is_running());
-        assert!(rx.mtx.is_poisoned());
+        assert!(rx.state.is_poisoned());
 
         assert!(
             rx.run(collect_msgs_cb, UData(delivered_ptr)),
@@ -3874,11 +3942,11 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let mut rx = Client::new_sqlite("rx_unsub_c", "rx_unsub_t", "127.0.0.1:0", db_str, "").expect("rx");
+        let rx = Client::new_sqlite("rx_unsub_c", "rx_unsub_t", "127.0.0.1:0", db_str, "").expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
         assert!(rx.subscribe(sub_topic));
 
-        let mut tx = Client::new_sqlite("tx_unsub_c", "tx_unsub_t", "127.0.0.1:0", db_str, "").expect("tx");
+        let tx = Client::new_sqlite("tx_unsub_c", "tx_unsub_t", "127.0.0.1:0", db_str, "").expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.send_to(sub_topic, b"before_unsub", true));
         assert!(
@@ -3927,10 +3995,10 @@ mod tests {
         let db = dir.join("shared.sqlite");
         let db_str = db.to_str().unwrap();
 
-        let mut rx = Client::new_sqlite("rx_race_c", "rx_race_t", "127.0.0.1:0", db_str, "").expect("rx");
+        let rx = Client::new_sqlite("rx_race_c", "rx_race_t", "127.0.0.1:0", db_str, "").expect("rx");
         assert!(rx.run(recv_noop, UData::null()));
 
-        let mut tx = Client::new_sqlite("tx_race_c", "tx_race_t", "127.0.0.1:0", db_str, "").expect("tx");
+        let tx = Client::new_sqlite("tx_race_c", "tx_race_t", "127.0.0.1:0", db_str, "").expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
 
         for round in 0..200 {
@@ -3942,11 +4010,14 @@ mod tests {
             }
             // Stop immediately without waiting for internal-channel events to drain.
             assert!(tx.stop());
-            assert!(
-                tx.address_topic.is_empty(),
-                "round {round}: address_topic repopulated during stop(): {:?}",
-                tx.address_topic
-            );
+            {
+                let state = tx.lock_state();
+                assert!(
+                    state.address_topic.is_empty(),
+                    "round {round}: address_topic repopulated during stop(): {:?}",
+                    state.address_topic
+                );
+            }
             assert!(rx.unsubscribe(&sub_topic));
             assert!(tx.run(recv_noop, UData::null()));
             assert!(
@@ -3959,5 +4030,335 @@ mod tests {
         drop(tx);
         drop(rx);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn client_interior_mutability_supports_concurrent_shared_calls() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Client>();
+        assert_send_sync::<ClientRepr>();
+
+        let _run_lock = client_run_test_lock();
+        let dir = panic_test_dir("shared_ref_concurrency");
+        let db = dir.join("shared.sqlite");
+        let db_str = db.to_str().unwrap();
+
+        let rx = Client::new_sqlite("rx_sync_c", "rx_sync_t", "127.0.0.1:0", db_str, "").expect("rx");
+        let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        extern "C" fn count_cb(
+            _to: *const i8,
+            _from: *const i8,
+            _data: *const u8,
+            _dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let cnt = unsafe { &*(udata as *const std::sync::atomic::AtomicUsize) };
+            cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let cnt_ptr = Arc::as_ptr(&received) as *mut libc::c_void;
+        assert!(rx.run(count_cb, UData(cnt_ptr)));
+
+        let tx = Client::new_sqlite("tx_sync_c", "tx_sync_t", "127.0.0.1:0", db_str, "").expect("tx");
+        assert!(tx.run(recv_noop, UData::null()));
+
+        // Exercise shared &Client across multiple threads concurrently.
+        let tx_ref: &Client = &tx;
+        std::thread::scope(|s| {
+            for worker in 0..4 {
+                s.spawn(move || {
+                    for i in 0..25 {
+                        let payload = format!("w{worker}_{i}");
+                        assert!(tx_ref.send_to("rx_sync_t", payload.as_bytes(), true));
+                        assert!(tx_ref.is_running());
+                        let _ = tx_ref.published_addr();
+                        let _ = tx_ref.last_error();
+                    }
+                });
+            }
+            s.spawn(move || {
+                for _ in 0..20 {
+                    let rows = tx_ref.list_addresses("rx_sync_t").expect("list_addresses");
+                    assert!(!rows.is_empty());
+                }
+            });
+        });
+
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                received.load(std::sync::atomic::Ordering::Relaxed) >= 100
+            }),
+            "expected 100 delivered messages under concurrent &Client calls, got {}",
+            received.load(std::sync::atomic::Ordering::Relaxed)
+        );
+
+        assert!(tx.stop());
+        assert!(rx.stop());
+        drop(tx);
+        drop(rx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn status_callback_can_call_client_getters_without_deadlock() {
+        struct Ctx {
+            client: *const ClientRepr,
+            hits: std::sync::atomic::AtomicUsize,
+            saw_running: std::sync::atomic::AtomicBool,
+        }
+        unsafe impl Sync for Ctx {}
+
+        extern "C" fn cb(
+            kind: i32,
+            _topic: *const libc::c_char,
+            _peer: *const libc::c_char,
+            _detail: *const libc::c_char,
+            udata: *mut libc::c_void,
+        ) {
+            if kind != LNR_PEER_SUBSCRIBED && kind != LNR_PEER_UNSUBSCRIBED {
+                return;
+            }
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            let client = unsafe { &*ctx.client };
+            if client.is_running() {
+                ctx.saw_running
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = client.last_error();
+            let _ = client.last_error_message();
+            let _ = client.published_addr();
+            let _ = client.bound_listen_addr();
+            ctx.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "liner_status_cb_getters_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.sqlite");
+        let db_str = db.to_str().unwrap();
+
+        let rx = Client::new_sqlite("st_rx_c", "st_rx_t", "127.0.0.1:0", db_str, "").expect("rx");
+        let tx = Client::new_sqlite("st_tx_c", "st_tx_t", "127.0.0.1:0", db_str, "").expect("tx");
+        let ctx = Box::new(Ctx {
+            client: &*tx as *const ClientRepr,
+            hits: std::sync::atomic::AtomicUsize::new(0),
+            saw_running: std::sync::atomic::AtomicBool::new(false),
+        });
+        tx.set_status_cb(Some(cb), UData((&*ctx as *const Ctx) as *mut libc::c_void));
+
+        extern "C" fn noop_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            _udata: *mut libc::c_void,
+        ) {
+        }
+
+        assert!(rx.run(noop_cb, UData::null()));
+        assert!(tx.run(noop_cb, UData::null()));
+
+        let topic = "status_cb_getters_topic";
+        assert!(tx.subscribe(topic));
+        assert!(rx.subscribe(topic));
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                ctx.hits.load(std::sync::atomic::Ordering::SeqCst) >= 1
+            }),
+            "expected LNR_PEER_SUBSCRIBED status callback without deadlock"
+        );
+        assert!(rx.unsubscribe(topic));
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || {
+                ctx.hits.load(std::sync::atomic::Ordering::SeqCst) >= 2
+            }),
+            "expected LNR_PEER_UNSUBSCRIBED status callback without deadlock"
+        );
+        assert!(ctx.saw_running.load(std::sync::atomic::Ordering::SeqCst));
+
+        assert!(tx.stop());
+        assert!(rx.stop());
+        tx.set_status_cb(None, UData::null());
+        drop(tx);
+        drop(rx);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn is_running_does_not_block_while_state_lock_is_held() {
+        let dir = std::env::temp_dir().join(format!(
+            "liner_is_running_nonblock_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("test.sqlite");
+        let db_str = db.to_str().unwrap();
+
+        extern "C" fn noop_cb(
+            _to: *const libc::c_char,
+            _from: *const libc::c_char,
+            _data: *const u8,
+            _dsize: usize,
+            _udata: *mut libc::c_void,
+        ) {
+        }
+
+        let client =
+            Client::new_sqlite("nonblock_c", "nonblock_t", "127.0.0.1:0", db_str, "").expect("c");
+        assert!(!client.is_running());
+        assert!(client.run(noop_cb, UData::null()));
+        assert!(client.is_running());
+
+        let guard = client.lock_state();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let res = std::thread::scope(|s| {
+            s.spawn(|| {
+                let running = client.is_running();
+                let _ = done_tx.send(running);
+            });
+            let res = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(guard);
+            res
+        });
+        assert_eq!(
+            res,
+            Ok(true),
+            "is_running() must not block while state mutex is held"
+        );
+
+        assert!(client.stop());
+        assert!(!client.is_running());
+        drop(client);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    fn assert_busy_status_cb_getters_without_deadlock(via_send_all: bool) {
+        struct Ctx {
+            client: *const ClientRepr,
+            hits: std::sync::atomic::AtomicUsize,
+            saw_running: std::sync::atomic::AtomicBool,
+        }
+        unsafe impl Sync for Ctx {}
+
+        extern "C" fn cb(
+            kind: i32,
+            _topic: *const libc::c_char,
+            _peer: *const libc::c_char,
+            _detail: *const libc::c_char,
+            udata: *mut libc::c_void,
+        ) {
+            if kind != LNR_SENDER_BUSY {
+                return;
+            }
+            let ctx = unsafe { &*(udata as *const Ctx) };
+            let client = unsafe { &*ctx.client };
+            if client.is_running() {
+                ctx.saw_running
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = client.last_error();
+            let _ = client.last_error_message();
+            let _ = client.send_queue_depth();
+            ctx.hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        let _run_lock = client_run_test_lock();
+        let _limits = crate::settings::test_limits_lock();
+        let prev = crate::settings::max_send_queue();
+        struct RestoreQueue(usize);
+        impl Drop for RestoreQueue {
+            fn drop(&mut self) {
+                let _ = crate::settings::set_max_send_queue(self.0);
+            }
+        }
+        let _restore = RestoreQueue(prev);
+
+        let pid = std::process::id();
+        let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("liner_busy_cb_getters_{pid}_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("shared.sqlite");
+        let db = db.to_str().unwrap();
+        let topic_a = format!("pbusy_a_{pid}_{nanos}");
+        let topic_s = format!("pbusy_s_{pid}_{nanos}");
+
+        let a = Client::new_sqlite(&format!("pbusy_a_{pid}"), &topic_a, "127.0.0.1:0", db, "")
+            .expect("a");
+        assert!(a.run(recv_noop, UData::null()));
+        let addr_a = a.bound_listen_addr().unwrap();
+
+        let s = Client::new_sqlite(&format!("pbusy_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+            .expect("s");
+        let ctx = Box::new(Ctx {
+            client: &*s as *const ClientRepr,
+            hits: std::sync::atomic::AtomicUsize::new(0),
+            saw_running: std::sync::atomic::AtomicBool::new(false),
+        });
+        s.set_status_cb(Some(cb), UData((&*ctx as *const Ctx) as *mut libc::c_void));
+        assert!(s.run(recv_noop, UData::null()));
+        assert!(s.refresh_address_topic(&topic_a));
+
+        // Warm up the route while A is alive so no `client_connected` frame is queued
+        // when we cap the queue at 1.
+        assert!(s.send_to(&topic_a, b"warm_a", false));
+        assert!(wait_for_cond(Duration::from_secs(3), || {
+            s.send_queue_depth() == 0
+        }));
+
+        let _pause_write = crate::sender::test_pause_write_stream_addrs(&[&addr_a]);
+        assert!(crate::settings::set_max_send_queue(1));
+
+        assert!(s.send_to(&topic_a, b"q1", false), "first enqueue to A");
+        if !via_send_all {
+            assert!(
+                !s.send_to(&topic_a, b"q2", false),
+                "second to A should be busy"
+            );
+            assert_eq!(s.last_error(), ErrorCode::Busy);
+        } else {
+            let _ = s.send_all(&topic_a, b"q2", false);
+        }
+        assert_eq!(
+            ctx.hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "LNR_SENDER_BUSY must reach the status callback (via_send_all={via_send_all})"
+        );
+        assert!(
+            ctx.saw_running.load(std::sync::atomic::Ordering::SeqCst),
+            "is_running() from the Busy callback (via_send_all={via_send_all})"
+        );
+
+        drop(_pause_write);
+        s.set_status_cb(None, UData::null());
+        drop(s);
+        drop(a);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn status_callback_busy_send_to_can_call_client_getters_without_deadlock() {
+        assert_busy_status_cb_getters_without_deadlock(false);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn status_callback_busy_send_all_can_call_client_getters_without_deadlock() {
+        assert_busy_status_cb_getters_without_deadlock(true);
     }
 }

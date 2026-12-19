@@ -201,7 +201,7 @@ After a successful **`run`**, on **`Liner`** you can call:
 - **`bound_listen_addr()`** → `Option<String>` — real bind address if you used port **`0`** (for catalog export).
 - **`unique_name()`** → `String` — value peers must put in JSON **`client_name`**.
 
-The same accessors exist on **`Client`** (`bound_listen_addr` / `unique_name` return `Option<&str>` / `&str`).
+The same accessors exist on **`Client`** (`bound_listen_addr` / `unique_name` return `Option<String>` / `&str`).
 
 ### C (`include/liner.h`)
 

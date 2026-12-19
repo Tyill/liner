@@ -37,9 +37,13 @@ Use this sequence for a normal integration:
 
 ## Threading
 
-- A single Rust **`Client`** / **`Liner`** or C **`lnr_hClient`** is **not** intended for concurrent calls from multiple user threads without external synchronization. The internal **`Mutex`** in `Client` serializes the user thread with the background `__#internal_channel` receive path; you must also avoid calling back into the same client from inside a receive or status callback if that path already holds the client lock.
+- **`Client`** (`Send + Sync`) uses interior mutability (`&self` methods serialized by an internal state mutex), so concurrent calls from multiple threads (including FFI calls on **`lnr_hClient`**) do not cause Rust aliasing UB or data races.
+  - **`is_running()`** / `lnr_is_running()` reads a lock-independent liveness snapshot and does not block on active store calls. Other getters (`last_error*`, `*_addr`) synchronize with the internal state mutex and may wait for an in-flight call on another thread.
+  - **`last_error`** and **`*_c_str`** pointers are shared per client handle: a concurrent call from another thread can overwrite `last_error` or invalidate a previously returned C string pointer.
+  - User **`receive_cb`** and **`status_cb`** callbacks are invoked **without** holding the client state mutex, so calling client getters or `send_to` from a callback does not deadlock. However, `status_cb` has no re-entrancy guard: calling `send_to` / `send_all` to the same full peer from an `LNR_SENDER_BUSY` callback will recursively re-enter `status_cb` until stack overflow.
+  - Do **not** call `lnr_delete_client` concurrently with any other call on the same handle (including an in-progress `lnr_stop` on another thread).
+- The convenience Rust wrapper **`Liner`** still takes `&mut self` and is single-threaded.
 - After **`run`**, the **listener** and **sender** tasks share the client’s store handle (`Arc<Mutex<dyn Store>>`). They do **not** open a second independent store connection at startup.
-- **C / Python / C++ / other FFI:** treat a given **`lnr_hClient`** as **single-threaded** unless you add your own synchronization around the binding.
 
 ---
 

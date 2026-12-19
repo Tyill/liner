@@ -191,7 +191,7 @@ assert!(c.run(Box::new(|_to, _from, _data| { /* … */ })));
 - **`bound_listen_addr()`** → `Option<String>` — реальный адрес привязки, если использовали порт **`0`** (для экспорта в каталог).
 - **`unique_name()`** → `String` — значение, которое пиры должны указать в JSON в поле **`client_name`**.
 
-Те же аксессоры есть у **`Client`** (`bound_listen_addr` / `unique_name` возвращают `Option<&str>` / `&str`).
+Те же аксессоры есть у **`Client`** (`bound_listen_addr` / `unique_name` возвращают `Option<String>` / `&str`).
 
 ### C (`include/liner.h`)
 

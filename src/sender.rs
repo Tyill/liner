@@ -395,6 +395,10 @@ impl Sender {
         self.is_alive.load(Ordering::Acquire)
     }
 
+    pub fn alive_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.is_alive)
+    }
+
     /// Enqueue message. Caller must have warm route (`ensure_send_route` or prior sends).
     pub fn send_to(
         &mut self,

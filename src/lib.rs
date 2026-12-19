@@ -452,16 +452,16 @@ impl Liner {
     /// After a successful [`Liner::run`], the resolved bind address (e.g. when `localhost` used port `0`).
     /// Kept after [`Liner::stop`].
     pub fn bound_listen_addr(&self) -> Option<String> {
-        unsafe { (*self.hclient).bound_listen_addr().map(|s| s.to_string()) }
+        unsafe { (*self.hclient).bound_listen_addr() }
     }
 
     /// Catalog address while registered; `None` after stop.
     pub fn published_addr(&self) -> Option<String> {
-        unsafe { (*self.hclient).published_addr().map(|s| s.to_string()) }
+        unsafe { (*self.hclient).published_addr() }
     }
 
     pub fn advertise_addr(&self) -> Option<String> {
-        unsafe { (*self.hclient).advertise_addr().map(|s| s.to_string()) }
+        unsafe { (*self.hclient).advertise_addr() }
     }
 }
 
