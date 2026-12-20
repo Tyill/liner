@@ -38,6 +38,7 @@ On the **listener**, when reading from the wire (`read_conn`):
 
 - The listener keeps a replay cursor per **slot** (one slot per `connection_key`, shared by all its TCPs): the highest number accepted from any of them. When a new TCP is bound to the slot, the cursor is raised to the stored ack (**`get_last_mess_number_for_listener`**, read from the store every time), so a restarted listener starts from the right baseline and a fast reconnect does not redeliver what was accepted but not yet flushed (the ack lags up to ~1 s).
 - An incoming message is **accepted** only if **`mess.number_mess > cursor`**. Otherwise it is **discarded** (freed without invoking the receive callback). Internal subscribe/unsubscribe events bypass the filter.
+- If a frame is **dropped** by the listener (e.g. wire or decompressed size exceeds `max_message_size`, or decode fails), the listener still advances the cursor and acknowledges its `number_mess` (logging and emitting `LNR_LISTENER_STORE_ERROR`) so an undeliverable at-least-once frame is not replayed forever and is not delivered again.
 
 Therefore **retries or duplicates with the same or an older number cannot be delivered to the application twice**, including a resend on a new TCP racing the tail of the old one. New work only appears when the sender uses a **strictly larger** `number_mess`. A best-effort (non at-least-once) message left in the old TCP's tail is dropped if the new TCP already delivered a larger number.
 

@@ -104,7 +104,7 @@ These affect syscall batching, not the logical max message size.
 ## Short sizing checklist
 
 1. **Per application payload:** size ≤ compression threshold (1 MiB default) → no zstd attempt; **above threshold** → zstd may run (CPU cost; smaller wire if data is compressible).
-2. **Per framed TCP message:** declared length must be **≤ runtime `max_message_size`** (1 GiB default) or the connection is aborted for that read path.
+2. **Per framed TCP message:** both the wire frame length and the decompressed payload size (decode path) are checked against runtime **`max_message_size`** (1 GiB default). An oversized frame is drained and dropped without closing TCP (logged and reported via `LNR_LISTENER_STORE_ERROR`, with the peer cursor advanced so at-least-once delivery does not replay it forever). Always configure the listener's `max_message_size` to be **at least as large as** the sender's `max_message_size`.
 3. **RAM:** plan for **peak concurrent messages × mempool footprint** per active connection (listener and sender each use mempools for their worklists). Add headroom for **fragmentation** (the allocator may keep extra chunks when the 20% rule blocks merging).
 4. **Disk / Redis memory:** **at-least-once** offline queues store **encoded** message blobs; size ≈ wire size (compressed if compression was used). Use **`lnr_pending_count`** / **`lnr_pending_by_peer`** for offline depth.
 5. **DoS / untrusted peers:** lower **`lnr_set_max_message_size`** before `run` if the default 1 GiB cap is too high. Cap in-memory send queues with **`lnr_set_max_send_queue`** when producers can outrun drains.

@@ -15,63 +15,54 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::ffi::CStr;
 use mio::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::collections::{HashMap, HashSet};
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+static LIVE_CLIENTS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+fn live_clients() -> &'static Mutex<HashSet<u64>> {
+    LIVE_CLIENTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
 
 const TLS_LAST_ERROR_CAP: usize = 64;
 
 thread_local! {
-    static TLS_LAST_ERROR: std::cell::RefCell<Vec<(u64, ErrorCode, String)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    static TLS_LAST_ERROR: std::cell::RefCell<HashMap<u64, (ErrorCode, String)>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 fn tls_set_last_error(client_id: u64, code: ErrorCode, msg: &str) {
     TLS_LAST_ERROR.with(|cell| {
         let mut map = cell.borrow_mut();
-        if let Some(pos) = map.iter().position(|(id, _, _)| *id == client_id) {
-            let mut entry = map.remove(pos);
-            entry.1 = code;
-            if msg.is_empty() {
-                entry.2.clear();
-            } else {
-                entry.2.clear();
-                entry.2.push_str(msg);
+        if !map.contains_key(&client_id) && map.len() >= TLS_LAST_ERROR_CAP {
+            let live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|id, _| live.contains(id));
+        }
+        match map.get_mut(&client_id) {
+            Some(entry) => {
+                entry.0 = code;
+                entry.1.clear();
+                entry.1.push_str(msg);
             }
-            map.push(entry);
-        } else {
-            if map.len() >= TLS_LAST_ERROR_CAP {
-                map.remove(0);
+            None => {
+                map.insert(client_id, (code, msg.to_string()));
             }
-            map.push((client_id, code, msg.to_string()));
         }
     });
 }
 
 fn tls_get_last_error_code(client_id: u64) -> Option<ErrorCode> {
-    TLS_LAST_ERROR.with(|cell| {
-        cell.borrow()
-            .iter()
-            .rev()
-            .find(|(id, _, _)| *id == client_id)
-            .map(|(_, code, _)| *code)
-    })
+    TLS_LAST_ERROR.with(|cell| cell.borrow().get(&client_id).map(|(code, _)| *code))
 }
 
 fn tls_get_last_error_msg(client_id: u64) -> Option<String> {
-    TLS_LAST_ERROR.with(|cell| {
-        cell.borrow()
-            .iter()
-            .rev()
-            .find(|(id, _, _)| *id == client_id)
-            .map(|(_, _, msg)| msg.clone())
-    })
+    TLS_LAST_ERROR.with(|cell| cell.borrow().get(&client_id).map(|(_, msg)| msg.clone()))
 }
 
 fn tls_remove_last_error(client_id: u64) {
     TLS_LAST_ERROR.with(|cell| {
-        cell.borrow_mut().retain(|(id, _, _)| *id != client_id);
+        cell.borrow_mut().remove(&client_id);
     });
 }
 
@@ -95,8 +86,6 @@ struct ClientState {
     bound_listen_addr: Option<String>,
     /// Address written to the store while registered; cleared on `stop`.
     published_addr: Option<String>,
-    last_error: ErrorCode,
-    last_error_msg: String,
 }
 
 impl ClientState {
@@ -174,6 +163,10 @@ fn client_fields(
     db: Arc<Mutex<dyn Store>>,
 ) -> Client {
     let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+    live_clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(client_id);
     Client {
         inner: Box::new(ClientRepr {
             client_id,
@@ -195,8 +188,6 @@ fn client_fields(
                 subscriptions: HashMap::new(),
                 bound_listen_addr: None,
                 published_addr: None,
-                last_error: ErrorCode::Ok,
-                last_error_msg: String::new(),
             }),
             lifecycle_cvar: Condvar::new(),
             liveness: Mutex::new(None),
@@ -206,21 +197,11 @@ fn client_fields(
     }
 }
 
-fn set_ok(client_id: u64, last_error: &mut ErrorCode, last_error_msg: &mut String) {
-    *last_error = ErrorCode::Ok;
-    last_error_msg.clear();
+fn set_ok(client_id: u64) {
     tls_set_last_error(client_id, ErrorCode::Ok, "");
 }
 
-fn set_fail(
-    client_id: u64,
-    last_error: &mut ErrorCode,
-    last_error_msg: &mut String,
-    code: ErrorCode,
-    msg: &str,
-) -> bool {
-    *last_error = code;
-    *last_error_msg = msg.to_string();
+fn set_fail(client_id: u64, code: ErrorCode, msg: &str) -> bool {
     tls_set_last_error(client_id, code, msg);
     print_error!(msg);
     false
@@ -228,23 +209,13 @@ fn set_fail(
 
 macro_rules! client_ok {
     ($self:expr) => {
-        set_ok(
-            $self.client_id,
-            &mut $self.last_error,
-            &mut $self.last_error_msg,
-        )
+        set_ok($self.client_id)
     };
 }
 
 macro_rules! client_fail {
     ($self:expr, $code:expr, $msg:expr $(,)?) => {
-        set_fail(
-            $self.client_id,
-            &mut $self.last_error,
-            &mut $self.last_error_msg,
-            $code,
-            $msg,
-        )
+        set_fail($self.client_id, $code, $msg)
     };
 }
 
@@ -366,26 +337,23 @@ impl ClientRepr {
     }
 
     pub fn last_error(&self) -> ErrorCode {
-        if let Some(code) = tls_get_last_error_code(self.client_id) {
-            return code;
-        }
-        self.lock_state().last_error
+        tls_get_last_error_code(self.client_id).unwrap_or(ErrorCode::Ok)
     }
 
     /// Bare detail string for the last sync failure (empty when OK).
     pub fn last_error_message(&self) -> String {
-        if let Some(msg) = tls_get_last_error_msg(self.client_id) {
-            return msg;
-        }
-        self.lock_state().last_error_msg.clone()
+        tls_get_last_error_msg(self.client_id).unwrap_or_default()
     }
 
     /// Record an internal error caught at the FFI boundary without re-logging.
     pub(crate) fn set_panic_error(&self, msg: &str) {
-        let mut state = self.lock_state();
-        state.last_error = ErrorCode::Internal;
-        state.last_error_msg = msg.to_string();
         tls_set_last_error(self.client_id, ErrorCode::Internal, msg);
+    }
+
+    /// Record an invalid-argument error at the C FFI boundary before entering `ClientRepr`.
+    pub(crate) fn set_ffi_invalid_arg(&self, msg: &str) {
+        tls_set_last_error(self.client_id, ErrorCode::InvalidArg, msg);
+        print_error!(msg);
     }
 
     pub fn unique_name(&self) -> &str {
@@ -517,12 +485,27 @@ impl ClientRepr {
         state.published_addr = Some(published.clone());
 
         // Register only after bind so port-0 peers never see `host:0`.
+        let mut registered_extra: Vec<String> = Vec::new();
         {
             let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
             db.set_source_localhost(&published);
             if let Err(err) = db.regist_topic(&self.source_topic) {
                 state.published_addr = None;
                 return client_fail!(state, ErrorCode::Store, &format!("{}", err));
+            }
+            for topic in state.subscriptions.values() {
+                if topic.as_str() == INTERNAL_CHANNEL_TOPIC {
+                    continue;
+                }
+                if let Err(err) = db.regist_topic(topic) {
+                    let _ = db.unregist_topic(&self.source_topic);
+                    for prev in &registered_extra {
+                        let _ = db.unregist_topic(prev);
+                    }
+                    state.published_addr = None;
+                    return client_fail!(state, ErrorCode::Store, &format!("{}", err));
+                }
+                registered_extra.push(topic.clone());
             }
         }
         {
@@ -541,7 +524,11 @@ impl ClientRepr {
             Ok(l) => l,
             Err(err) => {
                 state.published_addr = None;
-                let _ = self.db.lock().unwrap_or_else(|e| e.into_inner()).unregist_topic(&self.source_topic);
+                let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = db.unregist_topic(&self.source_topic);
+                for prev in &registered_extra {
+                    let _ = db.unregist_topic(prev);
+                }
                 return client_fail!(state, ErrorCode::Startup, &err);
             }
         };
@@ -695,6 +682,9 @@ impl ClientRepr {
         // (see docs/using-the-api.md). Store is still only locked briefly in ensure_send_route.
         let mut guard = self.lock_state();
         let state = &mut *guard;
+        if topic.is_empty() {
+            return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
+        }
         if !state.is_running() {
             return client_fail!(state, 
                 ErrorCode::NotRunning,
@@ -789,6 +779,11 @@ impl ClientRepr {
                 );
                 res
             }
+            EnqueueResult::TooLarge => client_fail!(
+                state,
+                ErrorCode::InvalidArg,
+                "encoded payload exceeds max_message_size"
+            ),
             EnqueueResult::Fail => client_fail!(state, ErrorCode::Store, "send_to failed"),
         }
     }
@@ -796,6 +791,9 @@ impl ClientRepr {
     pub fn send_all(&self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
         let mut guard = self.lock_state();
         let state = &mut *guard;
+        if topic.is_empty() {
+            return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
+        }
         if !state.is_running() {
             return client_fail!(state, 
                 ErrorCode::NotRunning,
@@ -876,6 +874,7 @@ impl ClientRepr {
         let mut ok = true;
         let mut saw_busy = false;
         let mut busy_addrs: Vec<String> = Vec::new();
+        let mut saw_too_large = false;
         for (i, addr) in addrs.iter().enumerate() {
             if warm_ok.as_ref().is_some_and(|w| !w[i]) {
                 ok = false;
@@ -888,6 +887,10 @@ impl ClientRepr {
                     saw_busy = true;
                     busy_addrs.push(addr.clone());
                 }
+                EnqueueResult::TooLarge => {
+                    ok = false;
+                    saw_too_large = true;
+                }
                 EnqueueResult::Fail => {
                     ok = false;
                 }
@@ -898,6 +901,12 @@ impl ClientRepr {
             true
         } else if saw_busy {
             client_fail!(state, ErrorCode::Busy, "send queue full")
+        } else if saw_too_large {
+            client_fail!(
+                state,
+                ErrorCode::InvalidArg,
+                "encoded payload exceeds max_message_size"
+            )
         } else {
             client_fail!(state, ErrorCode::Store, "send_all failed for one or more peers")
         };
@@ -915,8 +924,18 @@ impl ClientRepr {
     }
 
     pub fn subscribe(&self, topic: &str) -> bool {
-        let mut guard = self.lock_state();
+        let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
+        if is_stopping_worker {
+            return client_fail!(
+                state,
+                ErrorCode::InvalidArg,
+                "you can't subscribe from a worker callback while stopping",
+            );
+        }
+        if topic.is_empty() {
+            return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
+        }
         if topic == self.source_topic {
             return client_fail!(state, 
                 ErrorCode::SelfTopic,
@@ -958,8 +977,18 @@ impl ClientRepr {
     }
 
     pub fn unsubscribe(&self, topic: &str) -> bool {
-        let mut guard = self.lock_state();
+        let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
+        if is_stopping_worker {
+            return client_fail!(
+                state,
+                ErrorCode::InvalidArg,
+                "you can't unsubscribe from a worker callback while stopping",
+            );
+        }
+        if topic.is_empty() {
+            return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
+        }
         if topic == self.source_topic {
             return client_fail!(state, 
                 ErrorCode::SelfTopic,
@@ -1015,6 +1044,9 @@ impl ClientRepr {
     pub fn refresh_address_topic(&self, topic: &str) -> bool {
         let mut guard = self.lock_state();
         let state = &mut *guard;
+        if topic.is_empty() {
+            return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
+        }
         match refresh_address_topic_cache(
             &mut state.address_topic,
             &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
@@ -1246,6 +1278,11 @@ fn rollback_run_catalog(
 ) {
     let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
     let _ = db.unregist_topic(source_topic);
+    for topic in subscriptions.values() {
+        if topic.as_str() != INTERNAL_CHANNEL_TOPIC {
+            let _ = db.unregist_topic(topic);
+        }
+    }
     let _ = unsubscribe_inner(
         INTERNAL_CHANNEL_TOPIC,
         source_topic,
@@ -1307,11 +1344,11 @@ fn subscribe_inner(
             return false;
         }
     };
-    if let Err(err) = db.regist_topic(topic) {
-        print_error!(&format!("{}", err));
-        return false;
-    }
     if is_run {
+        if let Err(err) = db.regist_topic(topic) {
+            print_error!(&format!("{}", err));
+            return false;
+        }
         listener.as_mut().unwrap().subscribe(topic, topic_key);
     }
     subscriptions.insert(topic_key, topic.to_owned());
@@ -1337,11 +1374,11 @@ fn unsubscribe_inner(
             return false;
         }
     };
-    if let Err(err) = db.unregist_topic(topic) {
-        print_error!(&format!("{}", err));
-        return false;
-    }
     if is_run {
+        if let Err(err) = db.unregist_topic(topic) {
+            print_error!(&format!("{}", err));
+            return false;
+        }
         listener.as_mut().unwrap().unsubscribe(topic_key);
     }
     subscriptions.remove(&topic_key);
@@ -1488,6 +1525,11 @@ fn apply_internal_channel_event(client: &ClientRepr, data: &[u8]) {
                 // Remaining subscribers are saved again on the next send to the topic.
                 if let Some(sender) = state.sender.as_mut() {
                     sender.forget_routes_of_topic(topic);
+                }
+            } else if event == "client_connected" && !peer_addr.is_empty() {
+                if let Some(sender) = state.sender.as_mut() {
+                    let mut db = client.db.lock().unwrap_or_else(|e| e.into_inner());
+                    sender.ensure_peer_route(&mut *db, peer_addr, topic, peer);
                 }
             }
         }
@@ -1683,6 +1725,10 @@ fn str_to_socket_addr(localhost: &str) -> Option<SocketAddr> {
 impl Drop for ClientRepr {
     fn drop(&mut self) {
         let _ = self.stop();
+        live_clients()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.client_id);
         tls_remove_last_error(self.client_id);
     }
 }
@@ -5019,6 +5065,411 @@ mod tests {
             *ctx.set_adv_res.lock().unwrap(),
             Some((false, ErrorCode::AlreadyRunning))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn subscribe_before_run_publishes_bound_and_advertised_addrs_and_survives_restart() {
+        let _guard = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_sub_before_run_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shared.sqlite");
+        let db_str = db_path.to_str().unwrap();
+
+        let received: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+
+        extern "C" fn noop_cb(
+            _to: *const i8,
+            _from: *const i8,
+            _data: *const u8,
+            _len: usize,
+            _udata: *mut libc::c_void,
+        ) {
+        }
+
+        extern "C" fn collect_cb(
+            to: *const i8,
+            _from: *const i8,
+            data: *const u8,
+            len: usize,
+            udata: *mut libc::c_void,
+        ) {
+            unsafe {
+                let to_s = std::ffi::CStr::from_ptr(to).to_string_lossy().into_owned();
+                let bytes = std::slice::from_raw_parts(data, len).to_vec();
+                let rec = &*(udata as *const Mutex<Vec<(String, Vec<u8>)>>);
+                rec.lock().unwrap().push((to_s, bytes));
+            }
+        }
+
+        // Case A: 127.0.0.1:0 — subscribe before run must not publish :0, then publish bound addr on run.
+        let lis = Client::new_sqlite("lis_1_1", "lis_1_1_t", "127.0.0.1:0", db_str, "").unwrap();
+        assert!(lis.subscribe("pre_t"));
+        assert!(
+            lis.list_addresses("pre_t").unwrap_or_default().is_empty(),
+            "subscribe before run on :0 must not publish placeholder addr"
+        );
+        assert!(lis.run(
+            collect_cb,
+            UData(Arc::as_ptr(&received) as *mut libc::c_void)
+        ));
+        let bound = lis.bound_listen_addr().unwrap();
+        assert!(!bound.ends_with(":0"), "bound addr must have real port: {bound}");
+        let addrs_a = lis.list_addresses("pre_t").unwrap();
+        assert!(
+            addrs_a.iter().any(|(a, n)| a == &bound && n == "lis_1_1"),
+            "expected bound addr {bound} in pre_t: {addrs_a:?}"
+        );
+        assert!(
+            !addrs_a.iter().any(|(a, _)| a.ends_with(":0")),
+            "placeholder :0 leaked into pre_t: {addrs_a:?}"
+        );
+
+        let snd = Client::new_sqlite("snd_1_1", "snd_1_1_t", "127.0.0.1:0", db_str, "").unwrap();
+        assert!(snd.run(noop_cb, UData::null()));
+        assert!(snd.send_to("pre_t", b"hello_pre", false));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, b)| t == "pre_t" && b == b"hello_pre")
+        {
+            assert!(std::time::Instant::now() < deadline, "pre_t message not delivered");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Case B: 0.0.0.0:0 + set_advertise_addr + subscribe before run.
+        let lis_adv = Client::new_sqlite("lis_adv", "lis_adv_t", "0.0.0.0:0", db_str, "").unwrap();
+        assert!(lis_adv.set_advertise_addr(Some("127.0.0.1:45678")));
+        assert!(lis_adv.subscribe("adv_t"));
+        assert!(lis_adv.run(noop_cb, UData::null()));
+        let addrs_b = lis_adv.list_addresses("adv_t").unwrap();
+        assert!(
+            addrs_b.iter().any(|(a, n)| a == "127.0.0.1:45678" && n == "lis_adv"),
+            "expected advertised addr in adv_t: {addrs_b:?}"
+        );
+        assert!(
+            !addrs_b.iter().any(|(a, _)| a.starts_with("0.0.0.0:")),
+            "wildcard addr leaked into adv_t: {addrs_b:?}"
+        );
+
+        // Case C: run -> stop -> subscribe -> run on :0.
+        lis.stop();
+        assert!(lis.subscribe("post_stop_t"));
+        assert!(lis.run(
+            collect_cb,
+            UData(Arc::as_ptr(&received) as *mut libc::c_void)
+        ));
+        let new_bound = lis.bound_listen_addr().unwrap();
+        assert!(!new_bound.ends_with(":0"));
+        let addrs_c = lis.list_addresses("post_stop_t").unwrap();
+        assert!(
+            addrs_c.iter().any(|(a, n)| a == &new_bound && n == "lis_1_1"),
+            "expected new bound addr {new_bound} in post_stop_t: {addrs_c:?}"
+        );
+        assert!(snd.send_to("post_stop_t", b"hello_post_stop", false));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, b)| t == "post_stop_t" && b == b"hello_post_stop")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "post_stop_t message not delivered"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        snd.stop();
+        lis.stop();
+        lis_adv.stop();
+        drop(snd);
+        drop(lis);
+        drop(lis_adv);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn empty_topic_returns_invalid_arg() {
+        let dir = std::env::temp_dir().join(format!(
+            "liner_empty_topic_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shared.sqlite");
+        let db_str = db_path.to_str().unwrap();
+
+        let c = Client::new_sqlite("empty_t_c", "main_t", "127.0.0.1:0", db_str, "").unwrap();
+        assert!(!c.subscribe(""));
+        assert_eq!(c.last_error(), ErrorCode::InvalidArg);
+        assert!(!c.unsubscribe(""));
+        assert_eq!(c.last_error(), ErrorCode::InvalidArg);
+        assert!(!c.send_to("", b"x", false));
+        assert_eq!(c.last_error(), ErrorCode::InvalidArg);
+        assert!(!c.send_all("", b"x", false));
+        assert_eq!(c.last_error(), ErrorCode::InvalidArg);
+
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn at_least_once_delivers_after_listener_restarts_on_new_port_without_new_sends() {
+        let _guard = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_rebind_2_2_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shared.sqlite");
+        let db_str = db_path.to_str().unwrap();
+
+        let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        extern "C" fn noop_cb(
+            _to: *const i8,
+            _from: *const i8,
+            _data: *const u8,
+            _len: usize,
+            _udata: *mut libc::c_void,
+        ) {
+        }
+
+        extern "C" fn collect_cb(
+            _to: *const i8,
+            _from: *const i8,
+            data: *const u8,
+            len: usize,
+            udata: *mut libc::c_void,
+        ) {
+            unsafe {
+                let bytes = std::slice::from_raw_parts(data, len).to_vec();
+                let rec = &*(udata as *const Mutex<Vec<Vec<u8>>>);
+                rec.lock().unwrap().push(bytes);
+            }
+        }
+
+        let lis = Client::new_sqlite("lis_2_2", "topic_2_2", "127.0.0.1:0", db_str, "").unwrap();
+        let snd = Client::new_sqlite("snd_2_2", "snd_2_2_t", "127.0.0.1:0", db_str, "").unwrap();
+        assert!(lis.run(
+            collect_cb,
+            UData(Arc::as_ptr(&received) as *mut libc::c_void)
+        ));
+        assert!(snd.run(noop_cb, UData::null()));
+
+        let old_addr = lis.bound_listen_addr().unwrap();
+        assert!(snd.send_to("topic_2_2", b"warmup", true));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !received.lock().unwrap().iter().any(|b| b == b"warmup") {
+            assert!(std::time::Instant::now() < deadline, "warmup not delivered");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        // Stop listener, hold old_addr briefly so restart gets a different port.
+        lis.stop();
+        let port_holder = std::net::TcpListener::bind(&old_addr).ok();
+
+        assert!(snd.send_to("topic_2_2", b"offline_1", true));
+        assert!(snd.send_to("topic_2_2", b"offline_2", true));
+
+        // Restart listener on a new ephemeral port without any further send_to calls.
+        assert!(lis.run(
+            collect_cb,
+            UData(Arc::as_ptr(&received) as *mut libc::c_void)
+        ));
+        let new_addr = lis.bound_listen_addr().unwrap();
+        drop(port_holder);
+        assert_ne!(new_addr, old_addr, "listener must bind a new port");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let guard = received.lock().unwrap();
+            let got1 = guard.iter().any(|b| b == b"offline_1");
+            let got2 = guard.iter().any(|b| b == b"offline_2");
+            if got1 && got2 {
+                break;
+            }
+            drop(guard);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "offline messages not delivered after port change (old={old_addr}, new={new_addr}, got={:?})",
+                received.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        let addrs = snd.list_addresses("topic_2_2").unwrap();
+        assert!(
+            addrs.iter().any(|(a, _)| a == &new_addr),
+            "expected new_addr {new_addr} in topic_2_2: {addrs:?}"
+        );
+        assert!(
+            !addrs.iter().any(|(a, _)| a == &old_addr),
+            "stale old_addr {old_addr} remained in topic_2_2: {addrs:?}"
+        );
+
+        snd.stop();
+        lis.stop();
+        drop(snd);
+        drop(lis);
+
+        let con = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = con
+            .prepare("SELECT addr FROM sender_listener WHERE listener_topic = 'topic_2_2'")
+            .unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            rows.contains(&new_addr),
+            "sender_listener missing new_addr {new_addr}: {rows:?}"
+        );
+        assert!(
+            !rows.contains(&old_addr),
+            "sender_listener still has old_addr {old_addr}: {rows:?}"
+        );
+        drop(stmt);
+        drop(con);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn incompressible_payload_boundary_and_oversize_keeps_connection_alive() {
+        let _guard = client_run_test_lock();
+
+        struct SettingsRestore {
+            prev_max: usize,
+            prev_thr: usize,
+        }
+        impl Drop for SettingsRestore {
+            fn drop(&mut self) {
+                let _ = crate::settings::set_max_message_size(self.prev_max);
+                let _ = crate::settings::set_compress_threshold(self.prev_thr);
+            }
+        }
+        let _restore = SettingsRestore {
+            prev_max: crate::settings::max_message_size(),
+            prev_thr: crate::settings::compress_threshold(),
+        };
+        assert!(crate::settings::set_max_message_size(65536));
+        assert!(crate::settings::set_compress_threshold(512));
+
+        let dir = std::env::temp_dir().join(format!(
+            "liner_payload_limit_2_3_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("shared.sqlite");
+        let db_str = db_path.to_str().unwrap();
+
+        let received: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+
+        extern "C" fn noop_cb(
+            _to: *const i8,
+            _from: *const i8,
+            _data: *const u8,
+            _len: usize,
+            _udata: *mut libc::c_void,
+        ) {
+        }
+
+        extern "C" fn collect_cb(
+            _to: *const i8,
+            _from: *const i8,
+            data: *const u8,
+            len: usize,
+            udata: *mut libc::c_void,
+        ) {
+            unsafe {
+                let bytes = std::slice::from_raw_parts(data, len).to_vec();
+                let rec = &*(udata as *const Mutex<Vec<Vec<u8>>>);
+                rec.lock().unwrap().push(bytes);
+            }
+        }
+
+        let lis = Client::new_sqlite("lis_2_3", "topic_2_3", "127.0.0.1:0", db_str, "").unwrap();
+        let snd = Client::new_sqlite("snd_2_3", "snd_2_3_t", "127.0.0.1:0", db_str, "").unwrap();
+        assert!(lis.run(
+            collect_cb,
+            UData(Arc::as_ptr(&received) as *mut libc::c_void)
+        ));
+        assert!(snd.run(noop_cb, UData::null()));
+
+        // Deterministic incompressible bytes via xorshift64.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut gen_bytes = |n: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                out.push((state & 0xff) as u8);
+            }
+            out
+        };
+        let exact_max = gen_bytes(65515);
+        let too_big = gen_bytes(65516);
+
+        assert!(snd.send_to("topic_2_3", &exact_max, true));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !received.lock().unwrap().iter().any(|b| b == &exact_max) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "65515-byte incompressible message was not delivered"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert!(!snd.send_to("topic_2_3", &too_big, true));
+        assert_eq!(snd.last_error(), ErrorCode::InvalidArg);
+
+        assert!(snd.send_to("topic_2_3", b"after_oversize", true));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !received
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b == b"after_oversize")
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "connection did not stay alive after oversize rejection"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        snd.stop();
+        lis.stop();
+        drop(snd);
+        drop(lis);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

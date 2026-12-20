@@ -109,6 +109,7 @@ public:
       if (!m_hClient || !m_state){
           return false;
       }
+      std::lock_guard<std::mutex> apiLock(m_state->statusApiMtx);
       if (cb){
           {
               std::lock_guard<std::mutex> lock(m_state->statusMtx);
@@ -181,6 +182,7 @@ public:
     struct CallbackState {
         std::mutex recvMtx;
         ReceiveCBack receiveCBack;
+        std::mutex statusApiMtx;
         std::mutex statusMtx;
         StatusCBack statusCBack;
     };

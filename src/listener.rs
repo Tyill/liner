@@ -119,6 +119,7 @@ struct ReadCtx {
     receive_thread_cvar: Arc<(Mutex<bool>, Condvar)>,
     internal_topic_key: Arc<AtomicI32>,
     status_emitter: StatusEmitter,
+    is_close: Arc<AtomicBool>,
 }
 
 /// Each `connection_key` owns one `PeerSlot` for the life of the listener.
@@ -131,6 +132,7 @@ pub struct Listener{
     listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>>,
     internal_topic_key: Arc<AtomicI32>,
     is_close: Arc<AtomicBool>,
+    is_stream_close: Arc<AtomicBool>,
     is_alive: Arc<AtomicBool>,
     waker: Arc<Waker>,
 }
@@ -188,12 +190,14 @@ impl Listener {
         let internal_topic_key_stream = internal_topic_key.clone();
         let internal_topic_key_recv = internal_topic_key.clone();
         let is_close = Arc::new(AtomicBool::new(false));
+        let is_stream_close = Arc::new(AtomicBool::new(false));
+        let is_stream_close_loop = is_stream_close.clone();
         let is_close_stream = is_close.clone();
         let is_alive = Arc::new(AtomicBool::new(true));
         let is_alive_stream = is_alive.clone();
         let stream_thread = thread::spawn(move|| {
             let status_on_panic = status_emitter_stream.clone();
-            let is_close_on_panic = is_close_stream;
+            let is_close_on_panic = is_close_stream.clone();
             let stream_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let ctx = ReadCtx {
                     peers,
@@ -201,6 +205,7 @@ impl Listener {
                     receive_thread_cvar: receive_thread_cvar_,
                     internal_topic_key: internal_topic_key_stream,
                     status_emitter: status_emitter_stream,
+                    is_close: is_close_stream,
                 };
                 let mut conns = Conns::default();
                 let mut slots = Slots::default();
@@ -220,7 +225,7 @@ impl Listener {
                             break;
                         }
                     }
-                    let mut has_wake = false;
+                    let mut should_exit = false;
                     for ev in &events {
                         match ev.token() {                    
                             SERVER => {
@@ -230,8 +235,10 @@ impl Listener {
                                 conns.accept(&poll, &listener);
                             }
                             WAKER => {
-                                has_wake = true;
-                                break;
+                                if is_stream_close_loop.load(Ordering::Acquire) {
+                                    should_exit = true;
+                                    break;
+                                }
                             }
                             token => {
                                 if test_take_panic_listener_stream() {
@@ -241,7 +248,7 @@ impl Listener {
                             }
                         }
                     }
-                    if has_wake{
+                    if should_exit || is_stream_close_loop.load(Ordering::Acquire) {
                         break;
                     }
                     conns.evict_expired_handshakes(&poll);
@@ -307,7 +314,7 @@ impl Listener {
                         if test_take_panic_listener_recv() {
                             panic!("injected listener recv panic");
                         }
-                        do_receive_cb(&peers_recv, &listener_topic_, &internal_topic_key_recv, &is_close_, receive_cb, &mut buff_data, &mut decomp_scratch, &udata);
+                        do_receive_cb(&peers_recv, &listener_topic_, &internal_topic_key_recv, &is_close_, Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata);
                     } 
                     let ctime = common::current_time_ms();
                     if !is_close_.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
@@ -340,6 +347,7 @@ impl Listener {
             listener_topic,
             internal_topic_key,
             is_close,
+            is_stream_close,
             is_alive,
             waker
         })
@@ -491,6 +499,7 @@ fn do_receive_cb(peers: &PeerList,
                  listener_topic: &Arc<Mutex<HashMap<i32, Arc<CString>>>>,
                  internal_topic_key: &Arc<AtomicI32>,
                  is_close: &Arc<AtomicBool>,
+                 status_emitter: Option<&StatusEmitter>,
                  receive_cb: UCbackIntern,
                  buff_data: &mut Vec<u8>,
                  decomp_scratch: &mut Vec<u8>,
@@ -538,15 +547,42 @@ fn do_receive_cb(peers: &PeerList,
                 }
             }
             if let Some(topic_to) = topic_cstr_cache.get(&m.listener_topic_key) {
-                let mlen = m.get_data(&slot.mempool, buff_data, decomp_scratch);
+                let decoded = m.get_data_result(&slot.mempool, buff_data, decomp_scratch);
                 m.free(&slot.mempool);
-                receive_cb(
-                    topic_to.as_c_str().as_ptr(),
-                    topic_from.as_c_str().as_ptr(),
-                    buff_data[..mlen].as_ptr(),
-                    mlen,
-                    udata.0,
-                );
+                match decoded {
+                    Ok(mlen) => {
+                        receive_cb(
+                            topic_to.as_c_str().as_ptr(),
+                            topic_from.as_c_str().as_ptr(),
+                            buff_data[..mlen].as_ptr(),
+                            mlen,
+                            udata.0,
+                        );
+                    }
+                    Err(reason) => {
+                        print_error!(&format!(
+                            "listener dropped frame #{} (connection_key {}): {}",
+                            m_num,
+                            slot.connection_key,
+                            reason.as_str()
+                        ));
+                        if let Some(emitter) = status_emitter {
+                            if emitter.is_enabled() && !is_close.load(Ordering::Acquire) {
+                                let num_s = m_num.to_string();
+                                let ck_s = slot.connection_key.to_string();
+                                let topic_s = topic_to.to_string_lossy();
+                                let peer_s = topic_from.to_string_lossy();
+                                emitter.emit_msg(
+                                    LNR_LISTENER_STORE_ERROR,
+                                    &topic_s,
+                                    &peer_s,
+                                    StatusMsg::ListenerFrameDropped,
+                                    &[&num_s, &ck_s, reason.as_str()],
+                                );
+                            }
+                        }
+                    }
+                }
             } else {
                 print_debug!(&format!("unsubscribe on topic_key {}", m.listener_topic_key));
                 // Important: always free the message, even if it won't be delivered.
@@ -567,6 +603,76 @@ fn do_receive_cb(peers: &PeerList,
     }
 }
 
+/// Advance the peer slot's replay/ack cursor past an oversized wire frame and persist it
+/// to the store so the sender stops replaying the undeliverable at-least-once frame after
+/// reconnect, while logging and reporting the drop via `status_cb`.
+fn drop_oversized_frame(
+    slot: &PeerSlot,
+    cursor: &mut u64,
+    number_mess: u64,
+    ctx: &ReadCtx,
+) {
+    let ck = slot.connection_key;
+    print_error!(&format!(
+        "listener dropped oversized wire frame #{} (connection_key {}): {}",
+        number_mess,
+        ck,
+        message::FrameDropReason::TooLarge.as_str()
+    ));
+    if number_mess > *cursor {
+        *cursor = number_mess;
+    }
+    // Lock order: db, then slot.state (matches start_session / update_last_mess_number).
+    let (sender_topic, write_err) = {
+        let mut db = ctx.db.lock().unwrap_or_else(|e| e.into_inner());
+        let (saved, target, topic) = {
+            let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.last_mess_num < number_mess {
+                state.last_mess_num = number_mess;
+            }
+            (
+                state.last_mess_num_saved,
+                state.last_mess_num,
+                state.sender_topic.to_string_lossy().into_owned(),
+            )
+        };
+        let err = if ck >= 0 && saved < target {
+            match db.set_last_mess_number_from_listener(ck, saved, target) {
+                Ok(true) => {
+                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.last_mess_num_saved < target {
+                        state.last_mess_num_saved = target;
+                    }
+                    None
+                }
+                Ok(false) => {
+                    let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    state.store_reset = true;
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            }
+        } else {
+            None
+        };
+        (topic, err)
+    };
+    if let Some(err) = write_err {
+        print_error!(&format!("couldn't db.set_last_mess_number: {}", err));
+    }
+    if ctx.status_emitter.is_enabled() && !ctx.is_close.load(Ordering::Acquire) {
+        let num_s = number_mess.to_string();
+        let ck_s = ck.to_string();
+        ctx.status_emitter.emit_msg(
+            LNR_LISTENER_STORE_ERROR,
+            "",
+            &sender_topic,
+            StatusMsg::ListenerFrameDropped,
+            &[&num_s, &ck_s, message::FrameDropReason::TooLarge.as_str()],
+        );
+    }
+}
+
 /// First-header peek of an unbound TCP.
 enum Peek {
     /// Header not complete yet.
@@ -582,9 +688,15 @@ enum Peek {
 fn peek_connection_key(tcp: &TcpStream, read_closed: bool) -> Peek {
     let mut hdr = [0u8; message::WIRE_CONNECTION_KEY_END];
     match tcp.peek(&mut hdr) {
-        Ok(n) if n == hdr.len() => match message::connection_key_from_wire(&hdr) {
-            Some(connection_key) => Peek::Key(connection_key),
-            None => {
+        Ok(n) if n == hdr.len() => match message::inspect_wire_header(&hdr) {
+            message::WireHeaderPeek::Ok(connection_key)
+            | message::WireHeaderPeek::TooLarge { connection_key, .. } => {
+                // Even if the first frame exceeds `max_message_size`, bind the TCP to its
+                // slot so `read_conn` / `FrameReadState` drains and drops that frame while
+                // keeping the connection open for subsequent frames.
+                Peek::Key(connection_key)
+            }
+            message::WireHeaderPeek::Invalid => {
                 print_error!("invalid first frame header");
                 Peek::Drop
             }
@@ -801,6 +913,10 @@ fn read_conn(tcp: &mut TcpStream,
                     is_shutdown = true;
                     break;
                 }
+                FeedOutcome::TooLarge { number_mess } => {
+                    flush_received_messages(slot, &mut mess_buff, receive_thread_cvar);
+                    drop_oversized_frame(slot, last_mess_num, number_mess, ctx);
+                }
                 FeedOutcome::Frame { mem_pos, mem_len } => {
                     let Some(mess) = Message::from_alloc(mempool, mem_pos, mem_len) else {
                         is_shutdown = true;
@@ -1006,6 +1122,7 @@ fn get_sender_topic(db: &mut dyn Store, connection_key: i32,
 impl Drop for Listener {
     fn drop(&mut self) {
         // Stop socket reads first so no new frames arrive after receive_thread exits.
+        self.is_stream_close.store(true, Ordering::Release);
         if let Err(err) = self.waker.wake() {
             print_error!(&format!("unable to wake stream thread: {}", err));
         }
@@ -1154,6 +1271,7 @@ mod tests {
             listener_topic,
             &no_internal,
             &is_close,
+            None,
             test_receive_cb,
             buff,
             &mut scratch,
@@ -1288,6 +1406,7 @@ mod tests {
                     &listener_topic_c,
                     &no_internal,
                     &is_close,
+                    None,
                     test_receive_cb,
                     &mut buff,
                     &mut scratch,
@@ -1360,6 +1479,7 @@ mod tests {
                     FeedOutcome::NeedMore => got_partial = true,
                     FeedOutcome::Frame { .. } => panic!("complete frame from header fragment"),
                     FeedOutcome::Shutdown => panic!("shutdown on header fragment"),
+                    FeedOutcome::TooLarge { .. } => panic!("too large on header fragment"),
                 },
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     if got_partial {
@@ -1401,6 +1521,7 @@ mod tests {
                         }
                         FeedOutcome::NeedMore => {}
                         FeedOutcome::Shutdown => panic!("shutdown finishing split frame"),
+                        FeedOutcome::TooLarge { .. } => panic!("too large finishing split frame"),
                     }
                     if decoded.is_some() {
                         break;
@@ -1417,7 +1538,7 @@ mod tests {
         assert!(rest_start.elapsed() < Duration::from_secs(2));
         let mut out = Vec::new();
         let mut decomp = Vec::new();
-        let n = decoded.get_data(&mempool, &mut out, &mut decomp);
+        let n = decoded.get_data(&mempool, &mut out, &mut decomp).unwrap();
         assert_eq!(&out[..n], b"split-tcp");
     }
 
@@ -1431,6 +1552,7 @@ mod tests {
             receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
             internal_topic_key: Arc::new(AtomicI32::new(-1)),
             status_emitter: StatusEmitter::new(),
+            is_close: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1724,6 +1846,7 @@ mod tests {
             &listener_topic,
             &h.ctx.internal_topic_key,
             &is_close,
+            None,
             noop_cb,
             &mut buff_data,
             &mut decomp_scratch,
@@ -1742,6 +1865,7 @@ mod tests {
             &listener_topic,
             &h.ctx.internal_topic_key,
             &is_close,
+            None,
             noop_cb,
             &mut buff_data,
             &mut decomp_scratch,
@@ -1863,6 +1987,7 @@ mod tests {
             &listener_topic,
             &no_internal,
             &is_close,
+            None,
             stop_on_first_cb,
             &mut buff,
             &mut scratch,
@@ -2135,6 +2260,7 @@ mod tests {
             &listener_topic,
             &internal_key,
             &is_close,
+            None,
             cb_collect,
             &mut buff,
             &mut decomp,
@@ -2250,5 +2376,256 @@ mod tests {
             handle.join().is_ok(),
             "receive_thread must exit cleanly without panicking"
         );
+    }
+
+    #[test]
+    fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
+        use std::ffi::{CStr, CString};
+        use crate::status::LNR_LISTENER_STORE_ERROR;
+
+        struct MaxSizeGuard(usize);
+        impl Drop for MaxSizeGuard {
+            fn drop(&mut self) {
+                settings::set_max_message_size(self.0);
+            }
+        }
+
+        let _limit_lock = settings::test_limits_lock();
+        let _guard = MaxSizeGuard(settings::max_message_size());
+
+        // Compress a payload larger than compress_threshold while limit is still large; wire size is tiny.
+        let slot = PeerSlot::new(11);
+        let m1 = Message::new(slot.mempool.clone(), 11, 7, 1, b"ok1", false).unwrap();
+        let big = vec![0u8; settings::compress_threshold() + 2048];
+        let m2 = Message::new(slot.mempool.clone(), 11, 7, 2, &big, true).unwrap();
+        let m3 = Message::new(slot.mempool.clone(), 11, 7, 3, b"ok3", false).unwrap();
+        // Trailing dropped frame ensures the cursor advances on the dropped frame itself,
+        // not merely because of a following valid message.
+        let m4 = Message::new(slot.mempool.clone(), 11, 7, 4, &big, true).unwrap();
+        {
+            let mut st = slot.state.lock().unwrap();
+            st.messages.push(m1);
+            st.messages.push(m2);
+            st.messages.push(m3);
+            st.messages.push(m4);
+        }
+
+        // Now lower max_message_size below decompressed length of m2.
+        assert!(settings::set_max_message_size(1024));
+
+        let peers: Arc<Mutex<Vec<Arc<PeerSlot>>>> = Arc::new(Mutex::new(vec![slot.clone()]));
+        let mut topic_map = HashMap::new();
+        topic_map.insert(7, Arc::new(CString::new("listener_drop_zstd").unwrap()));
+        let listener_topic = Arc::new(Mutex::new(topic_map));
+        let internal_key = Arc::new(AtomicI32::new(-1));
+        let is_close = Arc::new(AtomicBool::new(false));
+
+        let received = Mutex::new(Vec::<String>::new());
+        let statuses = Mutex::new(Vec::<(i32, String)>::new());
+
+        extern "C" fn cb_collect(
+            _to: *const i8,
+            _from: *const i8,
+            data: *const u8,
+            dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let payload = unsafe { std::slice::from_raw_parts(data, dsize) };
+            let text = String::from_utf8_lossy(payload).into_owned();
+            let seen = unsafe { &*(udata as *const Mutex<Vec<String>>) };
+            seen.lock().unwrap().push(text);
+        }
+
+        extern "C" fn status_collect(
+            kind: i32,
+            _topic: *const i8,
+            _peer: *const i8,
+            message: *const i8,
+            udata: *mut libc::c_void,
+        ) {
+            let msg = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+            let list = unsafe { &*(udata as *const Mutex<Vec<(i32, String)>>) };
+            list.lock().unwrap().push((kind, msg));
+        }
+
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(
+            Some(status_collect),
+            UData((&statuses as *const Mutex<Vec<(i32, String)>>) as *mut libc::c_void),
+        );
+
+        let mut buff = vec![0u8; 256];
+        let mut decomp = Vec::new();
+        do_receive_cb(
+            &peers,
+            &listener_topic,
+            &internal_key,
+            &is_close,
+            Some(&emitter),
+            cb_collect,
+            &mut buff,
+            &mut decomp,
+            &UData((&received as *const Mutex<Vec<String>>) as *mut libc::c_void),
+        );
+
+        assert_eq!(*received.lock().unwrap(), vec!["ok1".to_string(), "ok3".to_string()]);
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 4);
+        let st_list = statuses.lock().unwrap();
+        assert_eq!(st_list.len(), 2, "expected 2 dropped-frame statuses, got {:?}", *st_list);
+        assert_eq!(st_list[0].0, LNR_LISTENER_STORE_ERROR);
+        assert!(st_list[0].1.contains("#2"), "unexpected status msg: {}", st_list[0].1);
+        assert_eq!(st_list[1].0, LNR_LISTENER_STORE_ERROR);
+        assert!(st_list[1].1.contains("#4"), "unexpected status msg: {}", st_list[1].1);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn oversized_wire_frame_advances_cursor_emits_status_and_allows_subsequent_delivery() {
+        use std::ffi::CStr;
+        use std::io::Write;
+        use std::net::TcpStream;
+        use crate::status::LNR_LISTENER_STORE_ERROR;
+
+        struct MaxSizeGuard(usize);
+        impl Drop for MaxSizeGuard {
+            fn drop(&mut self) {
+                settings::set_max_message_size(self.0);
+            }
+        }
+
+        fn raw_wire_frame(number_mess: u64, connection_key: i32, key: i32, payload: &[u8]) -> Vec<u8> {
+            let body_len = (8 + 4 + 4 + 1 + 4 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(4 + body_len as usize);
+            out.extend_from_slice(&body_len.to_be_bytes());
+            out.extend_from_slice(&number_mess.to_be_bytes());
+            out.extend_from_slice(&connection_key.to_be_bytes());
+            out.extend_from_slice(&key.to_be_bytes());
+            out.push(0u8);
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let _limit_lock = settings::test_limits_lock();
+        let _guard = MaxSizeGuard(settings::max_message_size());
+        assert!(settings::set_max_message_size(1024));
+
+        let ctx = test_ctx();
+        let db = ctx.db.clone();
+        let tcp = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = tcp.local_addr().unwrap();
+
+        let received = Box::new(Mutex::new(Vec::<String>::new()));
+        let received_ptr = &*received as *const Mutex<Vec<String>> as *mut libc::c_void;
+        let statuses = Box::new(Mutex::new(Vec::<(i32, String)>::new()));
+        let statuses_ptr = &*statuses as *const Mutex<Vec<(i32, String)>> as *mut libc::c_void;
+
+        extern "C" fn cb_collect(
+            _to: *const i8,
+            _from: *const i8,
+            data: *const u8,
+            dsize: usize,
+            udata: *mut libc::c_void,
+        ) {
+            let payload = unsafe { std::slice::from_raw_parts(data, dsize) };
+            let text = String::from_utf8_lossy(payload).into_owned();
+            let seen = unsafe { &*(udata as *const Mutex<Vec<String>>) };
+            seen.lock().unwrap().push(text);
+        }
+
+        extern "C" fn status_collect(
+            kind: i32,
+            _topic: *const i8,
+            _peer: *const i8,
+            message: *const i8,
+            udata: *mut libc::c_void,
+        ) {
+            let msg = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+            let list = unsafe { &*(udata as *const Mutex<Vec<(i32, String)>>) };
+            list.lock().unwrap().push((kind, msg));
+        }
+
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(status_collect), UData(statuses_ptr));
+
+        let mut keys = HashMap::new();
+        keys.insert(7i32, "sender_oversize".to_string());
+
+        let listener = Listener::new(
+            tcp,
+            db.clone(),
+            "listener_oversize",
+            &keys,
+            cb_collect,
+            UData(received_ptr),
+            emitter,
+        )
+        .expect("Listener::new");
+
+        // Case A: first frame on connection (#2) exceeds max_message_size; listener binds
+        // the slot, drains and drops #2, and delivers #3 on the SAME TCP connection.
+        let mut s = TcpStream::connect(addr).unwrap();
+        {
+            let oversized2 = raw_wire_frame(2, 42, 7, &vec![b'A'; 2048]);
+            let ok3 = raw_wire_frame(3, 42, 7, b"same_tcp_after_first");
+            s.write_all(&oversized2).unwrap();
+            s.write_all(&ok3).unwrap();
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if !received.lock().unwrap().is_empty() && !statuses.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(*received.lock().unwrap(), vec!["same_tcp_after_first".to_string()]);
+        assert!(db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap() >= 2);
+        {
+            let st = statuses.lock().unwrap();
+            assert_eq!(st.len(), 1, "expected status after first oversized frame, got {:?}", *st);
+            assert_eq!(st[0].0, LNR_LISTENER_STORE_ERROR);
+            assert!(st[0].1.contains("#2"), "unexpected status msg: {}", st[0].1);
+        }
+
+        // Case B: mid-stream oversized frame (#4, larger than BYTESTREAM_READ_BUFFER_SIZE so
+        // it spans multiple reads) followed immediately by valid #5 on the SAME TCP stream,
+        // then a trailing oversized frame (#6) to verify cursor persistence on the dropped frame.
+        {
+            let oversized4 = raw_wire_frame(4, 42, 7, &vec![b'B'; 20 * 1024]);
+            let ok5 = raw_wire_frame(5, 42, 7, b"same_tcp_after_mid");
+            let oversized6 = raw_wire_frame(6, 42, 7, &vec![b'C'; 2048]);
+            s.write_all(&oversized4).unwrap();
+            s.write_all(&ok5).unwrap();
+            s.write_all(&oversized6).unwrap();
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            let saved = db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap_or(0);
+            if saved >= 6
+                && received.lock().unwrap().len() >= 2
+                && statuses.lock().unwrap().len() >= 3
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec!["same_tcp_after_first".to_string(), "same_tcp_after_mid".to_string()]
+        );
+        assert_eq!(db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap(), 6);
+        {
+            let st = statuses.lock().unwrap();
+            assert_eq!(st.len(), 3, "expected 3 dropped-frame statuses, got {:?}", *st);
+            assert_eq!(st[1].0, LNR_LISTENER_STORE_ERROR);
+            assert!(st[1].1.contains("#4"), "unexpected status msg: {}", st[1].1);
+            assert_eq!(st[2].0, LNR_LISTENER_STORE_ERROR);
+            assert!(st[2].1.contains("#6"), "unexpected status msg: {}", st[2].1);
+        }
+        drop(s);
+
+        drop(listener);
     }
 }

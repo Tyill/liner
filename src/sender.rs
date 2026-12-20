@@ -34,6 +34,7 @@ struct WriteStream{
     connection_key: i32,
     address: String,
     topic: RouteTopic,
+    listener_name: String,
     stream: Arc<Option<TcpStream>>,
     last_send_mess_number: u64,
     last_mess_number: u64,
@@ -53,6 +54,7 @@ impl WriteStream {
             connection_key: 0,
             address: "".to_string(),
             topic: route_topic(""),
+            listener_name: String::new(),
             stream: Arc::new(None),
             last_send_mess_number: 0,
             last_mess_number: 0,
@@ -82,6 +84,7 @@ struct Address{
     connection_key: i32,
     address: String,
     topic: RouteTopic,
+    listener_name: String,
     unacked_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
@@ -91,6 +94,8 @@ type WriteStreamList = Vec<Arc<Mutex<WriteStream>>>;
 
 pub struct Sender{
     addrs_for: HashMap<String, usize>, // key addr, value addr_index
+    slot_addrs: Vec<String>,           // by addr_index
+    slot_listener_names: Vec<String>,  // by addr_index
     route_topics: Vec<RouteTopic>, // by addr_index
     saved_routes: HashSet<(String, String)>, // (addr, listener_topic) in sender_listener
     addrs_new: Arc<Mutex<Vec<Address>>>,
@@ -104,6 +109,8 @@ pub struct Sender{
     topic_keys: HashMap<String, i32>, // listener_topic -> wire topic_key
     failed_addrs: Arc<Mutex<HashSet<String>>>,
     has_failed_addrs: Arc<AtomicBool>,
+    rebound_addrs: Arc<Mutex<Vec<(usize, String, String)>>>,
+    has_rebound_addrs: Arc<AtomicBool>,
     is_new_addr: Arc<AtomicBool>,
     is_close: Arc<AtomicBool>,
     is_alive: Arc<AtomicBool>,
@@ -116,6 +123,7 @@ pub struct Sender{
 pub enum EnqueueResult {
     Ok,
     Busy,
+    TooLarge,
     Fail,
 }
 
@@ -146,6 +154,10 @@ impl Sender {
         let failed_addrs_ = failed_addrs.clone();
         let has_failed_addrs = Arc::new(AtomicBool::new(false));
         let has_failed_addrs_ = has_failed_addrs.clone();
+        let rebound_addrs: Arc<Mutex<Vec<(usize, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let rebound_addrs_ = rebound_addrs.clone();
+        let has_rebound_addrs = Arc::new(AtomicBool::new(false));
+        let has_rebound_addrs_ = has_rebound_addrs.clone();
         let wdelay_thread = thread::spawn(move||{
             let status_on_panic = status_emitter_thread.clone();
             let is_close_on_panic = is_close_.clone();
@@ -185,6 +197,9 @@ impl Sender {
                             &mempools_,
                             &failed_addrs_,
                             &has_failed_addrs_,
+                            &rebound_addrs_,
+                            &has_rebound_addrs_,
+                            &is_new_addr_,
                             &status_emitter_thread,
                         );
                         can_write = check_writable_messages(&streams, &messages_);
@@ -256,6 +271,8 @@ impl Sender {
         });
         Self{
             addrs_for,
+            slot_addrs: Vec::new(),
+            slot_listener_names: Vec::new(),
             route_topics: Vec::new(),
             saved_routes: HashSet::new(),
             addrs_new,
@@ -269,6 +286,8 @@ impl Sender {
             unacked_counts: Vec::new(),
             failed_addrs,
             has_failed_addrs,
+            rebound_addrs,
+            has_rebound_addrs,
             is_new_addr,
             is_close,
             is_alive,
@@ -277,7 +296,154 @@ impl Sender {
         }
     }
 
+    fn apply_rebound_addrs(&mut self) {
+        if !self.has_rebound_addrs.load(Ordering::Acquire) {
+            return;
+        }
+        let entries = self
+            .rebound_addrs
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        if let Ok(g) = self.rebound_addrs.lock() {
+            if g.is_empty() {
+                self.has_rebound_addrs.store(false, Ordering::Release);
+            }
+        }
+        for (ix, old_addr, new_addr) in entries {
+            if self.addrs_for.get(&old_addr) == Some(&ix) {
+                self.addrs_for.remove(&old_addr);
+            }
+            self.addrs_for.insert(new_addr.clone(), ix);
+            if let Some(slot) = self.slot_addrs.get_mut(ix) {
+                *slot = new_addr.clone();
+            }
+            let topics: Vec<String> = self
+                .saved_routes
+                .iter()
+                .filter(|(a, _)| a == &old_addr)
+                .map(|(_, t)| t.clone())
+                .collect();
+            for topic in topics {
+                self.saved_routes.remove(&(old_addr.clone(), topic.clone()));
+                self.saved_routes.insert((new_addr.clone(), topic));
+            }
+        }
+    }
+
+    fn rebind_slot(
+        &mut self,
+        db: &mut dyn Store,
+        ix: usize,
+        new_addr: &str,
+        listener_topic: &str,
+        listener_name: &str,
+    ) {
+        let old_addr = self.slot_addrs.get(ix).cloned().unwrap_or_default();
+        if let Some(name_slot) = self.slot_listener_names.get_mut(ix) {
+            if name_slot.is_empty() && !listener_name.is_empty() {
+                *name_slot = listener_name.to_string();
+            }
+        }
+        let peer_name = self
+            .slot_listener_names
+            .get(ix)
+            .cloned()
+            .unwrap_or_else(|| listener_name.to_string());
+        if old_addr == new_addr {
+            if !listener_topic.is_empty()
+                && !self
+                    .saved_routes
+                    .contains(&(new_addr.to_string(), listener_topic.to_string()))
+            {
+                if db
+                    .save_listener_for_sender(new_addr, listener_topic, &peer_name)
+                    .is_ok()
+                {
+                    self.note_route(ix, new_addr, listener_topic);
+                }
+            }
+            return;
+        }
+        if self.addrs_for.get(&old_addr) == Some(&ix) {
+            self.addrs_for.remove(&old_addr);
+        }
+        self.addrs_for.insert(new_addr.to_string(), ix);
+        if let Some(slot) = self.slot_addrs.get_mut(ix) {
+            *slot = new_addr.to_string();
+        }
+        let mut topics: HashSet<String> = self
+            .saved_routes
+            .iter()
+            .filter(|(a, _)| a == &old_addr)
+            .map(|(_, t)| t.clone())
+            .collect();
+        if !listener_topic.is_empty() {
+            topics.insert(listener_topic.to_string());
+        }
+        self.saved_routes.retain(|(a, _)| a != &old_addr);
+        for topic in topics {
+            if !old_addr.is_empty() {
+                let _ = db.remove_sender_listener(&topic, &peer_name, &old_addr);
+            }
+            match db.save_listener_for_sender(new_addr, &topic, &peer_name) {
+                Ok(()) => self.note_route(ix, new_addr, &topic),
+                Err(err) => print_error!(&format!("db.save_listener_for_sender {}", err)),
+            }
+        }
+        let (Some(&connection_key), Some(topic), Some(unacked_count)) = (
+            self.connection_key.get(ix),
+            self.route_topics.get(ix),
+            self.unacked_counts.get(ix),
+        ) else {
+            return;
+        };
+        {
+            let mut q = self.addrs_new.lock().unwrap_or_else(|e| e.into_inner());
+            q.retain(|a| a.ix != ix);
+            q.push(Address {
+                ix,
+                connection_key,
+                address: new_addr.to_string(),
+                topic: topic.clone(),
+                listener_name: peer_name,
+                unacked_count: unacked_count.clone(),
+            });
+        }
+        self.is_new_addr.store(true, Ordering::Relaxed);
+        wdelay_thread_notify(&self.delay_write_cvar);
+    }
+
+    /// Rebind an existing peer slot (or open one if pending messages exist in the store)
+    /// when a listener announces a new address via `client_connected`.
+    pub fn ensure_peer_route(
+        &mut self,
+        db: &mut dyn Store,
+        new_addr: &str,
+        listener_topic: &str,
+        peer_name: &str,
+    ) {
+        self.apply_rebound_addrs();
+        if peer_name.is_empty() || new_addr.is_empty() {
+            return;
+        }
+        let ck = match db.find_connection_key_for_sender(peer_name) {
+            Ok(Some(ck)) => ck,
+            _ => return,
+        };
+        if let Some(ix) = self.connection_key.iter().position(|&k| k == ck) {
+            self.rebind_slot(db, ix, new_addr, listener_topic, peer_name);
+            return;
+        }
+        if db.count_pending_messages(ck).unwrap_or(0) > 0
+            && self.ensure_send_route(db, new_addr, listener_topic)
+        {
+            wdelay_thread_notify(&self.delay_write_cvar);
+        }
+    }
+
     pub fn drain_failed_addrs(&mut self) -> HashSet<String> {
+        self.apply_rebound_addrs();
         if !self.has_failed_addrs.load(Ordering::Relaxed) {
             return HashSet::new();
         }
@@ -337,6 +503,7 @@ impl Sender {
         addr_to: &str,
         listener_topic: &str,
     ) -> bool {
+        self.apply_rebound_addrs();
         if let Some(&ix) = self.addrs_for.get(addr_to) {
             // Known peer reached under another topic (e.g. internal events came first):
             // persist this topic too, otherwise the offline fallback cannot find it.
@@ -350,29 +517,47 @@ impl Sender {
                 }
             }
         } else {
-            if !self.append_new_state(db, addr_to, listener_topic) {
-                return false;
-            }
-            let ix = self.addrs_for.len();
-            let (connection_key, topic) = match (self.connection_key.get(ix), self.route_topics.get(ix)) {
-                (Some(&ck), Some(topic)) => (ck, topic.clone()),
-                _ => {
-                    print_error!(&format!(
-                        "ensure_send_route: connection_key missing after append, addr={}",
-                        addr_to
-                    ));
+            // If this logical peer already has a slot under an older address, rebind in place.
+            let existing_slot = db
+                .get_listener_unique_name(listener_topic, addr_to)
+                .ok()
+                .and_then(|name| {
+                    let ck = db.find_connection_key_for_sender(&name).ok().flatten()?;
+                    let ix = self.connection_key.iter().position(|&k| k == ck)?;
+                    Some((ix, name))
+                });
+            if let Some((ix, name)) = existing_slot {
+                self.rebind_slot(db, ix, addr_to, listener_topic, &name);
+            } else {
+                if !self.append_new_state(db, addr_to, listener_topic) {
                     return false;
                 }
-            };
-            self.addrs_for.insert(addr_to.to_string(), ix);
-            self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address {
-                ix,
-                connection_key,
-                address: addr_to.to_string(),
-                topic,
-                unacked_count: self.unacked_counts[ix].clone(),
-            });
-            self.is_new_addr.store(true, Ordering::Relaxed);
+                let ix = self.connection_key.len() - 1;
+                let (connection_key, topic, listener_name) = match (
+                    self.connection_key.get(ix),
+                    self.route_topics.get(ix),
+                    self.slot_listener_names.get(ix),
+                ) {
+                    (Some(&ck), Some(topic), Some(name)) => (ck, topic.clone(), name.clone()),
+                    _ => {
+                        print_error!(&format!(
+                            "ensure_send_route: connection_key missing after append, addr={}",
+                            addr_to
+                        ));
+                        return false;
+                    }
+                };
+                self.addrs_for.insert(addr_to.to_string(), ix);
+                self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address {
+                    ix,
+                    connection_key,
+                    address: addr_to.to_string(),
+                    topic,
+                    listener_name,
+                    unacked_count: self.unacked_counts[ix].clone(),
+                });
+                self.is_new_addr.store(true, Ordering::Relaxed);
+            }
         }
         if !self.topic_keys.contains_key(listener_topic) {
             match db.get_topic_key(listener_topic) {
@@ -415,6 +600,7 @@ impl Sender {
         data: &[u8],
         at_least_once_delivery: bool,
     ) -> EnqueueResult {
+        self.apply_rebound_addrs();
         if !self.is_alive.load(Ordering::Acquire) {
             print_error!("send_to: sender thread is not alive");
             return EnqueueResult::Fail;
@@ -476,6 +662,15 @@ impl Sender {
         ) else {
             return EnqueueResult::Fail;
         };
+        if mess.wire_body_len() > settings::max_message_size() {
+            print_error!(&format!(
+                "send_to: encoded message body {} exceeds max_message_size {}",
+                mess.wire_body_len(),
+                settings::max_message_size()
+            ));
+            drop(mess);
+            return EnqueueResult::TooLarge;
+        }
         match self.send_mess_notify(mess, ix, cap) {
             EnqueueResult::Ok => {
                 // Commit sequence only after enqueue succeeded.
@@ -576,6 +771,8 @@ impl Sender {
         // Commit related index vectors together so a mid-function Err cannot leave them desynced.
         self.connection_key.push(connection_key);
         self.last_mess_number.push(last_mess_num);
+        self.slot_addrs.push(addr_to.to_string());
+        self.slot_listener_names.push(listener_name);
         self.peer_mempools.push(mempool.clone());
         self.unacked_counts.push(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         self.mempools.lock().unwrap_or_else(|e| e.into_inner()).push(mempool);
@@ -623,12 +820,13 @@ impl Sender {
                     if let Some(&ix) = self.addrs_for.get(&t.0) {
                         self.note_route(ix, &t.0, &t.1);
                     } else if self.append_new_state(db, &t.0, &t.1){
-                        let ix = self.addrs_for.len();
+                        let ix = self.connection_key.len() - 1;
                         let connection_key = self.connection_key[ix];
                         self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address{ix,
                                                                     connection_key,
                                                                     address: t.0.clone(),
                                                                     topic: self.route_topics[ix].clone(),
+                                                                    listener_name: self.slot_listener_names[ix].clone(),
                                                                     unacked_count: self.unacked_counts[ix].clone()});
                         self.addrs_for.insert(t.0, ix);
                     }
@@ -840,12 +1038,15 @@ fn append_streams(streams: &mut WriteStreamList,
                   mempools: &Arc<Mutex<MempoolList>>,
                   failed_addrs: &Arc<Mutex<HashSet<String>>>,
                   has_failed_addrs: &Arc<AtomicBool>,
+                  rebound_addrs: &Arc<Mutex<Vec<(usize, String, String)>>>,
+                  has_rebound_addrs: &Arc<AtomicBool>,
+                  is_new_addr: &Arc<AtomicBool>,
                   status_emitter: &StatusEmitter){
     // Take the queue so we don't hold `addrs` across connect/db (ensure_send_route also pushes here).
     let pending: Vec<Address> = std::mem::take(&mut *addrs.lock().unwrap_or_else(|e| e.into_inner()));
     let mut addrs_lost: Vec<Address> = Vec::new();
     let connect_timeout = Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
-    for addr in pending {
+    for mut addr in pending {
         match connect_with_timeout(&addr.address, connect_timeout){
             Ok(stream)=>{
                 // Use blocking sockets for the sender side.
@@ -861,19 +1062,53 @@ fn append_streams(streams: &mut WriteStreamList,
                         continue;
                     }
                 };
+                // If an older live WriteStream exists for this slot (e.g. listener restarted on a
+                // new port before the old socket observed EOF), shut it down and preserve its
+                // unacked messages so nothing is lost on rebind.
+                let mut prev_unacked: Vec<Message> = Vec::new();
+                if let Some(old_arc) = streams.get(addr.ix) {
+                    let mut old = old_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if !old.is_closed {
+                        if let Some(tcp) = old.stream.as_ref() {
+                            let _ = tcp.shutdown(std::net::Shutdown::Both);
+                        }
+                        old.stream = Arc::new(None);
+                        prev_unacked = old.unacked.drain(..).collect();
+                        old.sync_unacked_count();
+                        old.has_close_request = true;
+                        old.is_closed = true;
+                    }
+                }
                 match db.lock().unwrap_or_else(|e| e.into_inner()).load_messages_for_sender(&mempool, addr.connection_key){
                     Ok(mut mess_from_db) => {
                         let mut mess_lock = messages.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(slot) = mess_lock.get_mut(addr.ix) {
+                            mess_from_db.append(&mut prev_unacked);
                             if let Some(mut mess_for_send) = slot.take() {
                                 mess_from_db.append(&mut mess_for_send);
                             }
                             *slot = Some(mess_from_db);
                         } else {
+                            for m in prev_unacked {
+                                m.free(&mempool);
+                            }
                             print_error!(&format!("append_streams: messages index out of bounds {}", addr.ix));
                         }
                     },
                     Err(err)=>{
+                        if !prev_unacked.is_empty() {
+                            let mut mess_lock = messages.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(slot) = mess_lock.get_mut(addr.ix) {
+                                if let Some(mut mess_for_send) = slot.take() {
+                                    prev_unacked.append(&mut mess_for_send);
+                                }
+                                *slot = Some(prev_unacked);
+                            } else {
+                                for m in prev_unacked {
+                                    m.free(&mempool);
+                                }
+                            }
+                        }
                         print_error!(&format!("db.load_messages_for_sender, {} {}", addr.address, err));
                         if status_emitter.is_enabled() {
                             let err_s = err.to_string();
@@ -917,6 +1152,7 @@ fn append_streams(streams: &mut WriteStreamList,
                                                        connection_key: addr.connection_key,  
                                                        address: addr.address.clone(),
                                                        topic: addr.topic.clone(),
+                                                       listener_name: addr.listener_name.clone(),
                                                        stream: Arc::new(Some(stream)), 
                                                        last_send_mess_number: last_ack_mess_number,
                                                        last_mess_number: last_ack_mess_number,
@@ -929,6 +1165,34 @@ fn append_streams(streams: &mut WriteStreamList,
                 streams[addr.ix] = Arc::new(Mutex::new(wstream));                
             },
             Err(_err)=>{
+                // Fallback if `client_connected` was missed: check if the peer registered a new
+                // address in the store catalog under the same listener_name.
+                let mut rebound_to: Option<String> = None;
+                if !addr.listener_name.is_empty() {
+                    let topic = route_label(&addr.topic);
+                    let mut db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Ok(dir) = db_guard.get_topic_directory(&topic) {
+                        if let Some((new_addr, _)) = dir
+                            .into_iter()
+                            .find(|(a, name)| name == &addr.listener_name && a != &addr.address)
+                        {
+                            let _ = db_guard.remove_sender_listener(&topic, &addr.listener_name, &addr.address);
+                            let _ = db_guard.save_listener_for_sender(&new_addr, &topic, &addr.listener_name);
+                            rebound_to = Some(new_addr);
+                        }
+                    }
+                }
+                if let Some(new_addr) = rebound_to {
+                    let old_addr = std::mem::replace(&mut addr.address, new_addr.clone());
+                    rebound_addrs
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((addr.ix, old_addr, new_addr));
+                    has_rebound_addrs.store(true, Ordering::Release);
+                    is_new_addr.store(true, Ordering::Relaxed);
+                    addrs_lost.push(addr);
+                    continue;
+                }
                 if let Ok(mut failed) = failed_addrs.lock() {
                     failed.insert(addr.address.clone());
                 }
@@ -960,9 +1224,14 @@ fn append_streams(streams: &mut WriteStreamList,
             }
         }
     }
-    // Re-queue failures; keep any addresses pushed by ensure_send_route while we were connecting.
+    // Re-queue failures; keep any addresses pushed by ensure_send_route / rebind_slot while we were connecting.
     if !addrs_lost.is_empty() {
-        addrs.lock().unwrap_or_else(|e| e.into_inner()).extend(addrs_lost);
+        let mut q = addrs.lock().unwrap_or_else(|e| e.into_inner());
+        for lost in addrs_lost {
+            if !q.iter().any(|a| a.ix == lost.ix) {
+                q.push(lost);
+            }
+        }
     }
 }
 
@@ -1228,16 +1497,20 @@ fn check_streams_close(streams: &mut WriteStreamList,
                 StatusMsg::StreamClosed,
                 &[&address],
             );
-            addrs_new
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(Address{
-                    ix,
-                    connection_key,
-                    address,
-                    topic,
-                    unacked_count: stream.unacked_count.clone(),
-                });
+            let listener_name = stream.listener_name.clone();
+            {
+                let mut q = addrs_new.lock().unwrap_or_else(|e| e.into_inner());
+                if !q.iter().any(|a| a.ix == ix) {
+                    q.push(Address{
+                        ix,
+                        connection_key,
+                        address,
+                        topic,
+                        listener_name,
+                        unacked_count: stream.unacked_count.clone(),
+                    });
+                }
+            }
         
             stream.is_closed = true;
         }
@@ -1583,6 +1856,7 @@ mod tests {
             connection_key: 777,
             address: addr.to_string(),
             topic: route_topic("test_topic"),
+            listener_name: String::new(),
             stream: Arc::new(Some(server)),
             last_send_mess_number: 0,
             last_mess_number: 0,
@@ -1615,7 +1889,7 @@ mod tests {
 
         let mut out = Vec::new();
         let mut scratch = Vec::new();
-        let len = received.get_data(&recv_mempool, &mut out, &mut scratch);
+        let len = received.get_data(&recv_mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(&out[..len], b"hello");
 
         // For "at most once" we should not requeue the message after successful send.
@@ -1648,6 +1922,7 @@ mod tests {
             connection_key: 888,
             address: addr.to_string(),
             topic: route_topic("test_topic"),
+            listener_name: String::new(),
             stream: Arc::new(Some(server)),
             last_send_mess_number: 0,
             // Not yet confirmed by receiver (db update would set this later).
@@ -1713,6 +1988,7 @@ mod tests {
             connection_key: 999,
             address: addr.to_string(),
             topic: route_topic("test_topic"),
+            listener_name: String::new(),
             stream: Arc::new(Some(server)),
             last_send_mess_number: 0,
             last_mess_number: 0,
@@ -1780,6 +2056,7 @@ mod tests {
             connection_key: 999,
             address: addr.to_string(),
             topic: route_topic("test_topic"),
+            listener_name: String::new(),
             stream: Arc::new(Some(server)),
             last_send_mess_number: 0,
             last_mess_number: 0,
@@ -1855,6 +2132,7 @@ mod tests {
             connection_key: 5,
             address: addr.to_string(),
             topic: route_topic("test_topic"),
+            listener_name: String::new(),
             stream: Arc::new(Some(server)),
             last_send_mess_number: 1,
             last_mess_number: 0,
@@ -1944,6 +2222,7 @@ mod tests {
             connection_key: 0,
             address: "127.0.0.1:0".to_string(),
             topic: route_topic(""),
+            listener_name: String::new(),
             stream: Arc::new(None),
             last_send_mess_number: 0,
             last_mess_number: 0,
@@ -2169,12 +2448,16 @@ mod tests {
             connection_key: 55,
             address: addr.clone(),
             topic: Arc::new(Mutex::new("rx_poison".to_string())),
+            listener_name: String::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }]));
         let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![Some(Vec::new())]));
         let failed_addrs = Arc::new(Mutex::new(HashSet::new()));
         let has_failed = Arc::new(AtomicBool::new(false));
 
+        let rebound = Arc::new(Mutex::new(Vec::new()));
+        let has_rebound = Arc::new(AtomicBool::new(false));
+        let is_new_addr = Arc::new(AtomicBool::new(false));
         append_streams(
             &mut streams,
             &mut addrs,
@@ -2183,6 +2466,9 @@ mod tests {
             &mempools,
             &failed_addrs,
             &has_failed,
+            &rebound,
+            &has_rebound,
+            &is_new_addr,
             &StatusEmitter::new(),
         );
         assert_eq!(

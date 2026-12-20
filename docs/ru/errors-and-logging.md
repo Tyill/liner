@@ -96,7 +96,7 @@ Error <file>:<line>: <message>
 | Сбой TCP connect / закрытие потока / flush / паника рабочего потока (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, плюс stderr / log hook |
 | Синхронная постановка в очередь отклонена из-за переполнения очереди пира | Синхронный **`LNR_ERR_BUSY`** и статус **`LNR_SENDER_BUSY`** (если установлен status callback) |
 | Фоновые ошибки хранилища на reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, плюс stderr / log hook |
-| Фоновые ошибки хранилища на ack/lookup, сбой `poll.poll` или паника рабочего потока (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, плюс stderr / log hook |
+| Фоновые ошибки хранилища на ack/lookup, сбой `poll.poll`, отброшенный кадр (превышен лимит / ошибка декодирования) или паника рабочего потока (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, плюс stderr / log hook |
 
 Status callback **не** заменяет sync-коды возврата. Виды событий и фильтр связанных топиков — в [using-the-api.md](using-the-api.md) (*Колбэк статусов / фоновых ошибок*).
 

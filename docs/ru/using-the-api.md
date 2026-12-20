@@ -224,7 +224,7 @@ void (*)(int kind, const char* topic, const char* peer, const char* message, lnr
 | `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** сбой TCP connect или закрытие потока |
 | `LNR_SENDER_STORE_ERROR` (6) | **Sender:** фоновая ошибка хранилища (reconnect / persist) |
 | `LNR_SENDER_SEND_ERROR` (7) | **Sender:** сбой write/flush после принятого send или паника рабочего потока sender |
-| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** фоновая ошибка хранилища (ack / lookup), сбой `poll.poll` или паника рабочего потока listener |
+| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** фоновая ошибка хранилища (ack / lookup), сбой `poll.poll`, отброшенный кадр (превышен лимит размера / ошибка декодирования) или паника рабочего потока listener |
 | `LNR_SENDER_BUSY` (9) | **Sender:** in-memory очередь отправки на пира заполнена (`max_send_queue`) |
 
 **Фильтр «связанных» топиков (только peer-kinds):** события `LNR_PEER_*` доставляются только по топикам, на которые этот клиент уже **отправлял**, **подписывался** или делал **`refresh_address_topic`**. Internal channel по-прежнему рассылает control-события всем для обновления кэша; фильтр действует только на user status callback. Локальные ошибки sender/listener этим фильтром не режутся.

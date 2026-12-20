@@ -18,12 +18,23 @@ pub struct FrameReadState {
     hdr_got: u8,
     mem_pos: usize,
     mem_fill: usize,
+    /// When a wire frame length exceeds `max_message_size`, we drain its entire body
+    /// without allocating in `mempool`, keeping only the first 8 bytes (`number_mess`)
+    /// so the listener can advance the cursor, log/report the drop, and keep the TCP
+    /// connection open for subsequent frames.
+    skip_remaining: usize,
+    skip_num_buf: [u8; 8],
+    skip_num_got: u8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FeedOutcome {
     NeedMore,
     Frame { mem_pos: usize, mem_len: usize },
+    /// Wire frame length exceeded `max_message_size`; its body was drained without
+    /// allocation and `number_mess` was read from the start of the body so the listener
+    /// can drop/advance cursor and report via `status_cb` without closing the stream.
+    TooLarge { number_mess: u64 },
     Shutdown,
 }
 
@@ -41,6 +52,9 @@ impl FrameReadState {
             hdr_got: 0,
             mem_pos: 0,
             mem_fill: 0,
+            skip_remaining: 0,
+            skip_num_buf: [0; 8],
+            skip_num_got: 0,
         }
     }
 
@@ -60,6 +74,30 @@ impl FrameReadState {
         *self = Self::new();
     }
 
+    fn feed_skip(&mut self, data: &[u8]) -> (usize, FeedOutcome) {
+        let mut consumed = 0usize;
+        if self.skip_num_got < 8 {
+            let need = (8 - self.skip_num_got as usize).min(self.skip_remaining);
+            let take = need.min(data.len());
+            let start = self.skip_num_got as usize;
+            self.skip_num_buf[start..start + take].copy_from_slice(&data[..take]);
+            self.skip_num_got += take as u8;
+            self.skip_remaining -= take;
+            consumed += take;
+        }
+        if self.skip_remaining > 0 && consumed < data.len() {
+            let take = self.skip_remaining.min(data.len() - consumed);
+            self.skip_remaining -= take;
+            consumed += take;
+        }
+        if self.skip_remaining == 0 {
+            let number_mess = u64::from_be_bytes(self.skip_num_buf);
+            *self = Self::new();
+            return (consumed, FeedOutcome::TooLarge { number_mess });
+        }
+        (consumed, FeedOutcome::NeedMore)
+    }
+
     /// Consume a prefix of `data`. Returns bytes used and whether a frame finished,
     /// more input is needed, or the stream should be closed.
     pub fn feed(&mut self, data: &[u8], mempool: &Arc<Mutex<Mempool>>) -> (usize, FeedOutcome) {
@@ -67,6 +105,10 @@ impl FrameReadState {
             return (0, FeedOutcome::NeedMore);
         }
         let mut consumed = 0usize;
+
+        if self.skip_remaining > 0 {
+            return self.feed_skip(data);
+        }
 
         if self.msize == 0 {
             let need = 4 - self.hdr_got as usize;
@@ -79,12 +121,30 @@ impl FrameReadState {
                 return (consumed, FeedOutcome::NeedMore);
             }
             let msg_len = u32::from_be_bytes(self.hdr) as usize;
-            if msg_len == 0 || msg_len > settings::max_message_size() {
+            if msg_len == 0 {
                 print_error!(&format!(
                     "invalid bytestream length: {} (max {})",
                     msg_len,
                     settings::max_message_size()
                 ));
+                *self = Self::new();
+                return (consumed, FeedOutcome::Shutdown);
+            }
+            if msg_len > settings::max_message_size() {
+                print_error!(&format!(
+                    "invalid bytestream length: {} (max {})",
+                    msg_len,
+                    settings::max_message_size()
+                ));
+                // If the frame is large enough to contain a u64 message number, drain
+                // its body without allocating so the listener can advance the cursor,
+                // report the drop, and keep reading subsequent frames on the same TCP.
+                if msg_len >= std::mem::size_of::<u64>() {
+                    self.skip_remaining = msg_len;
+                    self.skip_num_got = 0;
+                    let (used, outcome) = self.feed_skip(&data[consumed..]);
+                    return (consumed + used, outcome);
+                }
                 *self = Self::new();
                 return (consumed, FeedOutcome::Shutdown);
             }
@@ -651,6 +711,13 @@ mod tests {
 
     #[test]
     fn feed_rejects_zero_and_too_large_length() {
+        struct MaxSizeGuard(usize);
+        impl Drop for MaxSizeGuard {
+            fn drop(&mut self) {
+                settings::set_max_message_size(self.0);
+            }
+        }
+
         let mp = mp();
         let mut st = FrameReadState::new();
         let (n, o) = st.feed(&0u32.to_be_bytes(), &mp);
@@ -658,12 +725,68 @@ mod tests {
         assert_eq!(o, FeedOutcome::Shutdown);
 
         let _lock = settings::test_limits_lock();
+        let _guard = MaxSizeGuard(settings::max_message_size());
+        assert!(settings::set_max_message_size(64));
+
+        let body_len: usize = 80;
+        let num: u64 = 0x0102_0304_0506_0708;
+        let mut oversized = Vec::with_capacity(4 + body_len);
+        oversized.extend_from_slice(&(body_len as u32).to_be_bytes());
+        oversized.extend_from_slice(&num.to_be_bytes());
+        oversized.resize(4 + body_len, 0xAB);
+
+        let next_payload = b"next_ok";
+        let next_frame = wire_frame(next_payload);
+        let mut combined = oversized.clone();
+        combined.extend_from_slice(&next_frame);
+
+        // Single buffer containing oversized frame + subsequent valid frame.
         let mut st = FrameReadState::new();
-        let too_big = (settings::max_message_size() as u32).saturating_add(1);
-        let (n, o) = st.feed(&too_big.to_be_bytes(), &mp);
-        assert_eq!(n, 4);
-        assert_eq!(o, FeedOutcome::Shutdown);
+        let (n, o) = st.feed(&combined, &mp);
+        assert_eq!(n, oversized.len());
+        assert_eq!(o, FeedOutcome::TooLarge { number_mess: num });
         assert!(!st.has_in_progress_alloc());
+
+        let (n_next, o_next) = st.feed(&combined[n..], &mp);
+        assert_eq!(n_next, next_frame.len());
+        match o_next {
+            FeedOutcome::Frame { mem_pos, mem_len } => {
+                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), next_payload);
+            }
+            other => panic!("expected next frame after skip, got {:?}", other),
+        }
+
+        // Split across chunks: 4B length, 3B + 5B of message number, 40B body, then 32B tail + next frame.
+        let mut st = FrameReadState::new();
+        let (n1, o1) = st.feed(&combined[..4], &mp);
+        assert_eq!((n1, o1), (4, FeedOutcome::NeedMore));
+        assert!(!st.has_in_progress_alloc());
+
+        let (n2, o2) = st.feed(&combined[4..7], &mp);
+        assert_eq!((n2, o2), (3, FeedOutcome::NeedMore));
+        assert!(!st.has_in_progress_alloc());
+
+        let (n3, o3) = st.feed(&combined[7..12], &mp);
+        assert_eq!((n3, o3), (5, FeedOutcome::NeedMore));
+        assert!(!st.has_in_progress_alloc());
+
+        let (n4, o4) = st.feed(&combined[12..52], &mp);
+        assert_eq!((n4, o4), (40, FeedOutcome::NeedMore));
+        assert!(!st.has_in_progress_alloc());
+
+        let (n5, o5) = st.feed(&combined[52..], &mp);
+        assert_eq!(n5, 32);
+        assert_eq!(o5, FeedOutcome::TooLarge { number_mess: num });
+        assert!(!st.has_in_progress_alloc());
+
+        let (n6, o6) = st.feed(&combined[52 + n5..], &mp);
+        assert_eq!(n6, next_frame.len());
+        match o6 {
+            FeedOutcome::Frame { mem_pos, mem_len } => {
+                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), next_payload);
+            }
+            other => panic!("expected next frame after split skip, got {:?}", other),
+        }
     }
 
     #[test]

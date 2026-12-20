@@ -552,20 +552,29 @@ impl Redis {
     }
 
     pub fn load_messages_for_sender(&mut self, mempool: &Arc<Mutex<Mempool>>, connection_key: i32)->RedisResult<Vec<Message>>{
-        let dbconn = self.get_dbconn()?; 
-        let llen: Option<usize> = dbconn.llen(&format!("lnr_connection:{}:messages", connection_key))?;
+        let dbconn = self.get_dbconn()?;
+        let key = format!("lnr_connection:{}:messages", connection_key);
+        let llen: usize = dbconn.llen(&key)?;
         let mut out = Vec::new();
-        if let Some(llen) = llen{
-            let buff: Vec<Vec<u8>> = dbconn.lpop(&format!("lnr_connection:{}:messages", connection_key), core::num::NonZeroUsize::new(llen))?;
-            for b in buff{
+        if llen > 0 {
+            let buff: Vec<Vec<u8>> = dbconn.lrange(&key, 0, (llen as isize) - 1)?;
+            let count = buff.len();
+            for b in buff {
                 let mut is_shutdown = false;
-                if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown){
+                if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
                     out.push(mess);
-                }else{
-                    print_error!("!Message::from_stream");
+                } else {
+                    print_error!("redis load_messages_for_sender: !Message::from_stream");
+                    return Err(redis::RedisError::from((
+                        redis::ErrorKind::TypeError,
+                        "failed to decode stored message",
+                    )));
                 }
             }
-        }        
+            if count > 0 {
+                let _: () = dbconn.ltrim(&key, count as isize, -1)?;
+            }
+        }
         Ok(out)
     }
 

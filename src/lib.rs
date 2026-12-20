@@ -753,10 +753,11 @@ pub unsafe extern "C" fn lnr_list_addresses(
             return false;
         }
         if topic.is_null() {
-            print_error!("null pointer argument");
+            (*client).set_ffi_invalid_arg("null pointer argument");
             return false;
         }
         let Ok(topic) = CStr::from_ptr(topic).to_str() else {
+            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
         };
         let Some(rows) = (*client).list_addresses(topic) else {
@@ -950,6 +951,7 @@ pub unsafe extern "C" fn lnr_set_advertise_addr(client: *mut Client, addr: *cons
             return (*client).set_advertise_addr(None);
         }
         let Ok(addr) = CStr::from_ptr(addr).to_str() else {
+            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
         };
         (*client).set_advertise_addr(Some(addr))
@@ -1058,15 +1060,15 @@ pub unsafe extern "C" fn lnr_send_to(client: *mut Client,
             return false;
         }
         if topic.is_null() || (data_size > 0 && data.is_null()) {
-            print_error!("null pointer argument");
+            (*client).set_ffi_invalid_arg("null pointer argument");
             return false;
         }
-        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-        if topic.is_empty(){
-            print_error!("topic name empty");
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else {
+            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
-        }
-        // Empty payload is rejected inside Client (`LNR_ERR_INVALID_ARG`); allow null `data` when size is 0.
+        };
+        // Empty topic and empty payload are rejected inside Client (`LNR_ERR_INVALID_ARG`);
+        // allow null `data` when size is 0.
         let data = if data_size == 0 {
             &[][..]
         } else {
@@ -1094,14 +1096,13 @@ pub unsafe extern "C" fn lnr_send_all(client: *mut Client,
             return false;
         }
         if topic.is_null() || (data_size > 0 && data.is_null()) {
-            print_error!("null pointer argument");
+            (*client).set_ffi_invalid_arg("null pointer argument");
             return false;
         }
-        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-        if topic.is_empty(){
-            print_error!("topic.is_empty()");
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else {
+            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
-        }
+        };
         let data = if data_size == 0 {
             &[][..]
         } else {
@@ -1126,14 +1127,13 @@ pub unsafe extern "C" fn lnr_subscribe(client: *mut Client,
             return false;
         }
         if topic.is_null() {
-            print_error!("null pointer argument");
+            (*client).set_ffi_invalid_arg("null pointer argument");
             return false;
         }
-        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-        if topic.is_empty(){
-            print_error!("topic.is_empty()");
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else {
+            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
-        }
+        };
         (*client).subscribe(topic)
     })
 }
@@ -1153,14 +1153,13 @@ pub unsafe extern "C" fn lnr_unsubscribe(client: *mut Client,
             return false;
         }
         if topic.is_null() {
-            print_error!("null pointer argument");
+            (*client).set_ffi_invalid_arg("null pointer argument");
             return false;
         }
-        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-        if topic.is_empty(){
-            print_error!("topic.is_empty()");
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else {
+            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
-        }
+        };
         (*client).unsubscribe(topic)
     })
 }
@@ -1180,14 +1179,13 @@ pub unsafe extern "C" fn lnr_refresh_address_topic(client: *mut Client,
             return false;
         }
         if topic.is_null() {
-            print_error!("null pointer argument");
+            (*client).set_ffi_invalid_arg("null pointer argument");
             return false;
         }
-        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return false; };
-        if topic.is_empty(){
-            print_error!("topic.is_empty()");
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else {
+            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
-        }
+        };
         (*client).refresh_address_topic(topic)
     })
 }
@@ -1427,6 +1425,94 @@ mod tests {
         assert!(rx.stop());
         drop(tx);
         drop(rx);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ffi_early_rejects_set_invalid_arg_last_error() {
+        use std::ffi::CString;
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_ffi_early_err_{}_{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cname = CString::new("ffi_err_c").unwrap();
+        let topic = CString::new("ffi_err_t").unwrap();
+        let addr = CString::new("127.0.0.1:0").unwrap();
+        let db = CString::new(db_path.to_str().unwrap()).unwrap();
+        let empty = CString::new("").unwrap();
+        let valid_topic = CString::new("other_t").unwrap();
+        let bad_utf8: [i8; 2] = [-1i8, 0];
+        let payload = b"abc";
+
+        unsafe {
+            let client = lnr_new_client_sqlite(
+                cname.as_ptr(),
+                topic.as_ptr(),
+                addr.as_ptr(),
+                db.as_ptr(),
+                empty.as_ptr(),
+            );
+            assert!(!client.is_null());
+
+            let invalid = ErrorCode::InvalidArg as i32;
+
+            assert!(!lnr_subscribe(client, std::ptr::null()));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_subscribe(client, empty.as_ptr()));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_unsubscribe(client, bad_utf8.as_ptr()));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_send_to(
+                client,
+                std::ptr::null(),
+                payload.as_ptr(),
+                payload.len(),
+                false
+            ));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_send_to(
+                client,
+                valid_topic.as_ptr(),
+                std::ptr::null(),
+                payload.len(),
+                false
+            ));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_send_to(
+                client,
+                empty.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+                false
+            ));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_send_all(
+                client,
+                valid_topic.as_ptr(),
+                std::ptr::null(),
+                payload.len(),
+                false
+            ));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_set_advertise_addr(client, bad_utf8.as_ptr()));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(lnr_delete_client(client));
+        }
+
         let _ = std::fs::remove_file(&db_path);
     }
 }

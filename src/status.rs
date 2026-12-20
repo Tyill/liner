@@ -40,6 +40,7 @@ pub enum StatusMsg {
     GetLastMessNumberForListener,
     GetSenderTopicByConnectionKey,
     SendQueueFull,
+    ListenerFrameDropped,
 }
 
 /// Template strings for [`StatusMsg`]. Placeholders are `{}` in order of `args`.
@@ -83,6 +84,10 @@ fn status_msg_templates() -> &'static HashMap<StatusMsg, &'static str> {
                 "get_sender_topic conn_key {}: {}",
             ),
             (StatusMsg::SendQueueFull, "send queue full"),
+            (
+                StatusMsg::ListenerFrameDropped,
+                "dropped invalid frame #{} (connection_key {}): {}",
+            ),
         ])
     })
 }

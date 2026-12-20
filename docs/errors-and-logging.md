@@ -96,7 +96,7 @@ These channels answer different questions:
 | TCP connect fail / stream close / write flush fail / sender worker panic (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, plus stderr / log hook |
 | Sync enqueue rejected because peer send queue is full | Sync **`LNR_ERR_BUSY`** and status **`LNR_SENDER_BUSY`** (when a status cb is set) |
 | Background store errors on reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, plus stderr / log hook |
-| Background store errors on ack/lookup, `poll.poll` failure, or listener worker panic (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, plus stderr / log hook |
+| Background store errors on ack/lookup, `poll.poll` failure, dropped frame (oversized / decode error), or listener worker panic (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, plus stderr / log hook |
 
 The status callback does **not** replace sync return codes. See [using-the-api.md](using-the-api.md) (*Status / background-error callback*) for kinds and the related-topic filter.
 

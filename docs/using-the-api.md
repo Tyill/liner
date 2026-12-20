@@ -225,7 +225,7 @@ All string pointers are valid **only during the call**.
 | `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** TCP connect fail or stream close |
 | `LNR_SENDER_STORE_ERROR` (6) | **Sender:** background store error (reconnect / persist) |
 | `LNR_SENDER_SEND_ERROR` (7) | **Sender:** write/flush failure after an accepted send, or sender worker panic |
-| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** background store error (ack / lookup), `poll.poll` failure, or listener worker panic |
+| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** background store error (ack / lookup), `poll.poll` failure, dropped frame (oversized / decode error), or listener worker panic |
 | `LNR_SENDER_BUSY` (9) | **Sender:** in-memory send queue full for a peer (`max_send_queue`) |
 
 **Related-topic filter (peer kinds only):** `LNR_PEER_*` events are delivered only for topics this client has previously **sent to**, **subscribed to**, or **refreshed** via `refresh_address_topic`. The internal channel still fans out control events to all peers for cache refresh; the filter applies only to the user status callback. Local sender/listener error kinds are not filtered that way.

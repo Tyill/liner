@@ -201,7 +201,7 @@ enum {
     LNR_SENDER_STORE_ERROR = 6,
     /** Sender: write/flush failure after an accepted send, or sender worker panic. */
     LNR_SENDER_SEND_ERROR = 7,
-    /** Listener: background store error (ack / lookup), poll.poll failure, or listener worker panic. */
+    /** Listener: background store error (ack / lookup), poll.poll failure, dropped frame (oversized / decode error), or listener worker panic. */
     LNR_LISTENER_STORE_ERROR = 8,
     /** Sender: in-memory send queue full for a peer (`max_send_queue`). */
     LNR_SENDER_BUSY = 9

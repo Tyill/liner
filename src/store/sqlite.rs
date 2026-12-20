@@ -814,21 +814,21 @@ impl Store for Sqlite {
             return Ok(Vec::new());
         }
         let max_id = pairs.last().unwrap().0;
+        let mut out = Vec::with_capacity(pairs.len());
+        for (_, b) in &pairs {
+            let mut is_shutdown = false;
+            if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
+                out.push(mess);
+            } else {
+                print_error!("sqlite load_messages_for_sender: !Message::from_stream");
+                return Err(DbError::new("failed to decode stored message in conn_messages"));
+            }
+        }
         map_sql(tx.execute(
             "DELETE FROM conn_messages WHERE connection_key = ?1 AND id <= ?2",
             params![connection_key, max_id],
         ))?;
         map_sql(tx.commit())?;
-
-        let mut out = Vec::new();
-        for (_, b) in pairs {
-            let mut is_shutdown = false;
-            if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
-                out.push(mess);
-            } else {
-                print_error!("!Message::from_stream");
-            }
-        }
         Ok(out)
     }
 
@@ -1444,5 +1444,35 @@ mod tests {
         drop(sender);
         drop(peer);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sqlite_load_messages_for_sender_preserves_rows_on_corrupt_payload() {
+        let mut store = Sqlite::new("sender_corrupt", ":memory:").unwrap();
+        store.set_source_topic("src_t");
+
+        let ck = 77i32;
+        let pool = Arc::new(Mutex::new(Mempool::new()));
+        let msg = Message::new(pool.clone(), ck, 10, 1, b"valid-body", true).unwrap();
+        store
+            .save_messages_from_sender(&pool, ck, vec![msg])
+            .unwrap();
+
+        store
+            .conn
+            .execute(
+                "INSERT INTO conn_messages(connection_key, payload) VALUES (?1, ?2)",
+                rusqlite::params![ck, b"corrupt-non-bincode-payload".as_slice()],
+            )
+            .unwrap();
+
+        let res = store.load_messages_for_sender(&pool, ck);
+        assert!(res.is_err(), "expected decode error on corrupt payload");
+
+        assert_eq!(
+            store.count_pending_messages(ck).unwrap(),
+            2,
+            "corrupt load must not delete valid or corrupt rows"
+        );
     }
 }

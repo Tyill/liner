@@ -15,21 +15,66 @@ const CONNECTION_KEY_POS: usize = 8;
 /// Bytes of a wire frame (u32 length prefix + body) needed by [`connection_key_from_wire`].
 pub const WIRE_CONNECTION_KEY_END: usize = 4 + CONNECTION_KEY_POS + 4;
 
-/// `connection_key` from the start of a wire frame, u32 length prefix included.
-/// `None` if fewer than [`WIRE_CONNECTION_KEY_END`] bytes or the frame length is invalid.
-pub fn connection_key_from_wire(frame: &[u8]) -> Option<i32> {
-    let frame = frame.get(..WIRE_CONNECTION_KEY_END)?;
+/// Reason a listener rejected/dropped a frame during decode or header check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameDropReason {
+    DecodeError,
+    TooLarge,
+    InvalidFrame,
+}
+
+impl FrameDropReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DecodeError => "decode error",
+            Self::TooLarge => "payload exceeds listener max_message_size",
+            Self::InvalidFrame => "invalid frame",
+        }
+    }
+}
+
+/// Result of inspecting the first [`WIRE_CONNECTION_KEY_END`] bytes of a wire frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireHeaderPeek {
+    Ok(i32),
+    TooLarge { number_mess: u64, connection_key: i32 },
+    Invalid,
+}
+
+/// Inspect the start of a wire frame (u32 length prefix + `number_mess` + `connection_key`).
+/// Distinguishes an oversized frame (where `number_mess` and `connection_key` are still usable
+/// to advance the peer cursor and report the drop) from invalid framing.
+pub fn inspect_wire_header(frame: &[u8]) -> WireHeaderPeek {
+    let Some(frame) = frame.get(..WIRE_CONNECTION_KEY_END) else {
+        return WireHeaderPeek::Invalid;
+    };
     let body_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
-    if body_len < framed_body_size_raw(0) || body_len > settings::max_message_size() {
-        return None;
+    if body_len < framed_body_size_raw(0) {
+        return WireHeaderPeek::Invalid;
     }
     let key_pos = 4 + CONNECTION_KEY_POS;
-    Some(i32::from_be_bytes(frame[key_pos..key_pos + 4].try_into().unwrap()))
+    let connection_key = i32::from_be_bytes(frame[key_pos..key_pos + 4].try_into().unwrap());
+    if body_len > settings::max_message_size() {
+        let number_mess = u64::from_be_bytes(frame[4..12].try_into().unwrap());
+        return WireHeaderPeek::TooLarge { number_mess, connection_key };
+    }
+    WireHeaderPeek::Ok(connection_key)
+}
+
+/// `connection_key` from the start of a wire frame, u32 length prefix included.
+/// `None` if fewer than [`WIRE_CONNECTION_KEY_END`] bytes or the frame length is invalid.
+#[cfg(test)]
+pub fn connection_key_from_wire(frame: &[u8]) -> Option<i32> {
+    match inspect_wire_header(frame) {
+        WireHeaderPeek::Ok(ck) => Some(ck),
+        WireHeaderPeek::TooLarge { .. } | WireHeaderPeek::Invalid => None,
+    }
 }
 
 /// Uncompressed framed message body size for a raw application payload
 /// (what the bytestream `u32` length header carries — excludes that outer length itself).
-/// Compression can only shrink the body; use this for early send-side rejection.
+/// [`Message::new`] only uses compressed bytes when strictly smaller than the raw payload,
+/// so the encoded wire body never exceeds this size.
 pub fn framed_body_size_raw(payload_len: usize) -> usize {
     HEADER_LEN
         .saturating_add(std::mem::size_of::<u32>())
@@ -74,7 +119,9 @@ impl Message{
         let mut cdata: Option<Vec<u8>> = None;
         if data.len() > settings::compress_threshold(){
             if let Some(compressed) = compress(data) {
-                cdata = Some(compressed);
+                if compressed.len() < data.len() {
+                    cdata = Some(compressed);
+                }
             }
         }
         let mut data_len = data.len() + std::mem::size_of::<u32>();
@@ -226,21 +273,29 @@ impl Message{
         bytestream::write_stream(stream, self.mem_alloc_pos, self.mem_alloc_length, mempool)       
     }
 
-    pub fn get_data(&self, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>)->usize{ 
+    pub fn wire_body_len(&self) -> usize {
+        self.mem_alloc_length
+    }
+
+    pub fn get_data(&self, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Option<usize> {
+        self.get_data_result(mempool, out, scratch).ok()
+    }
+
+    pub fn get_data_result(&self, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
         let data_pos = data_pos();
-        let size_u32 = std::mem::size_of::<u32>() as usize;
+        let size_u32 = std::mem::size_of::<u32>();
         if self.mem_alloc_length < data_pos + size_u32 {
             print_error!("get_data: alloc shorter than header+len");
-            return 0;
+            return Err(FrameDropReason::InvalidFrame);
         }
         let compressed = self.is_compressed();
         let Ok(mp) = mempool.lock() else {
-            return 0;
+            return Err(FrameDropReason::DecodeError);
         };
         let data_len = mp.read_u32(self.mem_alloc_pos + data_pos) as usize;
         if data_pos + size_u32 + data_len > self.mem_alloc_length {
             print_error!("get_data: payload overruns alloc");
-            return 0;
+            return Err(FrameDropReason::InvalidFrame);
         }
         let payload_off = self.mem_alloc_pos + data_pos + size_u32;
         if compressed {
@@ -251,11 +306,39 @@ impl Message{
             drop(mp);
             // Vec as Write appends; leftover bytes would leak into the callback length.
             out.clear();
-            match zstd::stream::copy_decode(&scratch[..data_len], &mut *out) {
-                Ok(_) => out.len(),
+            let max_payload = settings::max_message_size();
+            let decoder = match zstd::stream::Decoder::new(&scratch[..data_len]) {
+                Ok(d) => d,
+                Err(err) => {
+                    print_error!(format!("decompress init error, dsz {}, err {}", data_len, err));
+                    return Err(FrameDropReason::DecodeError);
+                }
+            };
+            let limit = (max_payload as u64).saturating_add(1);
+            let mut limited = decoder.take(limit);
+            match limited.read_to_end(out) {
+                Ok(_) => {
+                    if out.len() > max_payload {
+                        print_error!(format!(
+                            "decompress error: payload exceeds max_message_size ({} > {})",
+                            out.len(),
+                            max_payload
+                        ));
+                        out.clear();
+                        if out.capacity() > max_payload {
+                            out.shrink_to(max_payload);
+                        }
+                        return Err(FrameDropReason::TooLarge);
+                    }
+                    Ok(out.len())
+                }
                 Err(err) => {
                     print_error!(format!("decompress error, dsz {}, err {}", data_len, err));
-                    0
+                    out.clear();
+                    if out.capacity() > max_payload {
+                        out.shrink_to(max_payload);
+                    }
+                    Err(FrameDropReason::DecodeError)
                 }
             }
         } else {
@@ -263,7 +346,7 @@ impl Message{
                 out.resize(data_len, 0);
             }
             mp.read_data(payload_off, &mut out[..data_len]);
-            data_len
+            Ok(data_len)
         }
     }
         
@@ -356,7 +439,7 @@ mod tests {
 
         let mut out = Vec::new();
         let mut scratch = Vec::new();
-        let len = decoded.get_data(&mempool, &mut out, &mut scratch);
+        let len = decoded.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(&out[..len], payload);
     }
 
@@ -405,7 +488,7 @@ mod tests {
         let msg = Message::new(mempool.clone(), 1, 1, 1, payload, false).unwrap();
         let mut out = vec![0u8; 1];
         let mut scratch = Vec::new();
-        let len = msg.get_data(&mempool, &mut out, &mut scratch);
+        let len = msg.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(len, payload.len());
         assert_eq!(&out[..len], payload);
     }
@@ -429,7 +512,7 @@ mod tests {
 
         let mut out = Vec::new();
         let mut scratch = Vec::new();
-        let len = decoded.get_data(&mempool, &mut out, &mut scratch);
+        let len = decoded.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(len, payload.len());
         assert_eq!(&out[..len], payload.as_slice());
     }
@@ -444,7 +527,7 @@ mod tests {
         let msg = Message::new(mempool.clone(), 1, 1, 1, &payload, false).unwrap();
         let mut out = vec![0xAAu8; 64];
         let mut scratch = Vec::new();
-        let len = msg.get_data(&mempool, &mut out, &mut scratch);
+        let len = msg.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(len, payload.len());
         assert_eq!(&out[..len], payload.as_slice());
         assert!(settings::set_compress_threshold(prev));
@@ -494,5 +577,87 @@ mod tests {
         let msg = Message::new(mempool.clone(), 1, 1, 1, b"abc", false).unwrap();
         msg.free(&mempool);
         // Drop must not double-free.
+    }
+
+    #[test]
+    fn incompressible_payload_at_limit_stays_uncompressed_and_within_limit() {
+        let _lock = settings::test_limits_lock();
+        let prev_max = settings::max_message_size();
+        let prev_thr = settings::compress_threshold();
+        assert!(settings::set_max_message_size(65_536));
+        assert!(settings::set_compress_threshold(512));
+
+        let max_payload = 65_536 - framed_body_size_raw(0);
+        // Deterministic pseudo-random (incompressible) bytes via xorshift64.
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let payload: Vec<u8> = (0..max_payload)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state & 0xff) as u8
+            })
+            .collect();
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let msg = Message::new(mempool.clone(), 1, 2, 3, &payload, true).unwrap();
+        assert!(!msg.is_compressed(), "incompressible payload must not be stored compressed");
+        assert!(msg.wire_body_len() <= 65_536);
+
+        let mut wire = Vec::new();
+        assert!(msg.to_stream(&mempool, &mut wire));
+        let mut shutdown = false;
+        let decoded = Message::from_stream(&mempool, &mut &wire[..], &mut shutdown).unwrap();
+        assert!(!shutdown);
+        let mut out = Vec::new();
+        let mut scratch = Vec::new();
+        let len = decoded.get_data(&mempool, &mut out, &mut scratch).unwrap();
+        assert_eq!(&out[..len], payload.as_slice());
+
+        assert!(settings::set_max_message_size(prev_max));
+        assert!(settings::set_compress_threshold(prev_thr));
+    }
+
+    #[test]
+    fn get_data_rejects_corrupt_and_oversized_zstd() {
+        let _lock = settings::test_limits_lock();
+        let prev_max = settings::max_message_size();
+        assert!(settings::set_max_message_size(65_536));
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        // Build a synthetic wire frame with COMPRESS flag and custom payload bytes.
+        let make_compressed_frame = |payload: &[u8]| -> Message {
+            let mut body = Vec::new();
+            body.extend_from_slice(&1u64.to_be_bytes());
+            body.extend_from_slice(&1i32.to_be_bytes());
+            body.extend_from_slice(&1i32.to_be_bytes());
+            body.push(COMPRESS | AT_LEAST_ONCE_DELIVERY);
+            body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            body.extend_from_slice(payload);
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            wire.extend_from_slice(&body);
+            let mut shutdown = false;
+            Message::from_stream(&mempool, &mut &wire[..], &mut shutdown).unwrap()
+        };
+
+        // 1. Corrupt zstd stream -> None, no phantom 0-byte delivery.
+        let corrupt = make_compressed_frame(b"not_zstd");
+        let mut out = vec![0xAA; 16];
+        let mut scratch = Vec::new();
+        assert!(corrupt.get_data(&mempool, &mut out, &mut scratch).is_none());
+        assert!(out.is_empty());
+
+        // 2. Zstd bomb: small compressed frame expanding past max_message_size (64 KiB -> 256 KiB).
+        let huge = vec![0u8; 256 * 1024];
+        let compressed = zstd::stream::encode_all(huge.as_slice(), 3).unwrap();
+        assert!(compressed.len() < 1024);
+        let bomb = make_compressed_frame(&compressed);
+        let mut out2 = Vec::new();
+        assert!(bomb.get_data(&mempool, &mut out2, &mut scratch).is_none());
+        assert!(out2.is_empty());
+        assert!(out2.capacity() <= 65_536);
+
+        assert!(settings::set_max_message_size(prev_max));
     }
 }
