@@ -116,6 +116,7 @@ pub struct Sender{
     is_alive: Arc<AtomicBool>,
     delay_write_cvar: Arc<(Mutex<bool>, Condvar)>,
     wdelay_thread: Option<JoinHandle<()>>,
+    status_emitter: StatusEmitter,
 }
 
 /// Result of enqueueing a message on the sender worklist.
@@ -293,6 +294,7 @@ impl Sender {
             is_alive,
             delay_write_cvar,
             wdelay_thread: Some(wdelay_thread),
+            status_emitter,
         }
     }
 
@@ -747,15 +749,26 @@ impl Sender {
         };
 
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        if let Ok(last_mess) = db.load_last_message_for_sender(&mempool, connection_key) {
-            if let Some(mess) = last_mess {
+        match db.load_last_message_for_sender(&mempool, connection_key) {
+            Ok(Some(mess)) => {
                 if mess.number_mess > last_mess_num {
                     last_mess_num = mess.number_mess;
                 }
                 mess.free(&mempool);
             }
-        } else {
-            print_error!("db.load_last_message_for_sender");
+            Ok(None) => {}
+            Err(err) => {
+                print_error!(&format!("db.load_last_message_for_sender: {}", err));
+                let ck_s = connection_key.to_string();
+                let err_s = err.to_string();
+                self.status_emitter.emit_msg(
+                    LNR_SENDER_STORE_ERROR,
+                    listener_topic,
+                    addr_to,
+                    StatusMsg::LoadLastMessageForSender,
+                    &[&ck_s, &err_s],
+                );
+            }
         }
         let is_saved = match db.save_listener_for_sender(addr_to, listener_topic, &listener_name) {
             Ok(()) => true,
@@ -2529,5 +2542,91 @@ mod tests {
             handle.join().is_ok(),
             "wdelay_thread must exit cleanly without panicking"
         );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn append_new_state_emits_store_error_on_corrupt_last_message() {
+        use std::ffi::CStr;
+        use crate::UData;
+
+        let dir = std::env::temp_dir().join(format!(
+            "liner_sender_r13_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.db");
+        let db_path_str = db_path.to_str().unwrap();
+
+        let mut lis_db = crate::store::sqlite::Sqlite::new("lis_r13", db_path_str).unwrap();
+        lis_db.set_source_topic("rx_r13");
+        lis_db.set_source_localhost("127.0.0.1:19999");
+        lis_db.regist_topic("rx_r13").unwrap();
+        drop(lis_db);
+
+        let mut snd_db = crate::store::sqlite::Sqlite::new("snd_r13", db_path_str).unwrap();
+        snd_db.set_source_topic("src_r13");
+        snd_db.set_source_localhost("127.0.0.1:19998");
+        let ck = snd_db.get_connection_key_for_sender("lis_r13").unwrap();
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO conn_messages(connection_key, payload) VALUES (?1, ?2)",
+                rusqlite::params![ck, b"corrupt-non-bincode-payload".as_slice()],
+            )
+            .unwrap();
+        }
+
+        let events = Box::new(Mutex::new(Vec::<(i32, String, String, String)>::new()));
+        let events_ptr = &*events as *const Mutex<Vec<(i32, String, String, String)>> as *mut libc::c_void;
+
+        extern "C" fn status_collect(
+            kind: i32,
+            topic: *const i8,
+            peer: *const i8,
+            message: *const i8,
+            udata: *mut libc::c_void,
+        ) {
+            let t = unsafe { CStr::from_ptr(topic) }.to_string_lossy().into_owned();
+            let p = unsafe { CStr::from_ptr(peer) }.to_string_lossy().into_owned();
+            let m = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+            let list = unsafe { &*(udata as *const Mutex<Vec<(i32, String, String, String)>>) };
+            list.lock().unwrap().push((kind, t, p, m));
+        }
+
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(status_collect), UData(events_ptr));
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(snd_db));
+        let mut sender = Sender::new(db.clone(), "src_r13", emitter);
+        {
+            let mut db_guard = db.lock().unwrap();
+            assert!(sender.append_new_state(&mut *db_guard, "127.0.0.1:19999", "rx_r13"));
+        }
+
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1, "expected LNR_SENDER_STORE_ERROR event, got {:?}", *ev);
+            assert_eq!(ev[0].0, LNR_SENDER_STORE_ERROR);
+            assert_eq!(ev[0].1, "rx_r13");
+            assert_eq!(ev[0].2, "127.0.0.1:19999");
+            assert!(
+                ev[0].3.contains("load_last_message_for_sender"),
+                "unexpected status message: {}",
+                ev[0].3
+            );
+        }
+
+        sender.is_close.store(true, Ordering::Release);
+        wdelay_thread_notify(&sender.delay_write_cvar);
+        let handle = sender.wdelay_thread.take().expect("wdelay_thread");
+        assert!(handle.join().is_ok());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

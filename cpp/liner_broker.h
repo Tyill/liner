@@ -58,20 +58,28 @@ public:
   using ReceiveCBack = std::function<void(const std::string& to, const std::string& from, const std::string& data)>;
   using StatusCBack = std::function<void(int kind, const std::string& topic, const std::string& peer, const std::string& message)>;
   
-  /// Start listener/sender threads. `cb` must not throw C++ exceptions across the FFI boundary.
+  /// Start listener/sender threads. Exceptions thrown by `cb` are caught at the FFI boundary.
   /// Idempotent while already running (keeps the existing callback).
   bool run(ReceiveCBack cb){
       if (!m_hClient || !m_state){
           return false;
       }
+      std::lock_guard<std::mutex> apiLock(m_state->runApiMtx);
       if (isRunning()){
           return lnr_run(m_hClient, receiveCb, m_state.get());
       }
+      ReceiveCBack prev;
       {
           std::lock_guard<std::mutex> lock(m_state->recvMtx);
+          prev = std::move(m_state->receiveCBack);
           m_state->receiveCBack = std::move(cb);
       }
-      return lnr_run(m_hClient, receiveCb, m_state.get());
+      if (!lnr_run(m_hClient, receiveCb, m_state.get())){
+          std::lock_guard<std::mutex> lock(m_state->recvMtx);
+          m_state->receiveCBack = std::move(prev);
+          return false;
+      }
+      return true;
   }
 
   bool stop(){
@@ -104,7 +112,7 @@ public:
   }
 
   /// Status / background-error callback. Pass empty function to clear.
-  /// `cb` must not throw C++ exceptions across the FFI boundary.
+  /// Exceptions thrown by `cb` are caught at the FFI boundary.
   bool setStatusCallback(StatusCBack cb){
       if (!m_hClient || !m_state){
           return false;
@@ -180,6 +188,7 @@ public:
 
   private:
     struct CallbackState {
+        std::mutex runApiMtx;
         std::mutex recvMtx;
         ReceiveCBack receiveCBack;
         std::mutex statusApiMtx;
@@ -189,31 +198,37 @@ public:
     explicit LinerBroker(lnr_hClient h) : m_hClient(h) {}
     static void receiveCb(const char* to, const char* from,  const char* data, size_t data_size, void* udata){
         if (udata){
-            auto state = static_cast<CallbackState*>(udata);
-            ReceiveCBack cb;
-            {
-                std::lock_guard<std::mutex> lock(state->recvMtx);
-                cb = state->receiveCBack;
-            }
-            if (cb){
-                cb(to ? to : "", from ? from : "", std::string(data, data_size));
+            try {
+                auto state = static_cast<CallbackState*>(udata);
+                ReceiveCBack cb;
+                {
+                    std::lock_guard<std::mutex> lock(state->recvMtx);
+                    cb = state->receiveCBack;
+                }
+                if (cb){
+                    cb(to ? to : "", from ? from : "", std::string(data, data_size));
+                }
+            } catch (...) {
             }
         }   
     }
     static void statusCb(int kind, const char* topic, const char* peer, const char* message, void* udata){
         if (udata){
-            auto state = static_cast<CallbackState*>(udata);
-            StatusCBack cb;
-            {
-                std::lock_guard<std::mutex> lock(state->statusMtx);
-                cb = state->statusCBack;
-            }
-            if (cb){
-                cb(
-                    kind,
-                    topic ? topic : "",
-                    peer ? peer : "",
-                    message ? message : "");
+            try {
+                auto state = static_cast<CallbackState*>(udata);
+                StatusCBack cb;
+                {
+                    std::lock_guard<std::mutex> lock(state->statusMtx);
+                    cb = state->statusCBack;
+                }
+                if (cb){
+                    cb(
+                        kind,
+                        topic ? topic : "",
+                        peer ? peer : "",
+                        message ? message : "");
+                }
+            } catch (...) {
             }
         }
     }

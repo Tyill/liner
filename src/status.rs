@@ -30,6 +30,7 @@ pub const LNR_SENDER_BUSY: i32 = 9;
 pub enum StatusMsg {
     GetLastMessNumber,
     LoadMessagesForSender,
+    LoadLastMessageForSender,
     TcpConnectFailed,
     WriteFailed,
     FlushFailed,
@@ -55,6 +56,10 @@ fn status_msg_templates() -> &'static HashMap<StatusMsg, &'static str> {
             (
                 StatusMsg::LoadMessagesForSender,
                 "load_messages_for_sender {}: {}",
+            ),
+            (
+                StatusMsg::LoadLastMessageForSender,
+                "load_last_message_for_sender connection_key {}: {}",
             ),
             (
                 StatusMsg::TcpConnectFailed,

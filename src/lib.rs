@@ -63,30 +63,39 @@ mod sender;
 mod settings;
 mod common;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::ffi::CString;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type UCback = Box<dyn FnMut(&str, &str, &[u8])>;
 type StatusUCback = Box<dyn FnMut(i32, &str, &str, &str)>;
 
-fn live_clients() -> &'static Mutex<HashSet<usize>> {
-    static LIVE_CLIENTS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
-    LIVE_CLIENTS.get_or_init(|| Mutex::new(HashSet::new()))
+fn live_clients() -> &'static Mutex<HashMap<usize, Arc<client::ClientRepr>>> {
+    static LIVE_CLIENTS: OnceLock<Mutex<HashMap<usize, Arc<client::ClientRepr>>>> = OnceLock::new();
+    LIVE_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn register_live_client(ptr: *mut Client) {
-    if ptr.is_null() {
-        return;
-    }
+fn register_live_client(c: Client) -> *mut Client {
+    let arc = c.into_arc();
+    let ptr = Arc::as_ptr(&arc) as *mut Client;
     let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
-    live.insert(ptr as usize);
+    live.insert(ptr as usize, arc);
+    ptr
 }
 
-fn take_live_client(ptr: *mut Client) -> bool {
+fn get_live_client(ptr: *mut Client) -> Option<Arc<client::ClientRepr>> {
     if ptr.is_null() {
-        return false;
+        print_error!("client was not created");
+        return None;
+    }
+    let live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
+    live.get(&(ptr as usize)).cloned()
+}
+
+fn take_live_client(ptr: *mut Client) -> Option<Arc<client::ClientRepr>> {
+    if ptr.is_null() {
+        return None;
     }
     let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
     live.remove(&(ptr as usize))
@@ -129,8 +138,8 @@ unsafe fn ffi_catch_client<T, F: FnOnce() -> T>(
             let msg = panic_payload_str(payload.as_ref());
             let detail = format!("{op}: panicked: {msg}");
             print_error!(&detail);
-            if has_client(client) {
-                (*client).set_panic_error(&detail);
+            if let Some(c) = get_live_client(client) {
+                c.set_panic_error(&detail);
             }
             default
         }
@@ -384,13 +393,13 @@ impl Liner {
         unsafe{
             let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
             if self.is_running() {
-                return lnr_run(self.hclient, cb_, ud);
+                return lnr_run(self.hclient, Some(cb_), ud);
             }
             {
                 let mut guard = self.callbacks.recv.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(ucback);
             }
-            lnr_run(self.hclient, cb_, ud)
+            lnr_run(self.hclient, Some(cb_), ud)
         }
     }
     /// Send to a single peer subscribed on `topic`. `at_least_once_delivery` matches C `lnr_send_to`
@@ -546,9 +555,7 @@ unsafe fn new_client_inner(
         }
     };
     if let Some(c) = client_opt {
-        let ptr = Box::into_raw(Box::new(c));
-        register_live_client(ptr);
-        ptr
+        register_live_client(c)
     } else {
         std::ptr::null_mut()
     }
@@ -633,9 +640,7 @@ pub unsafe extern "C" fn lnr_new_client_postgres(
         }
 
         if let Some(c) = Client::new_postgres(unique_name, topic, localhost, postgres_url) {
-            let ptr = Box::into_raw(Box::new(c));
-            register_live_client(ptr);
-            ptr
+            register_live_client(c)
         } else {
             std::ptr::null_mut()
         }
@@ -697,6 +702,10 @@ type UCbackIntern = extern "C" fn(to: *const i8, from: *const i8, data: *const u
 unsafe impl Send for UData {}
 
 impl UData {
+    pub fn new(ptr: *mut libc::c_void) -> Self {
+        UData(ptr)
+    }
+
     pub fn null() -> Self {
         UData(std::ptr::null_mut())
     }
@@ -719,10 +728,10 @@ pub unsafe extern "C" fn lnr_set_status_cb(
     udata: *mut libc::c_void,
 ) -> bool {
     ffi_catch_client("lnr_set_status_cb", client, false, || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
-        (*client).set_status_cb(cb, UData(udata));
+        };
+        client.set_status_cb(cb, UData(udata));
         true
     })
 }
@@ -749,18 +758,18 @@ pub unsafe extern "C" fn lnr_list_addresses(
     udata: *mut libc::c_void,
 ) -> bool {
     ffi_catch_client("lnr_list_addresses", client, false, || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
+        };
         if topic.is_null() {
-            (*client).set_ffi_invalid_arg("null pointer argument");
+            client.set_ffi_invalid_arg("null pointer argument");
             return false;
         }
         let Ok(topic) = CStr::from_ptr(topic).to_str() else {
-            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
+            client.set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
         };
-        let Some(rows) = (*client).list_addresses(topic) else {
+        let Some(rows) = client.list_addresses(topic) else {
             return false;
         };
         if let Some(cb) = cb {
@@ -778,10 +787,10 @@ pub unsafe extern "C" fn lnr_list_addresses(
 #[no_mangle]
 pub unsafe extern "C" fn lnr_pending_count(client: *mut Client) -> i64 {
     ffi_catch_client("lnr_pending_count", client, -1, || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return -1;
-        }
-        match (*client).pending_count() {
+        };
+        match client.pending_count() {
             Some(n) => i64::try_from(n).unwrap_or(i64::MAX),
             None => -1,
         }
@@ -806,10 +815,10 @@ pub unsafe extern "C" fn lnr_pending_by_peer(
     udata: *mut libc::c_void,
 ) -> bool {
     ffi_catch_client("lnr_pending_by_peer", client, false, || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
-        let Some(rows) = (*client).pending_by_peer() else {
+        };
+        let Some(rows) = client.pending_by_peer() else {
             return false;
         };
         if let Some(cb) = cb {
@@ -882,10 +891,10 @@ pub unsafe extern "C" fn lnr_get_max_send_queue() -> usize {
 #[no_mangle]
 pub unsafe extern "C" fn lnr_last_error_code(client: *mut Client) -> i32 {
     ffi_catch("lnr_last_error_code", ErrorCode::Internal.as_i32(), || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return ErrorCode::Ok.as_i32();
-        }
-        (*client).last_error().as_i32()
+        };
+        client.last_error().as_i32()
     })
 }
 
@@ -919,10 +928,10 @@ fn store_tls_cstr(
 #[no_mangle]
 pub unsafe extern "C" fn lnr_last_error_message(client: *mut Client) -> *const i8 {
     ffi_catch("lnr_last_error_message", std::ptr::null(), || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return std::ptr::null();
-        }
-        let msg = (*client).last_error_message();
+        };
+        let msg = client.last_error_message();
         store_tls_cstr(&FFI_STR_LAST_ERROR, &msg)
     })
 }
@@ -944,17 +953,17 @@ pub unsafe extern "C" fn lnr_version() -> *const i8 {
 #[no_mangle]
 pub unsafe extern "C" fn lnr_set_advertise_addr(client: *mut Client, addr: *const i8) -> bool {
     ffi_catch_client("lnr_set_advertise_addr", client, false, || {
-        if !has_client(client) {
-            return false;
-        }
-        if addr.is_null() {
-            return (*client).set_advertise_addr(None);
-        }
-        let Ok(addr) = CStr::from_ptr(addr).to_str() else {
-            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
+        let Some(client) = get_live_client(client) else {
             return false;
         };
-        (*client).set_advertise_addr(Some(addr))
+        if addr.is_null() {
+            return client.set_advertise_addr(None);
+        }
+        let Ok(addr) = CStr::from_ptr(addr).to_str() else {
+            client.set_ffi_invalid_arg("invalid UTF-8 argument");
+            return false;
+        };
+        client.set_advertise_addr(Some(addr))
     })
 }
 
@@ -964,10 +973,10 @@ pub unsafe extern "C" fn lnr_set_advertise_addr(client: *mut Client, addr: *cons
 #[no_mangle]
 pub unsafe extern "C" fn lnr_stop(client: *mut Client) -> bool {
     ffi_catch_client("lnr_stop", client, false, || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
-        (*client).stop()
+        };
+        client.stop()
     })
 }
 
@@ -975,10 +984,10 @@ pub unsafe extern "C" fn lnr_stop(client: *mut Client) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn lnr_is_running(client: *mut Client) -> bool {
     ffi_catch_client("lnr_is_running", client, false, || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
-        (*client).is_running()
+        };
+        client.is_running()
     })
 }
 
@@ -986,10 +995,10 @@ pub unsafe extern "C" fn lnr_is_running(client: *mut Client) -> bool {
 #[no_mangle]
 pub unsafe extern "C" fn lnr_advertise_addr(client: *mut Client) -> *const i8 {
     ffi_catch_client("lnr_advertise_addr", client, std::ptr::null(), || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return std::ptr::null();
-        }
-        match (*client).advertise_addr() {
+        };
+        match client.advertise_addr() {
             Some(s) => store_tls_cstr(&FFI_STR_ADVERTISE, &s),
             None => std::ptr::null(),
         }
@@ -1000,10 +1009,10 @@ pub unsafe extern "C" fn lnr_advertise_addr(client: *mut Client) -> *const i8 {
 #[no_mangle]
 pub unsafe extern "C" fn lnr_bound_listen_addr(client: *mut Client) -> *const i8 {
     ffi_catch_client("lnr_bound_listen_addr", client, std::ptr::null(), || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return std::ptr::null();
-        }
-        match (*client).bound_listen_addr() {
+        };
+        match client.bound_listen_addr() {
             Some(s) => store_tls_cstr(&FFI_STR_BOUND_LISTEN, &s),
             None => std::ptr::null(),
         }
@@ -1014,10 +1023,10 @@ pub unsafe extern "C" fn lnr_bound_listen_addr(client: *mut Client) -> *const i8
 #[no_mangle]
 pub unsafe extern "C" fn lnr_published_addr(client: *mut Client) -> *const i8 {
     ffi_catch_client("lnr_published_addr", client, std::ptr::null(), || {
-        if !has_client(client) {
+        let Some(client) = get_live_client(client) else {
             return std::ptr::null();
-        }
-        match (*client).published_addr() {
+        };
+        match client.published_addr() {
             Some(s) => store_tls_cstr(&FFI_STR_PUBLISHED, &s),
             None => std::ptr::null(),
         }
@@ -1032,13 +1041,17 @@ pub unsafe extern "C" fn lnr_published_addr(client: *mut Client) -> *const i8 {
 /// 
 /// # Safety
 #[no_mangle]
-pub unsafe extern "C" fn lnr_run(client: *mut Client, receive_cb: UCbackIntern, udata: *mut libc::c_void)->bool{
+pub unsafe extern "C" fn lnr_run(client: *mut Client, receive_cb: Option<UCbackIntern>, udata: *mut libc::c_void)->bool{
     ffi_catch_client("lnr_run", client, false, || {
-        if !has_client(client){
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
+        };
+        let Some(receive_cb) = receive_cb else {
+            client.set_ffi_invalid_arg("receive_cb is null");
+            return false;
+        };
         let udata: UData = UData(udata);
-        (*client).run(receive_cb, udata)
+        client.run(receive_cb, udata)
     })
 }
 
@@ -1056,15 +1069,15 @@ pub unsafe extern "C" fn lnr_send_to(client: *mut Client,
                           data: *const u8, data_size: usize,
                           at_least_once_delivery: bool)->bool{
     ffi_catch_client("lnr_send_to", client, false, || {
-        if !has_client(client){
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
+        };
         if topic.is_null() || (data_size > 0 && data.is_null()) {
-            (*client).set_ffi_invalid_arg("null pointer argument");
+            client.set_ffi_invalid_arg("null pointer argument");
             return false;
         }
         let Ok(topic) = CStr::from_ptr(topic).to_str() else {
-            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
+            client.set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
         };
         // Empty topic and empty payload are rejected inside Client (`LNR_ERR_INVALID_ARG`);
@@ -1074,7 +1087,7 @@ pub unsafe extern "C" fn lnr_send_to(client: *mut Client,
         } else {
             std::slice::from_raw_parts(data, data_size)
         };
-        (*client).send_to(topic, data, at_least_once_delivery)
+        client.send_to(topic, data, at_least_once_delivery)
     })
 }
 
@@ -1092,15 +1105,15 @@ pub unsafe extern "C" fn lnr_send_all(client: *mut Client,
                           data: *const u8, data_size: usize,
                           at_least_once_delivery: bool)->bool{
     ffi_catch_client("lnr_send_all", client, false, || {
-        if !has_client(client){
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
+        };
         if topic.is_null() || (data_size > 0 && data.is_null()) {
-            (*client).set_ffi_invalid_arg("null pointer argument");
+            client.set_ffi_invalid_arg("null pointer argument");
             return false;
         }
         let Ok(topic) = CStr::from_ptr(topic).to_str() else {
-            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
+            client.set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
         };
         let data = if data_size == 0 {
@@ -1108,7 +1121,7 @@ pub unsafe extern "C" fn lnr_send_all(client: *mut Client,
         } else {
             std::slice::from_raw_parts(data, data_size)
         };
-        (*client).send_all(topic, data, at_least_once_delivery)
+        client.send_all(topic, data, at_least_once_delivery)
     })
 }
 
@@ -1123,18 +1136,18 @@ pub unsafe extern "C" fn lnr_send_all(client: *mut Client,
 pub unsafe extern "C" fn lnr_subscribe(client: *mut Client,
                           topic: *const i8)->bool{
     ffi_catch_client("lnr_subscribe", client, false, || {
-        if !has_client(client){
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
+        };
         if topic.is_null() {
-            (*client).set_ffi_invalid_arg("null pointer argument");
+            client.set_ffi_invalid_arg("null pointer argument");
             return false;
         }
         let Ok(topic) = CStr::from_ptr(topic).to_str() else {
-            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
+            client.set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
         };
-        (*client).subscribe(topic)
+        client.subscribe(topic)
     })
 }
 
@@ -1149,18 +1162,18 @@ pub unsafe extern "C" fn lnr_subscribe(client: *mut Client,
 pub unsafe extern "C" fn lnr_unsubscribe(client: *mut Client,
                           topic: *const i8)->bool{
     ffi_catch_client("lnr_unsubscribe", client, false, || {
-        if !has_client(client){
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
+        };
         if topic.is_null() {
-            (*client).set_ffi_invalid_arg("null pointer argument");
+            client.set_ffi_invalid_arg("null pointer argument");
             return false;
         }
         let Ok(topic) = CStr::from_ptr(topic).to_str() else {
-            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
+            client.set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
         };
-        (*client).unsubscribe(topic)
+        client.unsubscribe(topic)
     })
 }
 
@@ -1175,18 +1188,18 @@ pub unsafe extern "C" fn lnr_unsubscribe(client: *mut Client,
 pub unsafe extern "C" fn lnr_refresh_address_topic(client: *mut Client,
                                                    topic: *const i8)->bool{
     ffi_catch_client("lnr_refresh_address_topic", client, false, || {
-        if !has_client(client){
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
+        };
         if topic.is_null() {
-            (*client).set_ffi_invalid_arg("null pointer argument");
+            client.set_ffi_invalid_arg("null pointer argument");
             return false;
         }
         let Ok(topic) = CStr::from_ptr(topic).to_str() else {
-            (*client).set_ffi_invalid_arg("invalid UTF-8 argument");
+            client.set_ffi_invalid_arg("invalid UTF-8 argument");
             return false;
         };
-        (*client).refresh_address_topic(topic)
+        client.refresh_address_topic(topic)
     })
 }
 
@@ -1515,6 +1528,175 @@ mod tests {
 
         let _ = std::fs::remove_file(&db_path);
     }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn r6_null_receive_cb_and_empty_native_args_rejected() {
+        use std::ffi::CString;
+
+        assert!(Client::new_sqlite("", "topic", "127.0.0.1:0", ":memory:", "").is_none());
+        assert!(Client::new_sqlite("name", "", "127.0.0.1:0", ":memory:", "").is_none());
+        assert!(Client::new_sqlite("name", "topic", "", ":memory:", "").is_none());
+        assert!(Client::new_sqlite("name", "topic", "127.0.0.1:0", "", "").is_none());
+
+        unsafe {
+            let name = CString::new("r6_null_cb").unwrap();
+            let topic = CString::new("r6_topic").unwrap();
+            let addr = CString::new("127.0.0.1:0").unwrap();
+            let db = CString::new(":memory:").unwrap();
+            let c = lnr_new_client_sqlite(
+                name.as_ptr(),
+                topic.as_ptr(),
+                addr.as_ptr(),
+                db.as_ptr(),
+                std::ptr::null(),
+            );
+            assert!(!c.is_null());
+            assert!(!lnr_run(c, None, std::ptr::null_mut()));
+            assert_eq!(lnr_last_error_code(c), crate::error::ErrorCode::InvalidArg as i32);
+            lnr_delete_client(c);
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ffi_reentrant_delete_client_from_callbacks_is_safe() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_ffi_reentrant_delete_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+        let host_c = CString::new("127.0.0.1:0").unwrap();
+        let recv_json = std::ptr::null();
+
+        // A) Re-entrant lnr_delete_client from lnr_list_addresses callback.
+        unsafe {
+            let n1 = CString::new("reent_list_1").unwrap();
+            let t1 = CString::new("reent_list_t").unwrap();
+            let c1 = lnr_new_client_sqlite(n1.as_ptr(), t1.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
+            assert!(!c1.is_null());
+
+            extern "C" fn noop_recv(_: *const i8, _: *const i8, _: *const u8, _: usize, _: *mut libc::c_void) {}
+            assert!(lnr_run(c1, Some(noop_recv), std::ptr::null_mut()));
+
+            struct ListCtx {
+                handle: *mut Client,
+                deleted: AtomicBool,
+            }
+            extern "C" fn list_cb(_: *const i8, _: *const i8, ud: *mut libc::c_void) {
+                let ctx = unsafe { &*(ud as *const ListCtx) };
+                if !ctx.deleted.swap(true, Ordering::SeqCst) {
+                    assert!(unsafe { lnr_delete_client(ctx.handle) });
+                }
+            }
+            let ctx = ListCtx { handle: c1, deleted: AtomicBool::new(false) };
+            assert!(lnr_list_addresses(
+                c1,
+                t1.as_ptr(),
+                Some(list_cb),
+                (&ctx as *const ListCtx) as *mut libc::c_void,
+            ));
+            assert!(ctx.deleted.load(Ordering::SeqCst));
+            assert!(!lnr_is_running(c1));
+            assert!(!lnr_delete_client(c1));
+        }
+
+        // B) Re-entrant lnr_delete_client from receive_cb.
+        unsafe {
+            let nl = CString::new("reent_rx_lis").unwrap();
+            let tl = CString::new("reent_rx_t").unwrap();
+            let ns = CString::new("reent_rx_snd").unwrap();
+            let ts = CString::new("reent_rx_snd_t").unwrap();
+            let lis = lnr_new_client_sqlite(nl.as_ptr(), tl.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
+            let snd = lnr_new_client_sqlite(ns.as_ptr(), ts.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
+            assert!(!lis.is_null() && !snd.is_null());
+
+            struct RecvCtx {
+                handle: *mut Client,
+                calls: AtomicUsize,
+                deleted: AtomicBool,
+            }
+            extern "C" fn del_on_recv(_: *const i8, _: *const i8, _: *const u8, _: usize, ud: *mut libc::c_void) {
+                let ctx = unsafe { &*(ud as *const RecvCtx) };
+                ctx.calls.fetch_add(1, Ordering::SeqCst);
+                if !ctx.deleted.swap(true, Ordering::SeqCst) {
+                    assert!(unsafe { lnr_delete_client(ctx.handle) });
+                }
+            }
+            extern "C" fn noop_recv(_: *const i8, _: *const i8, _: *const u8, _: usize, _: *mut libc::c_void) {}
+
+            let rctx = RecvCtx {
+                handle: lis,
+                calls: AtomicUsize::new(0),
+                deleted: AtomicBool::new(false),
+            };
+            assert!(lnr_run(lis, Some(del_on_recv), (&rctx as *const RecvCtx) as *mut libc::c_void));
+            assert!(lnr_run(snd, Some(noop_recv), std::ptr::null_mut()));
+
+            let payload = b"hello-reentrant";
+            assert!(lnr_send_to(snd, tl.as_ptr(), payload.as_ptr(), payload.len(), false));
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !rctx.deleted.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(rctx.deleted.load(Ordering::SeqCst));
+            assert!(!lnr_is_running(lis));
+            assert!(!lnr_delete_client(lis));
+            assert!(lnr_delete_client(snd));
+        }
+
+        // C) Re-entrant lnr_delete_client from status_cb.
+        unsafe {
+            let nl = CString::new("reent_st_lis").unwrap();
+            let tl = CString::new("reent_st_t").unwrap();
+            let ns = CString::new("reent_st_snd").unwrap();
+            let ts = CString::new("reent_st_snd_t").unwrap();
+            let lis = lnr_new_client_sqlite(nl.as_ptr(), tl.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
+            let snd = lnr_new_client_sqlite(ns.as_ptr(), ts.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
+            assert!(!lis.is_null() && !snd.is_null());
+
+            struct StatusCtx {
+                handle: *mut Client,
+                deleted: AtomicBool,
+            }
+            extern "C" fn del_on_status(_: i32, _: *const i8, _: *const i8, _: *const i8, ud: *mut libc::c_void) {
+                let ctx = unsafe { &*(ud as *const StatusCtx) };
+                if !ctx.deleted.swap(true, Ordering::SeqCst) {
+                    assert!(unsafe { lnr_delete_client(ctx.handle) });
+                }
+            }
+            extern "C" fn noop_recv(_: *const i8, _: *const i8, _: *const u8, _: usize, _: *mut libc::c_void) {}
+
+            let sctx = StatusCtx { handle: snd, deleted: AtomicBool::new(false) };
+            assert!(lnr_set_status_cb(snd, Some(del_on_status), (&sctx as *const StatusCtx) as *mut libc::c_void));
+            assert!(lnr_run(lis, Some(noop_recv), std::ptr::null_mut()));
+            assert!(lnr_run(snd, Some(noop_recv), std::ptr::null_mut()));
+
+            let payload = b"trigger-status";
+            assert!(lnr_send_to(snd, tl.as_ptr(), payload.as_ptr(), payload.len(), false));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(lnr_stop(lis));
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && !sctx.deleted.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(sctx.deleted.load(Ordering::SeqCst));
+            assert!(!lnr_is_running(snd));
+            assert!(!lnr_delete_client(snd));
+            assert!(lnr_delete_client(lis));
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+    }
 }
 
 
@@ -1528,10 +1710,10 @@ mod tests {
 #[no_mangle]
 pub unsafe extern "C" fn lnr_clear_stored_messages(client: *mut Client)->bool{
     ffi_catch_client("lnr_clear_stored_messages", client, false, || {
-        if !has_client(client){
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
-        (*client).clear_stored_messages()
+        };
+        client.clear_stored_messages()
     })
 }
 
@@ -1545,10 +1727,10 @@ pub unsafe extern "C" fn lnr_clear_stored_messages(client: *mut Client)->bool{
 #[no_mangle]
 pub unsafe extern "C" fn lnr_clear_addresses_of_topic(client: *mut Client)->bool{
     ffi_catch_client("lnr_clear_addresses_of_topic", client, false, || {
-        if !has_client(client){
+        let Some(client) = get_live_client(client) else {
             return false;
-        }
-        (*client).clear_addresses_of_topic()
+        };
+        client.clear_addresses_of_topic()
     })
 }
 
@@ -1563,22 +1745,14 @@ pub unsafe extern "C" fn lnr_delete_client(client: *mut Client)->bool{
             print_error!("client was not created");
             return false;
         }
-        if !take_live_client(client) {
+        let Some(arc) = take_live_client(client) else {
             print_error!("client already deleted or unknown");
             return false;
-        }
-        drop(Box::from_raw(client));
+        };
+        let _ = arc.stop();
+        drop(arc);
         true
     })
-}
-
-fn has_client(client: *mut Client)->bool{
-    if client.is_null() {
-        print_error!("client was not created");
-        return false;
-    }
-    let live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
-    live.contains(&(client as usize))
 }
 
 #[macro_export]

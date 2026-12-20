@@ -90,3 +90,46 @@ pub fn open_store_mutex(
 }
 
 pub use store::{ReceiverSeedEntry, Store};
+
+/// Frees accumulated `Message` slots back to `mempool` if dropped before `into_inner()`.
+pub(crate) struct MessageVecGuard<'a> {
+    mempool: &'a Arc<Mutex<crate::mempool::Mempool>>,
+    msgs: Vec<crate::message::Message>,
+}
+
+impl<'a> MessageVecGuard<'a> {
+    pub(crate) fn with_capacity(
+        mempool: &'a Arc<Mutex<crate::mempool::Mempool>>,
+        cap: usize,
+    ) -> Self {
+        Self {
+            mempool,
+            msgs: Vec::with_capacity(cap),
+        }
+    }
+
+    pub(crate) fn push(&mut self, m: crate::message::Message) {
+        self.msgs.push(m);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.msgs.is_empty()
+    }
+
+    #[cfg(feature = "redis")]
+    pub(crate) fn len(&self) -> usize {
+        self.msgs.len()
+    }
+
+    pub(crate) fn into_inner(mut self) -> Vec<crate::message::Message> {
+        std::mem::take(&mut self.msgs)
+    }
+}
+
+impl Drop for MessageVecGuard<'_> {
+    fn drop(&mut self) {
+        for m in self.msgs.drain(..) {
+            m.free(self.mempool);
+        }
+    }
+}

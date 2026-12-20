@@ -179,24 +179,49 @@ fn is_connection_error(err: &Error) -> bool {
     false
 }
 
-fn ensure_schema_inner(client: &mut Client) -> DbResult<()> {
-    map_pg(client.batch_execute(SCHEMA))?;
+fn configure_session(client: &mut Client) -> DbResult<()> {
     // SET does not accept bind parameters ($1) in PostgreSQL.
-    map_pg(client.batch_execute(&format!("SET lock_timeout = '{LOCK_TIMEOUT}'")))?;
-    map_pg(client.batch_execute(
-        "ALTER TABLE sender_listener ADD COLUMN IF NOT EXISTS client_name TEXT NOT NULL DEFAULT ''",
+    map_pg(client.batch_execute(&format!("SET lock_timeout = '{LOCK_TIMEOUT}'")))
+}
+
+fn column_exists(client: &mut Client, table: &str, column: &str) -> DbResult<bool> {
+    let row = map_pg(client.query_opt(
+        "SELECT 1 FROM pg_catalog.pg_attribute \
+         WHERE attrelid = to_regclass($1) AND attname = $2 AND NOT attisdropped",
+        &[&table, &column],
     ))?;
-    map_pg(client.batch_execute(
-        "ALTER TABLE conn_key_map ADD COLUMN IF NOT EXISTS sender_name TEXT NOT NULL DEFAULT ''",
-    ))?;
-    map_pg(client.batch_execute(
-        "ALTER TABLE conn_key_map ADD COLUMN IF NOT EXISTS source_topic TEXT NOT NULL DEFAULT ''",
-    ))?;
+    Ok(row.is_some())
+}
+
+fn ensure_schema_inner(client: &mut Client) -> DbResult<()> {
+    configure_session(client)?;
+    map_pg(client.batch_execute(SCHEMA))?;
+    if !column_exists(client, "sender_listener", "client_name")? {
+        map_pg(client.batch_execute(
+            "ALTER TABLE sender_listener ADD COLUMN IF NOT EXISTS client_name TEXT NOT NULL DEFAULT ''",
+        ))?;
+    }
+    if !column_exists(client, "conn_key_map", "sender_name")? {
+        map_pg(client.batch_execute(
+            "ALTER TABLE conn_key_map ADD COLUMN IF NOT EXISTS sender_name TEXT NOT NULL DEFAULT ''",
+        ))?;
+    }
+    if !column_exists(client, "conn_key_map", "source_topic")? {
+        map_pg(client.batch_execute(
+            "ALTER TABLE conn_key_map ADD COLUMN IF NOT EXISTS source_topic TEXT NOT NULL DEFAULT ''",
+        ))?;
+    }
     map_pg(client.batch_execute(MIGRATE_SENDER_LISTENER_PK))?;
     Ok(())
 }
 
 impl Postgres {
+    fn connect_and_configure(url: &str) -> DbResult<Client> {
+        let mut client = map_pg(Client::connect(url, NoTls))?;
+        configure_session(&mut client)?;
+        Ok(client)
+    }
+
     fn connect_and_init(url: &str) -> DbResult<Client> {
         let mut client = map_pg(Client::connect(url, NoTls))?;
         ensure_schema_inner(&mut client)?;
@@ -208,7 +233,7 @@ impl Postgres {
         F: FnMut(&mut Client) -> std::result::Result<T, Error>,
     {
         if self.client.as_ref().is_none_or(|c| c.is_closed()) {
-            self.client = Some(Self::connect_and_init(&self.url)?);
+            self.client = Some(Self::connect_and_configure(&self.url)?);
         }
         let res = {
             let client = self.client.as_mut().expect("postgres client initialized");
@@ -220,7 +245,7 @@ impl Postgres {
                 let closed = self.client.as_ref().is_none_or(|c| c.is_closed());
                 if closed || is_connection_error(&err) {
                     self.client = None;
-                    let mut new_client = Self::connect_and_init(&self.url)?;
+                    let mut new_client = Self::connect_and_configure(&self.url)?;
                     let retry = f(&mut new_client);
                     if !new_client.is_closed() {
                         self.client = Some(new_client);
@@ -826,16 +851,20 @@ impl Store for Postgres {
             if rows.is_empty() {
                 return Ok(Ok(Vec::new()));
             }
-            let mut max_id: i64 = 0;
-            let mut out = Vec::with_capacity(rows.len());
+            let mut last_ok_id: i64 = 0;
+            let mut out = crate::store::MessageVecGuard::with_capacity(mempool, rows.len());
             for row in rows {
-                max_id = row.try_get(0)?;
+                let id: i64 = row.try_get(0)?;
                 let b: Vec<u8> = row.try_get(1)?;
                 let mut is_shutdown = false;
                 if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
                     out.push(mess);
+                    last_ok_id = id;
                 } else {
                     print_error!("postgres load_messages_for_sender: !Message::from_stream");
+                    if !out.is_empty() {
+                        break;
+                    }
                     return Ok(Err(DbError::new(
                         "failed to decode stored message in conn_messages",
                     )));
@@ -843,10 +872,10 @@ impl Store for Postgres {
             }
             tx.execute(
                 "DELETE FROM conn_messages WHERE connection_key = $1 AND id <= $2",
-                &[&connection_key, &max_id],
+                &[&connection_key, &last_ok_id],
             )?;
             tx.commit()?;
-            Ok(Ok(out))
+            Ok(Ok(out.into_inner()))
         })?
     }
 
@@ -871,7 +900,10 @@ impl Store for Postgres {
             if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
                 out = Some(mess);
             } else {
-                print_error!("!Message::from_stream");
+                print_error!("postgres load_last_message_for_sender: !Message::from_stream");
+                return Err(DbError::new(
+                    "failed to decode stored last message in conn_messages",
+                ));
             }
         }
         Ok(out)
@@ -1195,5 +1227,154 @@ mod tests {
             .with_client(|c| c.query_one("SELECT pg_backend_pid()", &[])?.try_get(0))
             .expect("query reconnected backend pid");
         assert_ne!(old_pid, new_pid);
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_init_and_reconnect_do_not_block_on_reader_tx() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        let mut db = fresh_db("lock_u1", &url);
+        db.set_source_topic("t_lock");
+        db.set_source_localhost("127.0.0.1:9998");
+
+        // Hold ACCESS SHARE on sender_listener inside an open transaction.
+        let mut reader = Client::connect(&url, NoTls).expect("connect reader");
+        reader.batch_execute("BEGIN; SELECT count(*) FROM sender_listener;").unwrap();
+
+        let t0 = std::time::Instant::now();
+        let db2 = Postgres::new("lock_u2", &url)
+            .expect("Postgres::new must skip ALTER TABLE when columns already exist");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "Postgres::new blocked on reader tx: {:?}",
+            t0.elapsed()
+        );
+        drop(db2);
+        reader.batch_execute("ROLLBACK;").unwrap();
+        drop(reader);
+
+        // Temporarily rename an optional migrated column (avoiding DROP COLUMN tombstones
+        // toward Postgres's 1600-column limit) so that any schema-init path (connect_and_init)
+        // would have to execute ALTER TABLE ... ADD COLUMN and block on ACCESS EXCLUSIVE,
+        // whereas connect_and_configure skips DDL and completes immediately.
+        struct RestoreClientNameCol(String);
+        impl Drop for RestoreClientNameCol {
+            fn drop(&mut self) {
+                if let Ok(mut c) = Postgres::connect_and_configure(&self.0) {
+                    let has_tmp = column_exists(&mut c, "sender_listener", "client_name_r7")
+                        .unwrap_or(false);
+                    let has_orig =
+                        column_exists(&mut c, "sender_listener", "client_name").unwrap_or(false);
+                    if has_tmp && !has_orig {
+                        let _ = c.batch_execute(
+                            "ALTER TABLE sender_listener RENAME COLUMN client_name_r7 TO client_name;",
+                        );
+                    }
+                }
+            }
+        }
+        let _restore_col = RestoreClientNameCol(url.clone());
+        let mut locker = Postgres::connect_and_configure(&url).expect("connect locker");
+        locker
+            .batch_execute("ALTER TABLE sender_listener RENAME COLUMN client_name TO client_name_r7;")
+            .unwrap();
+
+        // Hold ACCESS EXCLUSIVE on sender_listener: connect_and_init would try to re-add
+        // client_name and hit lock_timeout, while regist_topic (touching only `topic_addr`)
+        // over connect_and_configure completes immediately.
+        locker
+            .batch_execute("BEGIN; LOCK TABLE sender_listener IN ACCESS EXCLUSIVE MODE;")
+            .unwrap();
+
+        // 1) Reactive reconnect path (with_client retry after pg_terminate_backend).
+        let old_pid: i32 = db
+            .with_client(|c| c.query_one("SELECT pg_backend_pid()", &[])?.try_get(0))
+            .expect("query pid");
+        let mut killer = Client::connect(&url, NoTls).expect("connect killer");
+        let _: bool = killer
+            .query_one("SELECT pg_terminate_backend($1)", &[&old_pid])
+            .unwrap()
+            .get(0);
+
+        let t1 = std::time::Instant::now();
+        db.regist_topic("t_lock")
+            .expect("reactive reconnect must use connect_and_configure and not run DDL");
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(2),
+            "reactive reconnect blocked on DDL lock: {:?}",
+            t1.elapsed()
+        );
+
+        // 2) Proactive reconnect path (with_client when self.client is None / closed).
+        db.client = None;
+        let t2 = std::time::Instant::now();
+        db.regist_topic("t_lock_proactive")
+            .expect("proactive reconnect must use connect_and_configure and not run DDL");
+        assert!(
+            t2.elapsed() < std::time::Duration::from_secs(2),
+            "proactive reconnect blocked on DDL lock: {:?}",
+            t2.elapsed()
+        );
+
+        locker.batch_execute("ROLLBACK;").unwrap();
+        drop(locker);
+        drop(_restore_col);
+
+        // Verify the column is restored so subsequent tests see the intact schema.
+        let mut verifier = Postgres::connect_and_configure(&url).expect("connect verifier");
+        assert!(
+            column_exists(&mut verifier, "sender_listener", "client_name").unwrap(),
+            "client_name column must be restored after test"
+        );
+        assert!(
+            !column_exists(&mut verifier, "sender_listener", "client_name_r7").unwrap(),
+            "temporary renamed column must not remain after test"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_load_messages_for_sender_returns_valid_prefix_and_preserves_corrupt() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        let mut store = fresh_db("pg_corrupt_u", &url);
+        store.set_source_topic("src_t");
+
+        let ck = 77i32;
+        let pool = Arc::new(Mutex::new(Mempool::new()));
+        let msg1 = Message::new(pool.clone(), ck, 10, 1, b"valid-1", true).unwrap();
+        let msg2 = Message::new(pool.clone(), ck, 10, 2, b"valid-2", true).unwrap();
+        store
+            .save_messages_from_sender(&pool, ck, vec![msg1, msg2])
+            .unwrap();
+
+        store
+            .with_client(|c| {
+                c.execute(
+                    "INSERT INTO conn_messages(connection_key, payload) VALUES ($1, $2)",
+                    &[&ck, &b"corrupt-non-bincode-payload".as_slice()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut prefix = store
+            .load_messages_for_sender(&pool, ck)
+            .expect("valid prefix before corrupt row should be returned");
+        assert_eq!(prefix.len(), 2);
+        for m in prefix.drain(..) {
+            m.free(&pool);
+        }
+        assert_eq!(store.count_pending_messages(ck).unwrap(), 1);
+
+        let res = store.load_messages_for_sender(&pool, ck);
+        assert!(res.is_err(), "expected decode error on corrupt payload");
+        let last_res = store.load_last_message_for_sender(&pool, ck);
+        assert!(
+            last_res.is_err(),
+            "load_last_message_for_sender should also return Err on corrupt payload"
+        );
+        assert_eq!(store.count_pending_messages(ck).unwrap(), 1);
     }
 }

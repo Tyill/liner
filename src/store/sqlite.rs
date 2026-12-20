@@ -813,23 +813,27 @@ impl Store for Sqlite {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
-        let max_id = pairs.last().unwrap().0;
-        let mut out = Vec::with_capacity(pairs.len());
-        for (_, b) in &pairs {
+        let mut out = crate::store::MessageVecGuard::with_capacity(mempool, pairs.len());
+        let mut last_ok_id: i64 = 0;
+        for (id, b) in &pairs {
             let mut is_shutdown = false;
             if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
                 out.push(mess);
+                last_ok_id = *id;
             } else {
                 print_error!("sqlite load_messages_for_sender: !Message::from_stream");
+                if !out.is_empty() {
+                    break;
+                }
                 return Err(DbError::new("failed to decode stored message in conn_messages"));
             }
         }
         map_sql(tx.execute(
             "DELETE FROM conn_messages WHERE connection_key = ?1 AND id <= ?2",
-            params![connection_key, max_id],
+            params![connection_key, last_ok_id],
         ))?;
         map_sql(tx.commit())?;
-        Ok(out)
+        Ok(out.into_inner())
     }
 
     fn load_last_message_for_sender(
@@ -852,7 +856,10 @@ impl Store for Sqlite {
             if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
                 out = Some(mess);
             } else {
-                print_error!("!Message::from_stream");
+                print_error!("sqlite load_last_message_for_sender: !Message::from_stream");
+                return Err(DbError::new(
+                    "failed to decode stored last message in conn_messages",
+                ));
             }
         }
         Ok(out)
@@ -1447,15 +1454,16 @@ mod tests {
     }
 
     #[test]
-    fn sqlite_load_messages_for_sender_preserves_rows_on_corrupt_payload() {
+    fn sqlite_load_messages_for_sender_returns_valid_prefix_and_preserves_corrupt() {
         let mut store = Sqlite::new("sender_corrupt", ":memory:").unwrap();
         store.set_source_topic("src_t");
 
         let ck = 77i32;
         let pool = Arc::new(Mutex::new(Mempool::new()));
-        let msg = Message::new(pool.clone(), ck, 10, 1, b"valid-body", true).unwrap();
+        let msg1 = Message::new(pool.clone(), ck, 10, 1, b"valid-body-1", true).unwrap();
+        let msg2 = Message::new(pool.clone(), ck, 10, 2, b"valid-body-2", true).unwrap();
         store
-            .save_messages_from_sender(&pool, ck, vec![msg])
+            .save_messages_from_sender(&pool, ck, vec![msg1, msg2])
             .unwrap();
 
         store
@@ -1466,13 +1474,32 @@ mod tests {
             )
             .unwrap();
 
-        let res = store.load_messages_for_sender(&pool, ck);
-        assert!(res.is_err(), "expected decode error on corrupt payload");
-
+        // First load returns the valid prefix and deletes only those 2 rows.
+        let mut prefix = store
+            .load_messages_for_sender(&pool, ck)
+            .expect("valid prefix before corrupt row should be returned");
+        assert_eq!(prefix.len(), 2);
+        for m in prefix.drain(..) {
+            m.free(&pool);
+        }
         assert_eq!(
             store.count_pending_messages(ck).unwrap(),
-            2,
-            "corrupt load must not delete valid or corrupt rows"
+            1,
+            "only the decoded prefix should be deleted"
+        );
+
+        // Next load hits the corrupt row first -> returns Err and preserves it without leaking pool slots.
+        let res = store.load_messages_for_sender(&pool, ck);
+        assert!(res.is_err(), "expected decode error on corrupt payload");
+        let last_res = store.load_last_message_for_sender(&pool, ck);
+        assert!(
+            last_res.is_err(),
+            "load_last_message_for_sender should also return Err on corrupt payload"
+        );
+        assert_eq!(
+            store.count_pending_messages(ck).unwrap(),
+            1,
+            "corrupt row must remain in store"
         );
     }
 }

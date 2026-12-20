@@ -24,7 +24,57 @@ _PENDING_CB_TYPE = ctypes.CFUNCTYPE(
 _live_lock = threading.Lock()
 _live_clients = weakref.WeakSet()
 _deferred_handles = []
-_cb_tls = threading.local()
+_active_cb_depths = {}
+
+
+def _cb_enter(h_val):
+    if not h_val:
+        return
+    with _live_lock:
+        _active_cb_depths[h_val] = _active_cb_depths.get(h_val, 0) + 1
+
+
+def _cb_leave(h_val):
+    if not h_val:
+        return
+    with _live_lock:
+        cur = _active_cb_depths.get(h_val, 0)
+        if cur <= 1:
+            _active_cb_depths.pop(h_val, None)
+        else:
+            _active_cb_depths[h_val] = cur - 1
+
+
+def _cb_is_active(h_val) -> bool:
+    if not h_val:
+        return False
+    with _live_lock:
+        return _active_cb_depths.get(h_val, 0) > 0
+
+
+def _drain_deferred_handles():
+    lib = lib_
+    if lib is None:
+        return
+    ready = []
+    with _live_lock:
+        if not _deferred_handles:
+            return
+        remaining = []
+        for entry in _deferred_handles:
+            h = entry[0]
+            h_val = h.value if isinstance(h, ctypes.c_void_p) else h
+            if _active_cb_depths.get(h_val, 0) > 0:
+                remaining.append(entry)
+            else:
+                ready.append(entry)
+        _deferred_handles[:] = remaining
+    for entry in ready:
+        h = entry[0]
+        try:
+            lib.lnr_delete_client(h)
+        except Exception:
+            pass
 
 # Status callback kinds (match include/liner.h)
 PEER_CONNECTED = 1
@@ -226,20 +276,12 @@ def _configure_lib(lib):
 def _atexit_close_all():
     with _live_lock:
         clients = list(_live_clients)
-        deferred = list(_deferred_handles)
-        _deferred_handles.clear()
     for client in clients:
         try:
             client.close()
         except Exception:
             pass
-    lib = lib_
-    if lib is not None:
-        for h in deferred:
-            try:
-                lib.lnr_delete_client(h)
-            except Exception:
-                pass
+    _drain_deferred_handles()
 
 
 atexit.register(_atexit_close_all)
@@ -267,6 +309,7 @@ class Client:
         self._retiredStatusCBacks = []
         with _live_lock:
             _live_clients.add(self)
+        _drain_deferred_handles()
 
     def __init__(self,
                uniqName: str,
@@ -356,24 +399,6 @@ class Client:
 
     def __del__(self):
         try:
-            h = getattr(self, "hClient_", None)
-            if not h:
-                return
-            h_val = h.value if isinstance(h, ctypes.c_void_p) else h
-            active = getattr(_cb_tls, "active_handles", None)
-            if active and h_val in active:
-                lock = getattr(self, "_cb_lock", None)
-                if lock is not None:
-                    with lock:
-                        h_taken = self.hClient_
-                        self.hClient_ = None
-                else:
-                    h_taken = self.hClient_
-                    self.hClient_ = None
-                if h_taken:
-                    with _live_lock:
-                        _deferred_handles.append(h_taken)
-                return
             self.close()
         except Exception:
             pass
@@ -398,16 +423,12 @@ class Client:
             h_val = h.value
 
             def c_rcb(to: ctypes.c_char_p, from_: ctypes.c_char_p, data: ctypes.c_void_p, dlen: ctypes.c_size_t, udata: ctypes.c_void_p):
-                active = getattr(_cb_tls, "active_handles", None)
-                if active is None:
-                    active = set()
-                    _cb_tls.active_handles = active
-                active.add(h_val)
+                _cb_enter(h_val)
                 try:
                     payload = ctypes.string_at(data, dlen)
                     receive_cback(to.decode("utf-8"), from_.decode("utf-8"), payload)
                 finally:
-                    active.discard(h_val)
+                    _cb_leave(h_val)
 
             old_cb = self.recvCBack_
             new_cb = _RECV_CB_TYPE(c_rcb)
@@ -437,12 +458,18 @@ class Client:
                     self.statusCBack_ = None
                 return res
 
+            h_val = h.value
+
             def c_scb(kind: ctypes.c_int, topic: ctypes.c_char_p, peer: ctypes.c_char_p,
                       message: ctypes.c_char_p, udata: ctypes.c_void_p):
-                t = topic.decode("utf-8") if topic else ""
-                p = peer.decode("utf-8") if peer else ""
-                m = message.decode("utf-8") if message else ""
-                status_cback(int(kind), t, p, m)
+                _cb_enter(h_val)
+                try:
+                    t = topic.decode("utf-8") if topic else ""
+                    p = peer.decode("utf-8") if peer else ""
+                    m = message.decode("utf-8") if message else ""
+                    status_cback(int(kind), t, p, m)
+                finally:
+                    _cb_leave(h_val)
 
             old_cb = self.statusCBack_
             new_cb = _STATUS_CB_TYPE(c_scb)
@@ -464,15 +491,21 @@ class Client:
 
     def list_addresses(self, topic: str):
         """Return ``[(addr, unique_name), ...]`` from the store catalog for ``topic``."""
+        h = self.hClient_
+        h_val = h.value if isinstance(h, ctypes.c_void_p) else h
         out = []
 
         def c_cb(addr, name, _udata):
-            a = addr.decode("utf-8") if addr else ""
-            n = name.decode("utf-8") if name else ""
-            out.append((a, n))
+            _cb_enter(h_val)
+            try:
+                a = addr.decode("utf-8") if addr else ""
+                n = name.decode("utf-8") if name else ""
+                out.append((a, n))
+            finally:
+                _cb_leave(h_val)
 
         cb = _ADDR_CB_TYPE(c_cb)
-        if not lib_.lnr_list_addresses(self.hClient_, topic.encode("utf-8"), cb, ctypes.c_void_p(0)):
+        if not lib_.lnr_list_addresses(h, topic.encode("utf-8"), cb, ctypes.c_void_p(0)):
             return None
         return out
 
@@ -482,18 +515,24 @@ class Client:
 
     def pending_by_peer(self):
         """Return ``[(addr, topic, unique_name, count), ...]`` or ``None`` on error."""
+        h = self.hClient_
+        h_val = h.value if isinstance(h, ctypes.c_void_p) else h
         out = []
 
         def c_cb(addr, topic, name, count, _udata):
-            out.append((
-                addr.decode("utf-8") if addr else "",
-                topic.decode("utf-8") if topic else "",
-                name.decode("utf-8") if name else "",
-                int(count),
-            ))
+            _cb_enter(h_val)
+            try:
+                out.append((
+                    addr.decode("utf-8") if addr else "",
+                    topic.decode("utf-8") if topic else "",
+                    name.decode("utf-8") if name else "",
+                    int(count),
+                ))
+            finally:
+                _cb_leave(h_val)
 
         cb = _PENDING_CB_TYPE(c_cb)
-        if not lib_.lnr_pending_by_peer(self.hClient_, cb, ctypes.c_void_p(0)):
+        if not lib_.lnr_pending_by_peer(h, cb, ctypes.c_void_p(0)):
             return None
         return out
 
@@ -511,8 +550,9 @@ class Client:
         h = self.hClient_
         if not h:
             return False
+        h_val = h.value if isinstance(h, ctypes.c_void_p) else h
         res = bool(lib_.lnr_stop(h))
-        if res:
+        if res and not _cb_is_active(h_val):
             with self._cb_lock:
                 self._retiredRecvCBacks.clear()
                 self._retiredStatusCBacks.clear()
@@ -571,13 +611,43 @@ class Client:
         return bool(lib_.lnr_clear_addresses_of_topic(self.hClient_))
     
     def close(self):
-        with self._cb_lock:
-            h = self.hClient_
+        lock = getattr(self, "_cb_lock", None)
+        if lock is not None:
+            with lock:
+                h = getattr(self, "hClient_", None)
+                self.hClient_ = None
+                recv_cb = getattr(self, "recvCBack_", None)
+                status_cb = getattr(self, "statusCBack_", None)
+                retired_recv = list(getattr(self, "_retiredRecvCBacks", ()))
+                retired_status = list(getattr(self, "_retiredStatusCBacks", ()))
+                self.recvCBack_ = None
+                self.statusCBack_ = None
+                if hasattr(self, "_retiredRecvCBacks"):
+                    self._retiredRecvCBacks.clear()
+                if hasattr(self, "_retiredStatusCBacks"):
+                    self._retiredStatusCBacks.clear()
+        else:
+            h = getattr(self, "hClient_", None)
             self.hClient_ = None
-        if h and lib_ is not None:
-            lib_.lnr_delete_client(h)
-        with self._cb_lock:
+            recv_cb = getattr(self, "recvCBack_", None)
+            status_cb = getattr(self, "statusCBack_", None)
+            retired_recv = list(getattr(self, "_retiredRecvCBacks", ()))
+            retired_status = list(getattr(self, "_retiredStatusCBacks", ()))
             self.recvCBack_ = None
-            self._retiredRecvCBacks.clear()
             self.statusCBack_ = None
-            self._retiredStatusCBacks.clear()
+        if h and lib_ is not None:
+            h_val = h.value if isinstance(h, ctypes.c_void_p) else h
+            if _cb_is_active(h_val):
+                try:
+                    lib_.lnr_set_status_cb(h, ctypes.c_void_p(0), ctypes.c_void_p(0))
+                except Exception:
+                    pass
+                try:
+                    lib_.lnr_stop(h)
+                except Exception:
+                    pass
+                with _live_lock:
+                    _deferred_handles.append((h, recv_cb, status_cb, retired_recv, retired_status))
+                return
+            lib_.lnr_delete_client(h)
+        _drain_deferred_handles()

@@ -55,7 +55,7 @@ LINER_API const char* lnr_version(void);
 /// Available when liner_broker is built with Cargo feature `redis` (default).
 /// @param unique_name
 /// @param topic - current topic
-/// @param localhost - local ip
+/// @param localhost - bind address (host:port)
 /// @param redis_url - Redis connection URL (e.g. redis://127.0.0.1/)
 /// @return lnr_hClient
 LINER_API lnr_hClient lnr_new_client_redis(const char* unique_name, const char* topic, const char* localhost, const char* redis_url);
@@ -64,7 +64,7 @@ LINER_API lnr_hClient lnr_new_client_redis(const char* unique_name, const char* 
 /// Available when liner_broker is built with Cargo feature `sqlite` (default).
 /// @param unique_name
 /// @param topic - current topic
-/// @param localhost - local ip
+/// @param localhost - bind address (host:port)
 /// @param sqlite_path - path to SQLite database file
 /// @param receivers_json - optional UTF-8 JSON array of {topic,addr,client_name}; NULL, "", whitespace, or "[]" skips seeding. For SQLite: list peers only — `topic` is their registered topic. With one shared SQLite file for all peers, prefer "" so live rows come from the store.
 /// @return lnr_hClient
@@ -85,7 +85,7 @@ LINER_API lnr_hClient lnr_new_client_postgres(const char* unique_name, const cha
 /// Deprecated: use lnr_new_client_redis (same behavior).
 /// @param unique_name
 /// @param topic - current topic
-/// @param localhost - local ip
+/// @param localhost - bind address (host:port)
 /// @param redis_path - Redis connection URL
 /// @return lnr_hClient
 LINER_API LINER_DEPRECATED lnr_hClient lnr_new_client(const char* unique_name, const char* topic, const char* localhost, const char* redis_path);
@@ -119,7 +119,7 @@ LINER_API const char* lnr_last_error_message(lnr_hClient client);
 
 /// Run transfer data
 /// @param lnr_hClient
-/// @param receive_cb - callback for receive data from other topics
+/// @param receive_cb - non-NULL callback for receive data from other topics
 /// @return true - ok
 LINER_API BOOL lnr_run(lnr_hClient client, lnr_receive_cb receive_cb, lnr_uData);
 
@@ -181,7 +181,10 @@ LINER_API BOOL lnr_clear_stored_messages(lnr_hClient client);
 /// @return true - ok
 LINER_API BOOL lnr_clear_addresses_of_topic(lnr_hClient client);
 
-/// Delete client
+/// Delete client.
+/// Prefer calling `lnr_stop` from callbacks and calling `lnr_delete_client` outside callbacks.
+/// If called re-entrantly from a callback, the handle is unregistered and stopped immediately,
+/// and final deallocation is deferred until active callbacks return.
 /// @param lnr_hClient
 /// @return true - ok
 LINER_API BOOL lnr_delete_client(lnr_hClient client);
@@ -222,6 +225,8 @@ LINER_API BOOL lnr_set_status_cb(lnr_hClient client, lnr_status_cb cb, lnr_uData
 
 /// Process-global error log callback. Pass `cb == NULL` to restore stderr. Not per-client.
 /// Re-entrant error logs emitted from inside `cb` on the same thread bypass `cb` and go to stderr.
+/// When changing or clearing `udata`, keep the previous `udata` valid until any
+/// concurrently started callback invocations finish (after `lnr_set_log_cb(NULL, NULL)`).
 /// Rust `extern "C"` callbacks must not unwind/panic (on rustc >= 1.81 a panic across `extern "C"` aborts).
 typedef void(*lnr_log_cb)(const char* message, lnr_uData);
 LINER_API BOOL lnr_set_log_cb(lnr_log_cb cb, lnr_uData);
@@ -232,7 +237,8 @@ typedef void(*lnr_addr_cb)(const char* addr, const char* unique_name, lnr_uData)
 /// List topic directory from the store (empty topic → success with zero callbacks).
 LINER_API BOOL lnr_list_addresses(lnr_hClient client, const char* topic, lnr_addr_cb cb, lnr_uData);
 
-/// Sum of offline queued messages for this sender identity. `-1` on error (see `lnr_last_error_code`).
+/// Sum of offline queued messages across all known peer routes for this sender identity.
+/// Returns `-1` on error (see `lnr_last_error_code`).
 LINER_API long long lnr_pending_count(lnr_hClient client);
 
 /// Per-peer offline queue rows for this sender. Empty → success with zero callbacks.

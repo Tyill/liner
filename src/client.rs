@@ -99,12 +99,13 @@ impl ClientState {
     }
 }
 
-/// Heap-stable state. `Client` is a thin `Box` wrapper so moving the handle
-/// after `run` does not invalidate the raw pointer passed to listener threads.
+/// Heap-stable state. `Client` is a thin `Arc` wrapper so moving the handle
+/// after `run` does not invalidate references held by background threads or FFI.
 /// All mutable fields live behind interior mutability (`Mutex`) so FFI and
 /// background threads only ever form shared `&ClientRepr` references.
 #[doc(hidden)]
 pub struct ClientRepr {
+    self_weak: std::sync::Weak<ClientRepr>,
     client_id: u64,
     unique_name: String,
     source_topic: String,
@@ -143,10 +144,23 @@ impl Drop for StopFinishGuard<'_> {
     }
 }
 
-/// Public client handle. Internally boxed so `run` may pass a stable `self` pointer
-/// to background listener threads; moving this handle does not move that state.
+/// Public client handle. Internally reference-counted so `run` and FFI calls may
+/// keep `ClientRepr` alive across re-entrant callbacks/deletes; moving this handle
+/// does not move that state.
 pub struct Client {
-    inner: Box<ClientRepr>,
+    inner: Arc<ClientRepr>,
+}
+
+impl Client {
+    pub(crate) fn into_arc(self) -> Arc<ClientRepr> {
+        self.inner
+    }
+}
+
+impl ClientRepr {
+    pub(crate) fn upgrade_self(&self) -> Option<Arc<ClientRepr>> {
+        self.self_weak.upgrade()
+    }
 }
 
 impl std::ops::Deref for Client {
@@ -168,7 +182,8 @@ fn client_fields(
         .unwrap_or_else(|e| e.into_inner())
         .insert(client_id);
     Client {
-        inner: Box::new(ClientRepr {
+        inner: Arc::new_cyclic(|weak| ClientRepr {
+            self_weak: weak.clone(),
             client_id,
             unique_name,
             source_topic,
@@ -222,6 +237,10 @@ macro_rules! client_fail {
 impl Client {
     #[cfg(feature = "redis")]
     pub fn new_redis(unique_name: &str, topic: &str, localhost: &str, redis_url: &str) -> Option<Client> {
+        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || redis_url.is_empty() {
+            print_error!("Client::new_redis: empty argument");
+            return None;
+        }
         let store_backend = crate::store::StoreBackend::Redis {
             url: redis_url.to_string(),
         };
@@ -247,6 +266,10 @@ impl Client {
         sqlite_path: &str,
         receivers_json: &str,
     ) -> Option<Client> {
+        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || sqlite_path.is_empty() {
+            print_error!("Client::new_sqlite: empty argument");
+            return None;
+        }
         let store_backend = crate::store::StoreBackend::Sqlite {
             path: sqlite_path.to_string(),
         };
@@ -290,6 +313,10 @@ impl Client {
         localhost: &str,
         postgres_url: &str,
     ) -> Option<Client> {
+        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || postgres_url.is_empty() {
+            print_error!("Client::new_postgres: empty argument");
+            return None;
+        }
         let store_backend = crate::store::StoreBackend::Postgres {
             url: postgres_url.to_string(),
         };
@@ -645,6 +672,11 @@ impl ClientRepr {
                 &mut state.listener,
                 &mut state.subscriptions,
             );
+            if let Some(self_addr) = state.published_addr.as_deref() {
+                if let Some(addrs) = state.address_topic.get_mut(INTERNAL_CHANNEL_TOPIC) {
+                    addrs.retain(|a| a != self_addr);
+                }
+            }
             if let Some(sender) = state.sender.as_mut() {
                 if sender.is_alive() {
                     emit_internal_event(
@@ -1465,7 +1497,10 @@ extern "C" fn client_receive_wrapper(
         return;
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        let client = &*client;
+        let Some(client_arc) = (&*client).upgrade_self() else {
+            return;
+        };
+        let client: &ClientRepr = &client_arc;
         if let Ok(to_str) = CStr::from_ptr(to).to_str() {
             if to_str == INTERNAL_CHANNEL_TOPIC {
                 let slice = std::slice::from_raw_parts(data, dsize);
@@ -4926,6 +4961,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "sqlite")]
     #[test]
     fn worker_cb_during_external_stop_rejects_run_clear_and_set_advertise() {
         let dir = std::env::temp_dir().join(format!(
