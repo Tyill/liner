@@ -120,7 +120,7 @@ c = liner.Client(
 
 Redis is the default constructor on **`Client(...)`** (not a separate `new_redis` classmethod).
 
-After **`run`**, use **`bound_listen_addr()`** and **`unique_name()`** when documenting peers; catalog rows are written by **`regist_topic`**, not JSON.
+After **`run`**, use **`bound_listen_addr()`** and the unique name you passed to **`Client(...)`** when documenting peers; catalog rows are written by **`regist_topic`**, not JSON.
 
 ---
 

@@ -3,6 +3,8 @@
 """Regression tests for python/liner.py:
 1.4: concurrent set_status_callback(cb) / set_status_callback(None) without ctypes races.
 2.5: dropping a running Client without calling close() (__del__ / atexit) does not SIGSEGV.
+3. A delete the library refuses keeps the handle and its callbacks until it is accepted.
+4. set_status_callback retried while the library answers ERR_BUSY, and refused inside a callback.
 """
 
 from __future__ import annotations
@@ -310,6 +312,151 @@ assert len(liner._deferred_handles) == 0, "deferred handle should drain after ca
         cleanup()
 
 
+def test_refused_delete_and_busy_retry_in_subprocess(lib_path: Path) -> None:
+    """Refusals of the library that the wrapper has to honour: a refused delete, a busy ``lnr_set_status_cb``."""
+    db_path, cleanup = temp_shared_db("liner_py_refused_")
+    try:
+        child_code = f"""
+import ctypes, sys, threading, time
+sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
+import liner
+
+liner.loadLib({str(lib_path)!r})
+db = {db_path!r}
+lib = liner.lib_
+logs = []
+liner.set_log_callback(logs.append)
+ADDR_CB = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p)
+
+
+def new_pair(tag, on_recv):
+    lis = liner.Client.new_sqlite(tag + "_lis", "t_" + tag, "127.0.0.1:0", db, "")
+    snd = liner.Client.new_sqlite(tag + "_snd", "t_" + tag + "_s", "127.0.0.1:0", db, "")
+    assert lis.run(on_recv), "lis.run"
+    assert snd.run(lambda _t, _f, _d: None), "snd.run"
+    assert snd.send_to("t_" + tag, bytearray(b"route"), True), "route message"
+    return lis, snd
+
+
+def hold_call(h, topic):
+    # Keeps one FFI call on handle `h` in flight on another thread until the returned event is set.
+    entered = threading.Event()
+    released = threading.Event()
+
+    def hold_cb(_addr, _name, _udata):
+        entered.set()
+        released.wait(timeout=30.0)
+
+    def holder():
+        lib.lnr_list_addresses(ctypes.c_void_p(h), topic, ADDR_CB(hold_cb), None)
+
+    t = threading.Thread(target=holder)
+    t.start()
+    assert entered.wait(timeout=5.0), "enumeration callback did not start"
+    return released, t
+
+
+def is_running(h):
+    return bool(lib.lnr_is_running(ctypes.c_void_p(h)))
+
+
+# 1) close() while another call on the handle is in flight: the library refuses the delete.
+calls = []
+done1 = threading.Event()
+lis1, snd1 = new_pair("refused1", lambda _t, _f, d: (calls.append(d), done1.set()))
+assert done1.wait(timeout=3.0), "first message not delivered"
+h1 = lis1.hClient_.value
+released1, t1 = hold_call(h1, b"t_refused1")
+lis1.close()
+assert lis1.hClient_ is None
+assert not is_running(h1), "close() must stop the client when the delete is refused"
+assert len(liner._deferred_handles) == 1, "refused handle must be deferred"
+snd1.send_to("t_refused1", bytearray(b"after-close"), False)
+time.sleep(0.3)
+assert len(calls) == 1, "client must not receive after close() returned"
+liner._drain_deferred_handles()
+assert len(liner._deferred_handles) == 1, "drain must keep a handle whose delete is refused again"
+released1.set()
+t1.join(timeout=5.0)
+liner._drain_deferred_handles()
+assert len(liner._deferred_handles) == 0, "handle must be released once the call has returned"
+snd1.close()
+
+# 2) set_status_callback while another call on the handle is in flight: retried until it returns.
+lis2, snd2 = new_pair("busy", lambda _t, _f, _d: None)
+h2 = snd2.hClient_.value
+on_old = lambda _k, _t, _p, _m: None
+on_new = lambda _k, _t, _p, _m: None
+assert snd2.set_status_callback(on_old)
+attempts = []
+real_set_status_cb = lib.lnr_set_status_cb
+lib.lnr_set_status_cb = lambda *a: (attempts.append(1), real_set_status_cb(*a))[1]
+released2, t2 = hold_call(h2, b"t_busy")
+threading.Timer(0.5, released2.set).start()
+t0 = time.monotonic()
+assert snd2.set_status_callback(on_new), "set_status_callback must succeed once the call returns"
+elapsed = time.monotonic() - t0
+t2.join(timeout=5.0)
+assert 0.3 <= elapsed < 2.0, elapsed
+assert len(attempts) >= 2, "the busy branch was not exercised"
+busy_lines = [l for l in logs if "in flight" in l]
+assert not busy_lines, "a refused attempt must not be logged: %r" % busy_lines[:3]
+
+# 3) The call outlasts the retry window: False, ERR_BUSY, the current callback is kept.
+old_wait = liner._STATUS_CB_WAIT_SEC
+liner._STATUS_CB_WAIT_SEC = 1.0
+released3, t3 = hold_call(h2, b"t_busy")
+before3 = snd2.statusCBack_
+t0 = time.monotonic()
+assert snd2.set_status_callback(None) is False
+assert snd2.last_error_code() == liner.ERR_BUSY
+assert snd2.statusCBack_ is before3, "a failed change must keep the current callback"
+assert time.monotonic() - t0 >= 0.8
+released3.set()
+t3.join(timeout=5.0)
+liner._STATUS_CB_WAIT_SEC = old_wait
+lib.lnr_set_status_cb = real_set_status_cb
+assert snd2.set_status_callback(None)
+
+# 4) set_status_callback from inside a receive callback: False, the current callback is kept.
+done4 = threading.Event()
+results4 = []
+
+
+def on_recv4(_to, _from, data):
+    if data != b"trigger":
+        return
+    before = lis4.statusCBack_
+    results4.append(
+        (lis4.set_status_callback(on_new), lis4.statusCBack_ is before, lis4.last_error_code())
+    )
+    done4.set()
+
+
+lis4, snd4 = new_pair("incb", on_recv4)
+assert lis4.set_status_callback(on_old)
+assert snd4.send_to("t_incb", bytearray(b"trigger"), True)
+assert done4.wait(timeout=3.0), "trigger not delivered"
+assert results4 == [(False, True, liner.ERR_INVALID_ARG)], results4
+
+for c in (lis1, snd1, lis2, snd2, lis4, snd4):
+    c.close()
+assert not liner._deferred_handles
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        assert proc.returncode == 0, (
+            f"subprocess failed rc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    finally:
+        cleanup()
+
+
 def main() -> int:
     lib_path = _resolve_lib_path()
     log(f"using library: {lib_path}")
@@ -319,6 +466,8 @@ def main() -> int:
     log("OK: drop without close (__del__ + atexit)")
     test_reentrant_close_and_gc_in_callbacks_in_subprocess(lib_path)
     log("OK: reentrant close and GC inside callbacks")
+    test_refused_delete_and_busy_retry_in_subprocess(lib_path)
+    log("OK: refused delete and busy set_status_callback")
     return 0
 
 

@@ -14,6 +14,10 @@ This guide is for integrators who run the broker with a **SQLite file** instead 
 
 **Caveat:** if **each process has its own `.sqlite` file**, those catalogs are **not** shared. A sender’s empty DB does not know a peer’s topic until you **seed** the catalog (`receivers_json`, previous run on the same file, or manual SQL). Redis avoids that by sharing one URL.
 
+**The listener must know every sender before it connects.** The row `conn_sender (connection_key, sender_topic)` for the sender’s wire key has to exist in the **listener’s own** file. On a shared file, Redis or Postgres the sender writes that row itself before it connects. On isolated files it does not reach the listener’s file: the listener has to list its peer in **`receivers_json`** (A lists B, B lists only A), and the seeding writes the row. A handshake whose **`connection_key`** has no such row is rejected: the connection is closed and `connection_key N is not registered in the store, connection closed` goes to the error log. A listener on an isolated file that lists no peers accepts nobody. If the lookup itself fails (store error), the connection is closed too, with `couldn't get sender topic from the store` in the error log.
+
+**A rejected sender loses its first message without a report.** The listener logs one line per connection attempt, but the sender gets no status for the attempt: `send_to` returns `true`, nothing is delivered and `pending_count` stays 0. The sender connects again, and the next messages fail with a status (`flush failed` or `stream closed`) only after the second attempt is rejected. Check the listener's error log when a sender on an isolated file delivers nothing.
+
 **Isolated files and `at_least_once_delivery`:** listener acks are written to **that process’s** SQLite file (`conn_mess_number`), while the sender refreshes acks from **its** file. With **different DB paths per peer**, those views do **not** merge—keep **`at_least_once_delivery` false** (`lnr_send_to` / `send_to` / `send_all` last argument, Rust `false`) so the stack does not retain unacked at-least-once traffic in RAM waiting for a store update that never arrives. For real at-least-once across processes, use **one shared SQLite path** (same as one Redis URL) or Redis.
 
 **Isolated pair (empty DBs):** the first logical channel uses wire **`connection_key` = 1** (documented as **token id** for this model). `receivers_json` does **not** carry that id; list **only peers** (their `topic` / `addr` / `client_name`). Seeding inserts **`conn_sender(1, peer_topic)`** and **`conn_key_map`** for those rows, and **`INSERT OR IGNORE topic_key(your_source_topic, 1)`** so your listener’s wire key exists without a self row in JSON. **Wire `topic_key.k = 1`** for every seeded peer topic as well (not passed in JSON).
@@ -101,7 +105,7 @@ UPDATE seq SET v = MAX(v, 2) WHERE id = 1;
 
 | Table | Action |
 |-------|--------|
-| **`conn_sender`** | `INSERT OR REPLACE (connection_key, sender_topic)` where **`sender_topic`** is the **remote sender’s `source_topic`** (callback **`from`**), not your own topic. One row per wire key you accept from that sender. **Primary key on `connection_key`**: two different senders cannot share the same key on one file unless you only need one `from` mapping. |
+| **`conn_sender`** | `INSERT OR REPLACE (connection_key, sender_topic)` where **`sender_topic`** is the **remote sender’s `source_topic`** (callback **`from`**), not your own topic. One row per wire key you accept from that sender. **Required before the sender connects:** the listener closes a handshake whose `connection_key` has no row here. **Primary key on `connection_key`**: two different senders cannot share the same key on one file unless you only need one `from` mapping. |
 | **`conn_key_map`** | Not required if this process **only receives** and does not send back on that channel. |
 | **`seq`** | Same bump as above if you insert high keys. |
 
@@ -262,19 +266,17 @@ The repository includes an end-to-end test that exercises **two different SQLite
 
 **Steps (mirror of the test):**
 
-1. **Receiver (client A)**  
-   - Pick a dedicated DB path, e.g. `…/a.sqlite`.  
-   - `Client::new_sqlite("unique_a_iso", "topic_iso_a", "127.0.0.1:0", path_a, "")` — empty `receivers_json`.  
-   - `run` with a receive callback that recognizes the payload you will send (the test checks for `b"ping"`).
+1. **Choose both listen addresses**  
+   - Each client lists its peer in `receivers_json` when it is created, so both addresses are known before either client starts. The test binds a temporary socket to pick a free port (`addr_a`, `addr_b`); an application takes them from its configuration.
 
-2. **Export catalog after A is running**  
-   - `listen = client_a.bound_listen_addr().expect("…")` — real host:port after bind.  
-   - Build JSON: one object with `"topic": "topic_iso_a"`, `"addr": listen`, `"client_name": client_a.unique_name()` (no `topic_key`; seeding assigns wire key **1**).  
-   - Write string to a file (the test uses `catalog.json` under a temp directory).
+2. **Receiver (client A)**  
+   - Pick a dedicated DB path, e.g. `…/a.sqlite`.  
+   - `Client::new_sqlite("unique_a_iso", "topic_iso_a", addr_a, path_a, catalog_a)` where `catalog_a` lists the sender: one object with `"topic": "topic_iso_b"`, `"addr": addr_b`, `"client_name": "unique_b_iso"`. This row is what lets A accept B: without it A closes B’s connection (see the caveat at the top).  
+   - `run` with a receive callback that recognizes the payload you will send (the test checks for `b"ping"`).
 
 3. **Sender (client B)**  
    - Different DB path `…/b.sqlite`, different **`unique_name`**, different source topic (e.g. `"topic_iso_b"`).  
-   - Read the file into a string and call `Client::new_sqlite(..., &catalog_json)`.  
+   - Build the same kind of object for A (`"topic": "topic_iso_a"`, `"addr": addr_a`, `"client_name"` = the name you passed for A; no `topic_key`, seeding assigns wire key **1**), write it to a file (the test uses `catalog.json` under a temp directory), read the file into a string and call `Client::new_sqlite(..., addr_b, path_b, &catalog_json)`.  
    - `run` (the test uses a no-op receive callback for B).
 
 4. **Send**  

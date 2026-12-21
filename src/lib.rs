@@ -63,42 +63,94 @@ mod sender;
 mod settings;
 mod common;
 
-use std::collections::HashMap;
 use std::ffi::CStr;
 use std::ffi::CString;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
-type UCback = Box<dyn FnMut(&str, &str, &[u8])>;
-type StatusUCback = Box<dyn FnMut(i32, &str, &str, &str)>;
+type UCback = Box<dyn FnMut(&str, &str, &[u8]) + Send>;
+type StatusUCback = Box<dyn FnMut(i32, &str, &str, &str) + Send>;
 
-fn live_clients() -> &'static Mutex<HashMap<usize, Arc<client::ClientRepr>>> {
-    static LIVE_CLIENTS: OnceLock<Mutex<HashMap<usize, Arc<client::ClientRepr>>>> = OnceLock::new();
-    LIVE_CLIENTS.get_or_init(|| Mutex::new(HashMap::new()))
+/// Live FFI handles, keyed by address. An address is in the set from
+/// `register_live_client` until `lnr_delete_client` takes it, so a lookup that
+/// succeeds never points to freed memory.
+fn live_clients() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static LIVE_CLIENTS: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    LIVE_CLIENTS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
 fn register_live_client(c: Client) -> *mut Client {
-    let arc = c.into_arc();
-    let ptr = Arc::as_ptr(&arc) as *mut Client;
-    let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
-    live.insert(ptr as usize, arc);
+    let ptr = c.into_raw();
+    live_clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(ptr as usize);
     ptr
 }
 
-fn get_live_client(ptr: *mut Client) -> Option<Arc<client::ClientRepr>> {
+/// Borrowed live handle for one FFI call. Counts as an in-flight call until dropped.
+struct LiveClient<'a>(&'a client::ClientRepr);
+
+impl std::ops::Deref for LiveClient<'_> {
+    type Target = client::ClientRepr;
+
+    fn deref(&self) -> &client::ClientRepr {
+        self.0
+    }
+}
+
+impl Drop for LiveClient<'_> {
+    fn drop(&mut self) {
+        self.0.leave_ffi_call();
+    }
+}
+
+/// Borrows a live handle for the duration of one FFI call.
+///
+/// The handle is not freed while the returned guard is alive: `lnr_delete_client`
+/// refuses while any call is in flight, and it is refused inside user callbacks.
+fn get_live_client(ptr: *mut Client) -> Option<LiveClient<'static>> {
     if ptr.is_null() {
         print_error!("client was not created");
         return None;
     }
     let live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
-    live.get(&(ptr as usize)).cloned()
-}
-
-fn take_live_client(ptr: *mut Client) -> Option<Arc<client::ClientRepr>> {
-    if ptr.is_null() {
+    if !live.contains(&(ptr as usize)) {
         return None;
     }
+    // SAFETY: the address is still registered, so the `Client` behind it has not been freed.
+    let repr = unsafe { client::Client::repr(ptr) };
+    // Under the registry lock: a delete that takes the handle afterwards sees this call.
+    repr.enter_ffi_call();
+    Some(LiveClient(repr))
+}
+
+/// Outcome of [`take_live_client`].
+enum TakeLive {
+    /// The handle is unregistered and owned by the caller.
+    Taken(Box<Client>),
+    /// At least one FFI call on the handle has not returned; the handle stays registered.
+    Busy(LiveClient<'static>),
+    /// Null, already deleted or unknown.
+    Unknown,
+}
+
+fn take_live_client(ptr: *mut Client) -> TakeLive {
+    if ptr.is_null() {
+        return TakeLive::Unknown;
+    }
     let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
-    live.remove(&(ptr as usize))
+    if !live.contains(&(ptr as usize)) {
+        return TakeLive::Unknown;
+    }
+    // SAFETY: the address is still registered, so the `Client` behind it has not been freed.
+    let repr = unsafe { client::Client::repr(ptr) };
+    if repr.in_flight_calls() != 0 {
+        repr.enter_ffi_call();
+        return TakeLive::Busy(LiveClient(repr));
+    }
+    live.remove(&(ptr as usize));
+    // SAFETY: the address was registered by `register_live_client` and is taken here exactly once.
+    TakeLive::Taken(unsafe { client::Client::from_raw(ptr) })
 }
 
 fn cstring_or_empty(s: &str) -> CString {
@@ -286,21 +338,25 @@ impl Liner {
 
     /// Register a status / background-error callback. Pass `None` to clear.
     /// Peer events are filtered to topics this client has sent to, subscribed to, or refreshed.
-    pub fn set_status_callback(&mut self, cb: Option<Box<dyn FnMut(i32, &str, &str, &str)>>) {
-        unsafe {
+    ///
+    /// Returns `false` and keeps the current callback when called from inside a callback:
+    /// `lnr_set_status_cb` is refused there.
+    pub fn set_status_callback(&mut self, cb: Option<Box<dyn FnMut(i32, &str, &str, &str) + Send>>) -> bool {
+        // FFI first: inside a callback it is refused there, and the callback trampoline
+        // holds the slot lock, so the slot must not be touched beforehand.
+        let installed = unsafe {
             if cb.is_some() {
-                {
-                    let mut guard = self.callbacks.status.lock().unwrap_or_else(|e| e.into_inner());
-                    *guard = cb;
-                }
                 let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
-                lnr_set_status_cb(self.hclient, Some(status_cb_), ud);
+                lnr_set_status_cb(self.hclient, Some(status_cb_), ud)
             } else {
-                lnr_set_status_cb(self.hclient, None, std::ptr::null_mut());
-                let mut guard = self.callbacks.status.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = None;
+                lnr_set_status_cb(self.hclient, None, std::ptr::null_mut())
             }
+        };
+        if installed {
+            let mut guard = self.callbacks.status.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = cb;
         }
+        installed
     }
 
     pub fn last_error_code(&self) -> i32 {
@@ -475,9 +531,23 @@ impl Liner {
 }
 
 impl Drop for Liner {
+    /// Deletes the client. Like `lnr_delete_client`, this is refused inside a user callback:
+    /// dropping a `Liner` from its own `receive` / status callback is **not supported** — keep it
+    /// alive until the callback returns (e.g. `stop` it and drop it elsewhere).
+    ///
+    /// On a refusal the client stays alive with trampolines pointing at `self.callbacks`, so
+    /// the client is stopped and the callbacks are leaked rather than freed under it.
     fn drop(&mut self) {
         unsafe {
-            lnr_delete_client(self.hclient);
+            if lnr_delete_client(self.hclient) {
+                return;
+            }
+            lnr_stop(self.hclient);
+            let fresh = Box::new(LinerCallbacks {
+                recv: Mutex::new(None),
+                status: Mutex::new(None),
+            });
+            std::mem::forget(std::mem::replace(&mut self.callbacks, fresh));
         }
     }
 }
@@ -731,6 +801,17 @@ pub unsafe extern "C" fn lnr_set_status_cb(
         let Some(client) = get_live_client(client) else {
             return false;
         };
+        if crate::status::in_user_callback() {
+            client.set_ffi_invalid_arg("lnr_set_status_cb is not allowed inside a user callback");
+            return false;
+        }
+        // `client` is this call's own guard: more than one means another call is in flight.
+        if client.in_flight_calls() > 1 {
+            client.set_ffi_busy(
+                "lnr_set_status_cb: another call on this client is still in flight; retry after it returns",
+            );
+            return false;
+        }
         client.set_status_cb(cb, UData(udata));
         true
     })
@@ -776,6 +857,7 @@ pub unsafe extern "C" fn lnr_list_addresses(
             for (addr, name) in rows {
                 let Ok(a) = CString::new(addr) else { continue };
                 let Ok(n) = CString::new(name) else { continue };
+                let _in_user_cb = crate::status::enter_user_callback();
                 cb(a.as_ptr(), n.as_ptr(), udata);
             }
         }
@@ -826,6 +908,7 @@ pub unsafe extern "C" fn lnr_pending_by_peer(
                 let Ok(a) = CString::new(addr) else { continue };
                 let Ok(t) = CString::new(topic) else { continue };
                 let Ok(n) = CString::new(name) else { continue };
+                let _in_user_cb = crate::status::enter_user_callback();
                 cb(
                     a.as_ptr(),
                     t.as_ptr(),
@@ -1560,12 +1643,197 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[test]
-    fn ffi_reentrant_delete_client_from_callbacks_is_safe() {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    fn ffi_delete_client_and_set_status_cb_are_refused_while_a_call_is_in_flight() {
+        use crate::error::ErrorCode;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use std::time::{Duration, Instant};
 
+        /// Keeps the enumeration callback running until the test releases it.
+        struct Hold {
+            entered: AtomicBool,
+            release: AtomicBool,
+        }
+
+        extern "C" fn hold_cb(_: *const i8, _: *const i8, ud: *mut libc::c_void) {
+            // No assertions inside callbacks: a panic in an `extern "C"` function aborts.
+            let hold = unsafe { &*(ud as *const Hold) };
+            hold.entered.store(true, SeqCst);
+            while !hold.release.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        extern "C" fn noop_recv(
+            _: *const i8,
+            _: *const i8,
+            _: *const u8,
+            _: usize,
+            _: *mut libc::c_void,
+        ) {
+        }
+
+        extern "C" fn noop_status(
+            _: i32,
+            _: *const i8,
+            _: *const i8,
+            _: *const i8,
+            _: *mut libc::c_void,
+        ) {
+        }
+
         let db_path = std::env::temp_dir().join(format!(
-            "liner_ffi_reentrant_delete_{}_{}.db",
+            "liner_ffi_delete_busy_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+        let name_c = CString::new("delete_busy").unwrap();
+        let topic_c = CString::new("delete_busy_t").unwrap();
+        let host_c = CString::new("127.0.0.1:0").unwrap();
+
+        unsafe {
+            let c = lnr_new_client_sqlite(
+                name_c.as_ptr(),
+                topic_c.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+                std::ptr::null(),
+            );
+            assert!(!c.is_null());
+            assert!(lnr_run(c, Some(noop_recv), std::ptr::null_mut()));
+
+            let hold = Box::new(Hold {
+                entered: AtomicBool::new(false),
+                release: AtomicBool::new(false),
+            });
+            let hold_addr = (&*hold as *const Hold) as usize;
+            // Raw pointers are not `Send`: pass the handle and the context as integers.
+            let c_addr = c as usize;
+            let list_thread = std::thread::spawn(move || {
+                lnr_list_addresses(
+                    c_addr as *mut Client,
+                    topic_c.as_ptr(),
+                    Some(hold_cb),
+                    hold_addr as *mut libc::c_void,
+                )
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !hold.entered.load(SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(hold.entered.load(SeqCst), "enumeration callback did not start");
+
+            assert!(!lnr_delete_client(c), "delete must be refused while a call is in flight");
+            assert_eq!(lnr_last_error_code(c), ErrorCode::Busy as i32);
+            assert!(lnr_is_running(c), "refused delete leaves the client registered and running");
+
+            assert!(
+                !lnr_set_status_cb(c, Some(noop_status), std::ptr::null_mut()),
+                "set_status_cb must be refused while a call is in flight"
+            );
+            assert_eq!(lnr_last_error_code(c), ErrorCode::Busy as i32);
+
+            hold.release.store(true, SeqCst);
+            assert!(list_thread.join().unwrap(), "the enumeration call itself completes");
+            assert!(lnr_set_status_cb(c, Some(noop_status), std::ptr::null_mut()));
+            assert!(lnr_delete_client(c), "delete succeeds once the call has returned");
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
+        use crate::error::ErrorCode;
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        /// Records what the two forbidden calls returned when made from inside a callback.
+        /// No assertions inside callbacks: a panic in an `extern "C"` function aborts the process.
+        struct Probe {
+            handle: *mut Client,
+            delete_res: AtomicI32,
+            set_cb_res: AtomicI32,
+            last_err: AtomicI32,
+            calls: AtomicUsize,
+        }
+
+        impl Probe {
+            fn new(handle: *mut Client) -> Self {
+                Self {
+                    handle,
+                    delete_res: AtomicI32::new(-1),
+                    set_cb_res: AtomicI32::new(-1),
+                    last_err: AtomicI32::new(0),
+                    calls: AtomicUsize::new(0),
+                }
+            }
+
+            /// Both calls, made from inside a user callback.
+            unsafe fn run(&self) {
+                self.calls.fetch_add(1, SeqCst);
+                self.delete_res
+                    .store(lnr_delete_client(self.handle) as i32, SeqCst);
+                self.last_err
+                    .store(lnr_last_error_code(self.handle), SeqCst);
+                self.set_cb_res
+                    .store(lnr_set_status_cb(self.handle, None, std::ptr::null_mut()) as i32, SeqCst);
+            }
+
+            fn assert_refused(&self) {
+                assert!(self.calls.load(SeqCst) >= 1, "callback did not run");
+                assert_eq!(self.delete_res.load(SeqCst), 0, "lnr_delete_client must be refused");
+                assert_eq!(self.set_cb_res.load(SeqCst), 0, "lnr_set_status_cb must be refused");
+                assert_eq!(self.last_err.load(SeqCst), ErrorCode::InvalidArg as i32);
+            }
+        }
+
+        extern "C" fn noop_recv(
+            _: *const i8,
+            _: *const i8,
+            _: *const u8,
+            _: usize,
+            _: *mut libc::c_void,
+        ) {
+        }
+        extern "C" fn probe_list(_: *const i8, _: *const i8, ud: *mut libc::c_void) {
+            let probe = unsafe { &*(ud as *const Probe) };
+            unsafe { probe.run() };
+        }
+        extern "C" fn probe_recv(
+            _: *const i8,
+            _: *const i8,
+            _: *const u8,
+            _: usize,
+            ud: *mut libc::c_void,
+        ) {
+            let probe = unsafe { &*(ud as *const Probe) };
+            unsafe { probe.run() };
+        }
+        extern "C" fn probe_status(
+            _: i32,
+            _: *const i8,
+            _: *const i8,
+            _: *const i8,
+            ud: *mut libc::c_void,
+        ) {
+            let probe = unsafe { &*(ud as *const Probe) };
+            unsafe { probe.run() };
+        }
+
+        fn wait_calls(probe: &Probe) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && probe.calls.load(SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            probe.assert_refused();
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_ffi_refused_in_cb_{}_{}.db",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1574,127 +1842,286 @@ mod tests {
         ));
         let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
         let host_c = CString::new("127.0.0.1:0").unwrap();
-        let recv_json = std::ptr::null();
 
-        // A) Re-entrant lnr_delete_client from lnr_list_addresses callback.
+        // A) Enumeration callback of lnr_list_addresses.
         unsafe {
-            let n1 = CString::new("reent_list_1").unwrap();
-            let t1 = CString::new("reent_list_t").unwrap();
-            let c1 = lnr_new_client_sqlite(n1.as_ptr(), t1.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
+            let n1 = CString::new("refuse_list").unwrap();
+            let t1 = CString::new("refuse_list_t").unwrap();
+            let c1 = lnr_new_client_sqlite(
+                n1.as_ptr(),
+                t1.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+                std::ptr::null(),
+            );
             assert!(!c1.is_null());
-
-            extern "C" fn noop_recv(_: *const i8, _: *const i8, _: *const u8, _: usize, _: *mut libc::c_void) {}
             assert!(lnr_run(c1, Some(noop_recv), std::ptr::null_mut()));
 
-            struct ListCtx {
-                handle: *mut Client,
-                deleted: AtomicBool,
-            }
-            extern "C" fn list_cb(_: *const i8, _: *const i8, ud: *mut libc::c_void) {
-                let ctx = unsafe { &*(ud as *const ListCtx) };
-                if !ctx.deleted.swap(true, Ordering::SeqCst) {
-                    assert!(unsafe { lnr_delete_client(ctx.handle) });
-                }
-            }
-            let ctx = ListCtx { handle: c1, deleted: AtomicBool::new(false) };
-            assert!(lnr_list_addresses(
-                c1,
-                t1.as_ptr(),
-                Some(list_cb),
-                (&ctx as *const ListCtx) as *mut libc::c_void,
-            ));
-            assert!(ctx.deleted.load(Ordering::SeqCst));
-            assert!(!lnr_is_running(c1));
-            assert!(!lnr_delete_client(c1));
+            let probe = Probe::new(c1);
+            let ud = (&probe as *const Probe) as *mut libc::c_void;
+            assert!(lnr_list_addresses(c1, t1.as_ptr(), Some(probe_list), ud));
+            probe.assert_refused();
+            assert!(lnr_is_running(c1), "refused delete must leave the client running");
+            assert!(lnr_delete_client(c1), "outside a callback delete works");
         }
 
-        // B) Re-entrant lnr_delete_client from receive_cb.
+        // B) receive_cb on the listener's receive thread.
         unsafe {
-            let nl = CString::new("reent_rx_lis").unwrap();
-            let tl = CString::new("reent_rx_t").unwrap();
-            let ns = CString::new("reent_rx_snd").unwrap();
-            let ts = CString::new("reent_rx_snd_t").unwrap();
-            let lis = lnr_new_client_sqlite(nl.as_ptr(), tl.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
-            let snd = lnr_new_client_sqlite(ns.as_ptr(), ts.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
+            let nl = CString::new("refuse_rx_lis").unwrap();
+            let tl = CString::new("refuse_rx_t").unwrap();
+            let ns = CString::new("refuse_rx_snd").unwrap();
+            let ts = CString::new("refuse_rx_snd_t").unwrap();
+            let lis = lnr_new_client_sqlite(
+                nl.as_ptr(),
+                tl.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+                std::ptr::null(),
+            );
+            let snd = lnr_new_client_sqlite(
+                ns.as_ptr(),
+                ts.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+                std::ptr::null(),
+            );
             assert!(!lis.is_null() && !snd.is_null());
 
-            struct RecvCtx {
-                handle: *mut Client,
-                calls: AtomicUsize,
-                deleted: AtomicBool,
-            }
-            extern "C" fn del_on_recv(_: *const i8, _: *const i8, _: *const u8, _: usize, ud: *mut libc::c_void) {
-                let ctx = unsafe { &*(ud as *const RecvCtx) };
-                ctx.calls.fetch_add(1, Ordering::SeqCst);
-                if !ctx.deleted.swap(true, Ordering::SeqCst) {
-                    assert!(unsafe { lnr_delete_client(ctx.handle) });
-                }
-            }
-            extern "C" fn noop_recv(_: *const i8, _: *const i8, _: *const u8, _: usize, _: *mut libc::c_void) {}
-
-            let rctx = RecvCtx {
-                handle: lis,
-                calls: AtomicUsize::new(0),
-                deleted: AtomicBool::new(false),
-            };
-            assert!(lnr_run(lis, Some(del_on_recv), (&rctx as *const RecvCtx) as *mut libc::c_void));
+            let probe = Probe::new(lis);
+            let ud = (&probe as *const Probe) as *mut libc::c_void;
+            assert!(lnr_run(lis, Some(probe_recv), ud));
             assert!(lnr_run(snd, Some(noop_recv), std::ptr::null_mut()));
 
-            let payload = b"hello-reentrant";
-            assert!(lnr_send_to(snd, tl.as_ptr(), payload.as_ptr(), payload.len(), false));
-
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < deadline && !rctx.deleted.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(rctx.deleted.load(Ordering::SeqCst));
-            assert!(!lnr_is_running(lis));
-            assert!(!lnr_delete_client(lis));
+            let payload = b"refuse-me";
+            assert!(lnr_send_to(
+                snd,
+                tl.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+                false
+            ));
+            wait_calls(&probe);
+            assert!(lnr_is_running(lis), "refused delete must leave the client running");
+            assert!(lnr_delete_client(lis));
             assert!(lnr_delete_client(snd));
         }
 
-        // C) Re-entrant lnr_delete_client from status_cb.
+        // C) status_cb on the sender's background thread.
         unsafe {
-            let nl = CString::new("reent_st_lis").unwrap();
-            let tl = CString::new("reent_st_t").unwrap();
-            let ns = CString::new("reent_st_snd").unwrap();
-            let ts = CString::new("reent_st_snd_t").unwrap();
-            let lis = lnr_new_client_sqlite(nl.as_ptr(), tl.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
-            let snd = lnr_new_client_sqlite(ns.as_ptr(), ts.as_ptr(), host_c.as_ptr(), db_c.as_ptr(), recv_json);
+            let nl = CString::new("refuse_st_lis").unwrap();
+            let tl = CString::new("refuse_st_t").unwrap();
+            let ns = CString::new("refuse_st_snd").unwrap();
+            let ts = CString::new("refuse_st_snd_t").unwrap();
+            let lis = lnr_new_client_sqlite(
+                nl.as_ptr(),
+                tl.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+                std::ptr::null(),
+            );
+            let snd = lnr_new_client_sqlite(
+                ns.as_ptr(),
+                ts.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+                std::ptr::null(),
+            );
             assert!(!lis.is_null() && !snd.is_null());
 
-            struct StatusCtx {
-                handle: *mut Client,
-                deleted: AtomicBool,
-            }
-            extern "C" fn del_on_status(_: i32, _: *const i8, _: *const i8, _: *const i8, ud: *mut libc::c_void) {
-                let ctx = unsafe { &*(ud as *const StatusCtx) };
-                if !ctx.deleted.swap(true, Ordering::SeqCst) {
-                    assert!(unsafe { lnr_delete_client(ctx.handle) });
-                }
-            }
-            extern "C" fn noop_recv(_: *const i8, _: *const i8, _: *const u8, _: usize, _: *mut libc::c_void) {}
-
-            let sctx = StatusCtx { handle: snd, deleted: AtomicBool::new(false) };
-            assert!(lnr_set_status_cb(snd, Some(del_on_status), (&sctx as *const StatusCtx) as *mut libc::c_void));
+            let probe = Probe::new(snd);
+            let ud = (&probe as *const Probe) as *mut libc::c_void;
+            assert!(lnr_set_status_cb(snd, Some(probe_status), ud));
             assert!(lnr_run(lis, Some(noop_recv), std::ptr::null_mut()));
             assert!(lnr_run(snd, Some(noop_recv), std::ptr::null_mut()));
 
             let payload = b"trigger-status";
-            assert!(lnr_send_to(snd, tl.as_ptr(), payload.as_ptr(), payload.len(), false));
-            std::thread::sleep(Duration::from_millis(50));
+            assert!(lnr_send_to(
+                snd,
+                tl.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+                false
+            ));
             assert!(lnr_stop(lis));
-
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < deadline && !sctx.deleted.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            assert!(sctx.deleted.load(Ordering::SeqCst));
-            assert!(!lnr_is_running(snd));
-            assert!(!lnr_delete_client(snd));
+            wait_calls(&probe);
+            assert!(lnr_is_running(snd), "refused delete must leave the client running");
+            assert!(lnr_delete_client(snd));
             assert!(lnr_delete_client(lis));
         }
 
+        // D) Log callback, on the thread that emits the line.
+        {
+            /// Restores stderr-only logging when the block ends.
+            struct Unhook;
+            impl Drop for Unhook {
+                fn drop(&mut self) {
+                    unsafe { lnr_set_log_cb(None, std::ptr::null_mut()) };
+                }
+            }
+            extern "C" fn probe_log(msg: *const i8, ud: *mut libc::c_void) {
+                // Only the line this case emits: `Probe::run` reports its own refusals to the hook.
+                let is_probe =
+                    unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes().ends_with(b"log-probe");
+                if is_probe {
+                    let probe = unsafe { &*(ud as *const Probe) };
+                    unsafe { probe.run() };
+                }
+            }
+            let _hook_lock = crate::log::test_log_hook_lock();
+            let _unhook = Unhook;
+            unsafe {
+                let n = CString::new("refuse_log").unwrap();
+                let t = CString::new("refuse_log_t").unwrap();
+                let c = lnr_new_client_sqlite(
+                    n.as_ptr(),
+                    t.as_ptr(),
+                    host_c.as_ptr(),
+                    db_c.as_ptr(),
+                    std::ptr::null(),
+                );
+                assert!(!c.is_null());
+                assert!(lnr_run(c, Some(noop_recv), std::ptr::null_mut()));
+                let probe = Probe::new(c);
+                let ud = (&probe as *const Probe) as *mut libc::c_void;
+                assert!(lnr_set_log_cb(Some(probe_log), ud));
+                crate::log::emit_error_line("log-probe");
+                probe.assert_refused();
+                assert!(lnr_is_running(c), "refused delete must leave the client running");
+                assert!(lnr_delete_client(c), "outside a callback delete works");
+            }
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// The Rust wrapper inside its own `receive` callback: the library refuses both the status
+    /// callback change and the delete behind `Drop`, so the callbacks must stay alive.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    // The slot crosses threads only inside `SharedLiner`, whose unsafe impls are explained below.
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn liner_wrapper_inside_own_callback_keeps_status_cb_and_leaks_callbacks() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::atomic::{AtomicI32, AtomicUsize};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        /// Sets the flag when the closure that owns it is dropped.
+        #[derive(Clone)]
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+
+        /// `Liner` holds a raw pointer and is not `Send`; the client behind it is, and the
+        /// receive callback runs on the listener thread.
+        struct SharedLiner(Arc<Mutex<Option<Liner>>>);
+        unsafe impl Send for SharedLiner {}
+        unsafe impl Sync for SharedLiner {}
+        impl SharedLiner {
+            /// Reached through a method so the closure captures the wrapper, not its field.
+            fn with<R>(&self, f: impl FnOnce(&mut Option<Liner>) -> R) -> R {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                f(&mut guard)
+            }
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_wrapper_own_callback_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = db_path.to_str().unwrap();
+        let host = "127.0.0.1:0";
+
+        let slot = Arc::new(Mutex::new(None));
+        let recv_dropped = DropFlag(Arc::new(AtomicBool::new(false)));
+        let status_dropped = DropFlag(Arc::new(AtomicBool::new(false)));
+        let set_result = Arc::new(AtomicI32::new(-1));
+        let handle_out = Arc::new(AtomicUsize::new(0));
+        let called = Arc::new(AtomicBool::new(false));
+
+        let mut lis = Liner::new_sqlite("wrap_lis", "wrap_t", host, db, "");
+        {
+            let flag = status_dropped.clone();
+            assert!(lis.set_status_callback(Some(Box::new(
+                move |_: i32, _: &str, _: &str, _: &str| {
+                    let _ = &flag;
+                },
+            ))));
+        }
+        {
+            let shared = SharedLiner(Arc::clone(&slot));
+            let flag = recv_dropped.clone();
+            let set_result = Arc::clone(&set_result);
+            let handle_out = Arc::clone(&handle_out);
+            let called = Arc::clone(&called);
+            assert!(lis.run(Box::new(move |_: &str, _: &str, _: &[u8]| {
+                let _ = &flag;
+                called.store(true, SeqCst);
+                // Both are refused by the library inside the receive callback: the change leaves
+                // the status callback in place, and dropping the wrapper must not free the
+                // callbacks the still registered client points at.
+                let taken = shared.with(|slot| {
+                    let liner = slot.as_mut().expect("the wrapper must be in the slot");
+                    handle_out.store(liner.hclient as usize, SeqCst);
+                    set_result.store(liner.set_status_callback(None) as i32, SeqCst);
+                    slot.take()
+                });
+                drop(taken);
+            })));
+        }
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(lis);
+
+        let mut snd = Liner::new_sqlite("wrap_snd", "wrap_snd_t", host, db, "");
+        assert!(snd.run(Box::new(|_: &str, _: &str, _: &[u8]| {})));
+        assert!(snd.send_to("wrap_t", b"own-callback", false));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !called.load(SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(called.load(SeqCst), "receive callback did not run");
+
+        let handle = handle_out.load(SeqCst) as *mut Client;
+        assert!(!handle.is_null());
+        // The refused drop stops the client from inside the callback: wait for that to finish.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unsafe { lnr_is_running(handle) } && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(set_result.load(SeqCst), 0, "set_status_callback must be refused inside a callback");
+        assert!(
+            !recv_dropped.0.load(SeqCst) && !status_dropped.0.load(SeqCst),
+            "callbacks must outlive the refused drop"
+        );
+        // `called` is set before the callback returns: until it has returned, the call is still
+        // in flight and the library answers `LNR_ERR_BUSY` (11). Retry until the callback is over.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut deleted = false;
+        while !(deleted) && Instant::now() < deadline {
+            unsafe {
+                assert!(!lnr_is_running(handle), "the refused drop must leave the client stopped");
+                deleted = lnr_delete_client(handle);
+            }
+            if !deleted {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(deleted, "outside a callback delete works");
+        // The refused drop keeps the callbacks alive for the still registered client; they belong
+        // to the wrapper, not to the handle, so the later delete does not free them either.
+        assert!(
+            !recv_dropped.0.load(SeqCst) && !status_dropped.0.load(SeqCst),
+            "the leaked callbacks stay alive after the delete"
+        );
+        drop(snd);
         let _ = std::fs::remove_file(&db_path);
     }
 }
@@ -1745,12 +2172,30 @@ pub unsafe extern "C" fn lnr_delete_client(client: *mut Client)->bool{
             print_error!("client was not created");
             return false;
         }
-        let Some(arc) = take_live_client(client) else {
-            print_error!("client already deleted or unknown");
+        if crate::status::in_user_callback() {
+            match get_live_client(client) {
+                Some(client) => client.set_ffi_invalid_arg(
+                    "lnr_delete_client is not allowed inside a user callback",
+                ),
+                None => print_error!("client already deleted or unknown"),
+            }
             return false;
+        }
+        let taken = match take_live_client(client) {
+            TakeLive::Taken(client) => client,
+            TakeLive::Busy(client) => {
+                client.set_ffi_busy(
+                    "lnr_delete_client: another call on this client is still in flight; retry after it returns",
+                );
+                return false;
+            }
+            TakeLive::Unknown => {
+                print_error!("client already deleted or unknown");
+                return false;
+            }
         };
-        let _ = arc.stop();
-        drop(arc);
+        let _ = taken.stop();
+        drop(taken);
         true
     })
 }

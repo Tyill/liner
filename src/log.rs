@@ -70,6 +70,7 @@ pub fn emit_error_line(line: &str) {
         if let Some(_guard) = LogCbGuard::try_enter() {
             if let Ok(c) = std::ffi::CString::new(line) {
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _in_user_cb = crate::status::enter_user_callback();
                     cb(c.as_ptr(), udata);
                 })) {
                     Ok(()) => return,
@@ -118,6 +119,28 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         emit_error_line("after outer");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn log_cb_runs_inside_user_callback_flag() {
+        let _lock = test_log_hook_lock();
+        let _restore = RestoreLogCb;
+
+        let inside = AtomicUsize::new(0);
+        extern "C" fn probe_cb(_msg: *const i8, udata: *mut libc::c_void) {
+            let inside = unsafe { &*(udata as *const AtomicUsize) };
+            if crate::status::in_user_callback() {
+                inside.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        set_log_cb(
+            Some(probe_cb),
+            UData(&inside as *const AtomicUsize as *mut libc::c_void),
+        );
+        emit_error_line("probe line");
+        assert_eq!(inside.load(Ordering::SeqCst), 1, "log callback must run inside the user-callback flag");
+        assert!(!crate::status::in_user_callback(), "flag must be cleared after the callback returns");
     }
 
     #[test]

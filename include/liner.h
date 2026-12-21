@@ -181,10 +181,14 @@ LINER_API BOOL lnr_clear_stored_messages(lnr_hClient client);
 /// @return true - ok
 LINER_API BOOL lnr_clear_addresses_of_topic(lnr_hClient client);
 
-/// Delete client.
-/// Prefer calling `lnr_stop` from callbacks and calling `lnr_delete_client` outside callbacks.
-/// If called re-entrantly from a callback, the handle is unregistered and stopped immediately,
-/// and final deallocation is deferred until active callbacks return.
+/// Delete client: unregisters the handle, stops the client and joins its background threads.
+/// Not allowed inside a user callback (`lnr_receive_cb`, `lnr_status_cb`, log callback, or the
+/// enumeration callbacks of `lnr_list_addresses` / `lnr_pending_by_peer`): the call returns FALSE,
+/// sets `LNR_ERR_INVALID_ARG` and changes nothing. To stop from a callback use `lnr_stop`; delete
+/// after the callback returns.
+/// While another call on the same handle is in flight, returns FALSE and sets `LNR_ERR_BUSY`
+/// without changing anything: retry after that call returns. Once it returns TRUE, no
+/// callback is running, so callbacks and `udata` may be freed.
 /// @param lnr_hClient
 /// @return true - ok
 LINER_API BOOL lnr_delete_client(lnr_hClient client);
@@ -214,12 +218,21 @@ enum {
 /// May be invoked concurrently from multiple background threads (sender, listener, internal channel);
 /// the callback and `udata` must be thread-safe.
 /// Peer events are filtered to topics this client has sent to, subscribed to, or refreshed.
+/// A status raised on another thread while `cb` is running is queued and delivered after `cb`
+/// returns: the callback never runs on two threads at once and no status is lost.
+/// A status raised on the same thread while `cb` is running (e.g. `lnr_send_to` called from
+/// the callback and rejected because the queue is full) does not invoke `cb` again; it goes
+/// to the error log.
 typedef void(*lnr_status_cb)(int kind, const char* topic, const char* peer, const char* message, lnr_uData);
 
 /// Set or clear the status / background-error callback (additive; does not change `lnr_run`).
 /// Pass `cb == NULL` to clear. Safe before or after `lnr_run`.
-/// When changing or clearing `udata` while running, keep the previous `udata` valid until any
-/// concurrently started callback invocations finish (or until `lnr_stop`).
+/// Not allowed inside a user callback: returns FALSE, sets `LNR_ERR_INVALID_ARG` and keeps the
+/// current callback.
+/// While another call on the same handle is in flight, returns FALSE, sets `LNR_ERR_BUSY` and
+/// keeps the current callback: retry after that call returns.
+/// It does not wait for a `cb` invocation that a background thread has already started: while
+/// running, keep the previous `udata` valid until such invocations finish (or until `lnr_stop`).
 /// @return true - ok
 LINER_API BOOL lnr_set_status_cb(lnr_hClient client, lnr_status_cb cb, lnr_uData);
 

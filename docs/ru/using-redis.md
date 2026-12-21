@@ -96,7 +96,7 @@ liner.loadLib("target/release/libliner_broker.so")
 c = liner.Client("my_unique_name", "my_source_topic", "127.0.0.1:0", "redis://127.0.0.1/")
 ```
 
-После **`run`** — **`bound_listen_addr()`**, **`unique_name()`**.
+После **`run`** — **`bound_listen_addr()`** и то уникальное имя, которое вы передали в **`Client(...)`**.
 
 ---
 

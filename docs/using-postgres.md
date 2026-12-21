@@ -114,7 +114,7 @@ c = liner.Client.new_postgres(
 
 If the `.so` was built without **`postgres`**, `new_postgres` raises that the symbol is missing.
 
-After **`run`**, use **`bound_listen_addr()`** and **`unique_name()`** when configuring peers (catalog rows are written by registration, not JSON).
+After **`run`**, use **`bound_listen_addr()`** and the unique name you passed to **`Client(...)`** when configuring peers (catalog rows are written by registration, not JSON).
 
 ---
 

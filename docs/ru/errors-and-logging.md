@@ -51,7 +51,7 @@ Error <file>:<line>: <message>
 | 8 | `LNR_ERR_INVALID_ARG` | Некорректный advertise-адрес; пустой send payload; или send с payload, у которого несжатое кадрированное тело превысило бы `max_message_size` |
 | 9 | `LNR_ERR_CLEAR_WHILE_RUNNING` | `clear_stored_messages` / `clear_addresses_of_topic` во время running. |
 | 10 | `LNR_ERR_STARTUP` | Сбой старта listener после TCP bind и регистрации в каталоге (mio poll/register/waker или `get_topic_key`). |
-| 11 | `LNR_ERR_BUSY` | In-memory очередь sender на пира заполнена (`max_send_queue`). |
+| 11 | `LNR_ERR_BUSY` | In-memory очередь sender на пира заполнена (`max_send_queue`). Также `lnr_delete_client` / `lnr_set_status_cb`, вызванные, пока на том же хэндле идёт другой вызов: повторите после возврата того вызова. |
 | 12 | `LNR_ERR_INTERNAL` | Внутренняя ошибка (например, паника Rust, перехваченная на границе C FFI). |
 
 **Доступ**
@@ -95,6 +95,7 @@ Error <file>:<line>: <message>
 | Peer connect / disconnect / subscribe / unsubscribe (только связанные топики) | Status callback `LNR_PEER_*` |
 | Сбой TCP connect / закрытие потока / flush / паника рабочего потока (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, плюс stderr / log hook |
 | Синхронная постановка в очередь отклонена из-за переполнения очереди пира | Синхронный **`LNR_ERR_BUSY`** и статус **`LNR_SENDER_BUSY`** (если установлен status callback) |
+| `lnr_delete_client` / `lnr_set_status_cb` вызваны из пользовательского колбэка или пока на том же хэндле идёт другой вызов | Синхронный **`LNR_ERR_INVALID_ARG`** (из колбэка) или **`LNR_ERR_BUSY`** (вызов в полёте), без статуса; ничего не меняется. Отказ с `LNR_ERR_BUSY` в журнал не пишется — это сигнал вызывающему повторить |
 | Фоновые ошибки хранилища на reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, плюс stderr / log hook |
 | Фоновые ошибки хранилища на ack/lookup, сбой `poll.poll`, отброшенный кадр (превышен лимит / ошибка декодирования) или паника рабочего потока (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, плюс stderr / log hook |
 

@@ -51,7 +51,7 @@ Each client keeps a **last error code** updated by synchronous API calls. Succes
 | 8 | `LNR_ERR_INVALID_ARG` | Invalid advertise address; empty send payload; or send payload whose uncompressed framed body would exceed `max_message_size` |
 | 9 | `LNR_ERR_CLEAR_WHILE_RUNNING` | `clear_stored_messages` / `clear_addresses_of_topic` while running. |
 | 10 | `LNR_ERR_STARTUP` | Listener startup failed after TCP bind and catalog registration (mio poll/register/waker, or `get_topic_key`). |
-| 11 | `LNR_ERR_BUSY` | Sender in-memory queue for a peer is at `max_send_queue` (backpressure). |
+| 11 | `LNR_ERR_BUSY` | Sender in-memory queue for a peer is at `max_send_queue` (backpressure). Also `lnr_delete_client` / `lnr_set_status_cb` called while another call on the same handle is in flight: retry after that call returns. |
 | 12 | `LNR_ERR_INTERNAL` | Internal error (e.g. a Rust panic caught at the C FFI boundary). |
 
 **Accessors**
@@ -95,6 +95,7 @@ These channels answer different questions:
 | Peer connect / disconnect / subscribe / unsubscribe (related topics only) | Status callback `LNR_PEER_*` |
 | TCP connect fail / stream close / write flush fail / sender worker panic (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, plus stderr / log hook |
 | Sync enqueue rejected because peer send queue is full | Sync **`LNR_ERR_BUSY`** and status **`LNR_SENDER_BUSY`** (when a status cb is set) |
+| `lnr_delete_client` / `lnr_set_status_cb` called from inside a user callback, or while another call on the same handle is in flight | Sync **`LNR_ERR_INVALID_ARG`** (from a callback) or **`LNR_ERR_BUSY`** (call in flight), no status; nothing is changed. The `LNR_ERR_BUSY` refusal is not written to the log — it is the caller's signal to retry |
 | Background store errors on reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, plus stderr / log hook |
 | Background store errors on ack/lookup, `poll.poll` failure, dropped frame (oversized / decode error), or listener worker panic (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, plus stderr / log hook |
 

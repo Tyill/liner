@@ -779,6 +779,19 @@ impl Sender {
         };
         if let Err(err) = db.set_sender_topic_by_connection_key_from_sender(connection_key) {
             print_error!(&format!("db.set_sender_topic_by_connection_key_from_sender {}", err));
+            // A listener closes a handshake whose connection_key has no row in the store, so
+            // connecting now would only be refused. The peer is not added: the next send (or
+            // the next start, via `load_prev_connects`) runs this registration again.
+            let ck_s = connection_key.to_string();
+            let err_s = err.to_string();
+            self.status_emitter.emit_msg(
+                LNR_SENDER_STORE_ERROR,
+                listener_topic,
+                addr_to,
+                StatusMsg::SetSenderTopicByConnectionKey,
+                &[&ck_s, &err_s],
+            );
+            return false;
         }
 
         // Commit related index vectors together so a mid-function Err cannot leave them desynced.
@@ -2542,6 +2555,78 @@ mod tests {
             handle.join().is_ok(),
             "wdelay_thread must exit cleanly without panicking"
         );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn append_new_state_refuses_peer_when_key_registration_fails() {
+        use std::ffi::CStr;
+        use crate::UData;
+        use crate::store::sqlite::Sqlite;
+
+        let dir = std::env::temp_dir().join(format!("liner_sender_reg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.db");
+        let db_path_str = db_path.to_str().unwrap();
+
+        let mut lis_db = Sqlite::new("lis_reg", db_path_str).unwrap();
+        lis_db.set_source_topic("rx_reg");
+        lis_db.set_source_localhost("127.0.0.1:19997");
+        lis_db.regist_topic("rx_reg").unwrap();
+        drop(lis_db);
+
+        let mut snd_db = Sqlite::new("snd_reg", db_path_str).unwrap();
+        snd_db.set_source_topic("src_reg");
+        snd_db.set_source_localhost("127.0.0.1:19996");
+        let ck = snd_db.get_connection_key_for_sender("lis_reg").unwrap();
+        // The registration write fails: its table is gone.
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch("DROP TABLE conn_sender").unwrap();
+        }
+
+        let events = Box::new(Mutex::new(Vec::<(i32, String, String, String)>::new()));
+        let events_ptr = &*events as *const Mutex<Vec<(i32, String, String, String)>> as *mut libc::c_void;
+
+        extern "C" fn status_collect(
+            kind: i32,
+            topic: *const i8,
+            peer: *const i8,
+            message: *const i8,
+            udata: *mut libc::c_void,
+        ) {
+            let t = unsafe { CStr::from_ptr(topic) }.to_string_lossy().into_owned();
+            let p = unsafe { CStr::from_ptr(peer) }.to_string_lossy().into_owned();
+            let m = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+            let list = unsafe { &*(udata as *const Mutex<Vec<(i32, String, String, String)>>) };
+            list.lock().unwrap().push((kind, t, p, m));
+        }
+
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(status_collect), UData(events_ptr));
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(snd_db));
+        let mut sender = Sender::new(db.clone(), "src_reg", emitter);
+        {
+            let mut db_guard = db.lock().unwrap();
+            assert!(!sender.append_new_state(&mut *db_guard, "127.0.0.1:19997", "rx_reg"));
+        }
+        assert!(sender.connection_key.is_empty(), "a peer without a registered key must not be added");
+
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(ev.len(), 1, "expected one LNR_SENDER_STORE_ERROR event, got {:?}", *ev);
+            assert_eq!(ev[0].0, LNR_SENDER_STORE_ERROR);
+            assert_eq!(ev[0].1, "rx_reg");
+            assert_eq!(ev[0].2, "127.0.0.1:19997");
+            assert!(
+                ev[0].3.contains("set_sender_topic") && ev[0].3.contains(&ck.to_string()),
+                "unexpected status message: {}",
+                ev[0].3
+            );
+        }
+        drop(sender);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(feature = "sqlite")]

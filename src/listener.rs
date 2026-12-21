@@ -729,12 +729,14 @@ fn peek_connection_key(tcp: &TcpStream, read_closed: bool) -> Peek {
     let mut hdr = [0u8; message::WIRE_CONNECTION_KEY_END];
     match tcp.peek(&mut hdr) {
         Ok(n) if n == hdr.len() => match message::inspect_wire_header(&hdr) {
-            message::WireHeaderPeek::Ok(connection_key)
-            | message::WireHeaderPeek::TooLarge { connection_key, .. } => {
-                // Even if the first frame exceeds `max_message_size`, bind the TCP to its
-                // slot so `read_conn` / `FrameReadState` drains and drops that frame while
-                // keeping the connection open for subsequent frames.
-                Peek::Key(connection_key)
+            message::WireHeaderPeek::Ok(connection_key) => Peek::Key(connection_key),
+            message::WireHeaderPeek::TooLarge { .. } => {
+                // Runs only for the very first frame of a new connection, so nothing valid
+                // is lost by closing: an oversized header here (e.g. an HTTP request) is
+                // not a liner handshake and must not bind the TCP to a slot. Oversized
+                // frames of established sessions are still drained by `read_conn`.
+                print_error!("first frame exceeds max_message_size");
+                Peek::Drop
             }
             message::WireHeaderPeek::Invalid => {
                 print_error!("invalid first frame header");
@@ -831,7 +833,10 @@ impl Conns {
                 }
                 Peek::Key(connection_key) => {
                     self.awaiting_count -= 1;
-                    let (slot, start) = slots.attach(connection_key, ctx);
+                    let Some((slot, start)) = slots.attach(connection_key, ctx) else {
+                        let _ = poll.registry().deregister(&mut tcp);
+                        return;
+                    };
                     match start {
                         SessionStart::StoreError => {
                             let _ = poll.registry().deregister(&mut tcp);
@@ -918,14 +923,26 @@ impl Conns {
 impl Slots {
     /// Reuse the sticky `PeerSlot` for `connection_key` (creating it on first sight)
     /// and sync its replay cursor / ack state with the store.
-    fn attach(&mut self, connection_key: i32, ctx: &ReadCtx) -> (Arc<PeerSlot>, SessionStart) {
+    ///
+    /// `None` when `connection_key` has no `conn_sender` row in the store: a sender registers
+    /// the key before it connects, so such a key is garbage (e.g. random header bytes) and
+    /// must not pin a slot for the listener's lifetime. `None` also when the lookup fails: a key
+    /// that cannot be checked is not trusted, and a store failing here fails again in
+    /// `start_session` right after.
+    fn attach(&mut self, connection_key: i32, ctx: &ReadCtx) -> Option<(Arc<PeerSlot>, SessionStart)> {
+        if !self.entries.contains_key(&connection_key) {
+            if let Some(reason) = unregistered_key_reason(connection_key, ctx) {
+                print_error!(&format!("{reason}, connection closed"));
+                return None;
+            }
+        }
         let entry = self.entries.entry(connection_key).or_insert_with(|| {
             let slot = PeerSlot::new(connection_key);
             ctx.peers.lock().unwrap_or_else(|e| e.into_inner()).push(slot.clone());
             SlotEntry { slot, cursor: 0 }
         });
         let start = start_session(&entry.slot, &mut entry.cursor, ctx);
-        (entry.slot.clone(), start)
+        Some((entry.slot.clone(), start))
     }
 
     fn cursor_mut(&mut self, connection_key: i32) -> &mut u64 {
@@ -1166,6 +1183,21 @@ fn get_last_mess_number(db: &mut dyn Store, slot: &PeerSlot, ctx: &ReadCtx) -> O
             }
             None
         }
+    }
+}
+
+/// Why a connection with a new `connection_key` must be closed: the store has no sender topic
+/// for the key, or the lookup itself failed. `None` when the key is registered.
+fn unregistered_key_reason(connection_key: i32, ctx: &ReadCtx) -> Option<String> {
+    let mut db = ctx.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.get_sender_topic_by_connection_key(connection_key) {
+        Ok(topic) if !topic.is_empty() => None,
+        Ok(_) => Some(format!(
+            "connection_key {connection_key} is not registered in the store"
+        )),
+        Err(err) => Some(format!(
+            "connection_key {connection_key}: couldn't get sender topic from the store, {err}"
+        )),
     }
 }
 
@@ -1618,6 +1650,16 @@ mod tests {
         assert_eq!(&out[..n], b"split-tcp");
     }
 
+    /// Register `connection_key` in the test store the way a sender does before it connects
+    /// (with its source topic set, as a client does before it adds peers).
+    #[cfg(feature = "sqlite")]
+    fn register_sender(ctx: &ReadCtx, connection_key: i32) {
+        let mut db = ctx.db.lock().unwrap_or_else(|e| e.into_inner());
+        db.set_source_topic("sender_under_test");
+        db.set_sender_topic_by_connection_key_from_sender(connection_key)
+            .unwrap();
+    }
+
     #[cfg(feature = "sqlite")]
     fn test_ctx() -> ReadCtx {
         let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
@@ -1661,10 +1703,27 @@ mod tests {
     #[cfg(feature = "sqlite")]
     impl Harness {
         fn new() -> Self {
+            Self::with_senders(&[])
+        }
+
+        /// `keys` are registered in the store the way a sender does before it connects: the
+        /// listener closes a connection whose key is not registered.
+        fn with_senders(keys: &[i32]) -> Self {
             let poll = Poll::new().unwrap();
             let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
             poll.registry().register(&mut listener, SERVER, Interest::READABLE).unwrap();
-            Harness { poll, listener, conns: Conns::default(), slots: Slots::default(), ctx: test_ctx() }
+            let ctx = test_ctx();
+            for key in keys {
+                register_sender(&ctx, *key);
+            }
+            Self::from_ctx(ctx)
+        }
+
+        fn from_ctx(ctx: ReadCtx) -> Self {
+            let poll = Poll::new().unwrap();
+            let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            poll.registry().register(&mut listener, SERVER, Interest::READABLE).unwrap();
+            Harness { poll, listener, conns: Conns::default(), slots: Slots::default(), ctx }
         }
 
         fn addr(&self) -> std::net::SocketAddr {
@@ -1713,7 +1772,7 @@ mod tests {
     #[test]
     fn reconnect_shares_slot_while_old_tcp_drains() {
         use std::io::Write;
-        let mut h = Harness::new();
+        let mut h = Harness::with_senders(&[7, 42]);
         let addr = h.addr();
 
         let mut first = connect_and_send(addr, 42, 1);
@@ -1753,7 +1812,7 @@ mod tests {
     #[test]
     fn store_reset_restarts_slot() {
         use std::io::Write;
-        let mut h = Harness::new();
+        let mut h = Harness::with_senders(&[42]);
         let mut old = connect_and_send(h.addr(), 42, 1);
         old.write_all(&wire_frame(42, 2)).unwrap();
         h.pump_until(|h| h.received(42).len() == 2);
@@ -1806,7 +1865,7 @@ mod tests {
     #[test]
     fn replay_is_dropped() {
         use std::io::Write;
-        let mut h = Harness::new();
+        let mut h = Harness::with_senders(&[42]);
         let mut tcp = connect_and_send(h.addr(), 42, 1);
         // Replay of 1 on the same TCP is dropped; frames arrive in order, so 2 marks the end.
         tcp.write_all(&wire_frame(42, 1)).unwrap();
@@ -1835,9 +1894,87 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[test]
+    fn unregistered_connection_key_closes_connection_without_slot() {
+        use std::io::Read;
+        let mut h = Harness::new();
+        let peer = connect_and_send(h.addr(), 4242, 1);
+        peer.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+
+        // `pump_until` takes `Fn`, so the socket is reached through `RefCell`.
+        let peer = std::cell::RefCell::new(peer);
+        let buf = std::cell::RefCell::new([0u8; 16]);
+        h.pump_until(|_| {
+            let mut socket = peer.borrow_mut();
+            let mut buf = buf.borrow_mut();
+            match socket.read(&mut buf[..]) {
+                Ok(0) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
+                Ok(_) | Err(_) => false,
+            }
+        });
+
+        assert!(h.slots.entries.is_empty(), "no slot for an unregistered key");
+        assert!(h.ctx.peers.lock().unwrap().is_empty(), "no peer for an unregistered key");
+        assert_eq!(h.conns.awaiting_count, 0);
+
+        // Once the sender has registered the key, its connection is accepted as usual.
+        register_sender(&h.ctx, 4242);
+        let _peer = connect_and_send(h.addr(), 4242, 1);
+        h.pump_until(|h| h.received(4242) == vec![1]);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn store_error_on_key_lookup_closes_connection_without_slot() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!(
+            "liner_listener_key_err_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("store.db");
+        let ctx = ReadCtx {
+            peers: Arc::new(Mutex::new(Vec::new())),
+            db: Arc::new(Mutex::new(
+                crate::store::sqlite::Sqlite::new("listener_conns_test", db_path.to_str().unwrap())
+                    .unwrap(),
+            )),
+            receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
+            internal_topic_key: Arc::new(AtomicI32::new(-1)),
+            status_emitter: StatusEmitter::new(),
+        };
+        // A file DB (so a second connection can reach it), with the lookup's table gone.
+        rusqlite::Connection::open(&db_path)
+            .unwrap()
+            .execute_batch("DROP TABLE conn_sender")
+            .unwrap();
+
+        let mut h = Harness::from_ctx(ctx);
+        let peer = connect_and_send(h.addr(), 4242, 1);
+        peer.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let peer = std::cell::RefCell::new(peer);
+        let buf = std::cell::RefCell::new([0u8; 16]);
+        h.pump_until(|_| {
+            let mut socket = peer.borrow_mut();
+            let mut buf = buf.borrow_mut();
+            match socket.read(&mut buf[..]) {
+                Ok(0) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
+                Ok(_) | Err(_) => false,
+            }
+        });
+
+        assert!(h.slots.entries.is_empty(), "no slot when the key lookup fails");
+        assert!(h.ctx.peers.lock().unwrap().is_empty(), "no peer when the key lookup fails");
+        assert_eq!(h.conns.awaiting_count, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
     fn awaiting_key_connection_evicted_after_handshake_timeout() {
         use std::io::{Read, Write};
-        let mut h = Harness::new();
+        let mut h = Harness::with_senders(&[42]);
 
         // One bound connection (must survive eviction) and one silent awaiting-key connection.
         let _bound = connect_and_send(h.addr(), 42, 1);
@@ -1884,9 +2021,46 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[test]
+    fn oversized_first_frame_drops_awaiting_key_connection() {
+        use std::io::{Read, Write};
+        // 43 and 0 are registered but never bound: the probe header below carries 43, so a
+        // handshake closed for its key instead of its size would bind a slot.
+        let mut h = Harness::with_senders(&[42, 43, 0]);
+
+        let _bound = connect_and_send(h.addr(), 42, 1);
+        h.pump_until(|h| h.received(42) == vec![1]);
+
+        // Header whose length field is `'GET '` (~1.1 GiB): an HTTP request, not a handshake.
+        let mut probe = std::net::TcpStream::connect(h.addr()).unwrap();
+        probe.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        probe.write_all(b"GET").unwrap();
+        h.pump_until(|h| h.conns.map.len() == 2);
+        assert_eq!(h.conns.awaiting_count, 1);
+
+        probe.write_all(b" / HTTP/1.1KEY!").unwrap();
+        h.pump_until(|h| h.conns.map.len() == 1);
+
+        assert!(h.conns.map.values().all(|c| matches!(c, Conn::Bound { .. })));
+        assert_eq!(h.conns.awaiting_count, 0, "dropped handshake must release its slot");
+        assert!(
+            h.conns.next_handshake_timeout().is_none(),
+            "dropped handshake must not arm handshake timeout"
+        );
+
+        let mut buf = [0u8; 8];
+        let closed = match probe.read(&mut buf) {
+            Ok(0) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
+            other => panic!("expected EOF or ConnectionReset for oversized first frame, got {:?}", other),
+        };
+        assert!(closed);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
     fn awaiting_key_handshakes_capped_at_limit() {
         use std::io::{Read, Write};
-        let mut h = Harness::new();
+        let mut h = Harness::with_senders(&[42]);
 
         let total = 260usize;
         let mut clients: Vec<std::net::TcpStream> = Vec::with_capacity(total);
@@ -1983,7 +2157,7 @@ mod tests {
         let _guard = MaxSizeGuard(settings::max_message_size());
         assert!(settings::set_max_message_size(1024));
 
-        let mut h = Harness::new();
+        let mut h = Harness::with_senders(&[42]);
         let mut s = std::net::TcpStream::connect(h.addr()).unwrap();
         s.write_all(&raw_wire_frame(1, 42, 7, b"m1")).unwrap();
         s.write_all(&raw_wire_frame(2, 42, 7, b"m2")).unwrap();
@@ -2049,7 +2223,7 @@ mod tests {
     #[test]
     fn internal_channel_messages_do_not_advance_last_mess_num() {
         use std::io::Write;
-        let mut h = Harness::new();
+        let mut h = Harness::with_senders(&[10]);
         let internal_key = 99;
         h.ctx.internal_topic_key.store(internal_key, Ordering::Relaxed);
 
@@ -2275,6 +2449,12 @@ mod tests {
             Sqlite::new("drop_self_test", ":memory:").unwrap(),
         ));
         let topic_key = db.lock().unwrap().get_topic_key("app").unwrap();
+        // A sender registers its key (with its source topic) before it connects.
+        {
+            let mut db = db.lock().unwrap();
+            db.set_source_topic("sender_under_test");
+            db.set_sender_topic_by_connection_key_from_sender(77).unwrap();
+        }
         let mut subs = HashMap::new();
         subs.insert(topic_key, "app".to_string());
 
@@ -2386,6 +2566,12 @@ mod tests {
             Sqlite::new("drop_flush_status", &db_str).unwrap(),
         ));
         let topic_key = db.lock().unwrap().get_topic_key("app").unwrap();
+        // A sender registers its key (with its source topic) before it connects.
+        {
+            let mut db = db.lock().unwrap();
+            db.set_source_topic("sender_under_test");
+            db.set_sender_topic_by_connection_key_from_sender(77).unwrap();
+        }
         let mut subs = HashMap::new();
         subs.insert(topic_key, "app".to_string());
 
@@ -2525,6 +2711,7 @@ mod tests {
     #[test]
     fn poisoned_peers_and_slot_state_recover_session_and_ack() {
         let ctx = test_ctx();
+        register_sender(&ctx, 42);
         let peers_p = ctx.peers.clone();
         assert!(thread::spawn(move || {
             let _g = peers_p.lock().unwrap();
@@ -2543,7 +2730,7 @@ mod tests {
         assert!(ctx.db.is_poisoned());
 
         let mut slots = Slots::default();
-        let (slot, start) = slots.attach(42, &ctx);
+        let (slot, start) = slots.attach(42, &ctx).expect("registered key");
         assert!(matches!(start, SessionStart::Ready));
         assert_eq!(
             ctx.peers.lock().unwrap_or_else(|e| e.into_inner()).len(),
@@ -2759,6 +2946,7 @@ mod tests {
         assert!(settings::set_max_message_size(1024));
 
         let ctx = test_ctx();
+        register_sender(&ctx, 42);
         let db = ctx.db.clone();
         let tcp = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let addr = tcp.local_addr().unwrap();
@@ -2810,30 +2998,56 @@ mod tests {
         )
         .expect("Listener::new");
 
-        // Case A: first frame on connection (#2) exceeds max_message_size; listener binds
-        // the slot, drains and drops #2, and delivers #3 on the SAME TCP connection.
+        // Case A: an oversized frame as the FIRST frame of a new connection is not a liner
+        // handshake: the listener drops the connection without binding a slot, so #2 and
+        // the trailing #3 are both discarded and no status or cursor advance happens.
+        {
+            let oversized2 = raw_wire_frame(2, 42, 7, &vec![b'A'; 2048]);
+            let ok3 = raw_wire_frame(3, 42, 7, b"same_tcp_after_first");
+            let mut bad = TcpStream::connect(addr).unwrap();
+            bad.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+            bad.write_all(&oversized2).unwrap();
+            bad.write_all(&ok3).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            let closed = loop {
+                match bad.read(&mut [0u8; 64]) {
+                    Ok(0) => break true,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break true,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Ok(_) => {}
+                    other => panic!("unexpected read on a dropped connection: {:?}", other),
+                }
+                if std::time::Instant::now() >= deadline {
+                    break false;
+                }
+            };
+            assert!(closed, "oversized first frame must close the connection");
+        }
+        assert!(received.lock().unwrap().is_empty(), "nothing may be delivered");
+        assert!(statuses.lock().unwrap().is_empty(), "no status for a dropped handshake");
+        assert!(db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap_or(0) < 2);
+
+        // Bind a fresh connection with a valid #1: from now on an oversized frame belongs
+        // to an established session. Case A': #2 exceeds max_message_size; listener drains
+        // and drops #2 and delivers #3 on the SAME TCP connection.
         let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(&raw_wire_frame(1, 42, 7, b"bind")).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if received.lock().unwrap().len() == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
         {
             let oversized2 = raw_wire_frame(2, 42, 7, &vec![b'A'; 2048]);
             let ok3 = raw_wire_frame(3, 42, 7, b"same_tcp_after_first");
             s.write_all(&oversized2).unwrap();
             s.write_all(&ok3).unwrap();
-        }
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while std::time::Instant::now() < deadline {
-            if !received.lock().unwrap().is_empty() && !statuses.lock().unwrap().is_empty() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
-        assert_eq!(*received.lock().unwrap(), vec!["same_tcp_after_first".to_string()]);
-        assert!(db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap() >= 2);
-        {
-            let st = statuses.lock().unwrap();
-            assert_eq!(st.len(), 1, "expected status after first oversized frame, got {:?}", *st);
-            assert_eq!(st[0].0, LNR_LISTENER_STORE_ERROR);
-            assert!(st[0].1.contains("#2"), "unexpected status msg: {}", st[0].1);
         }
 
         // Case B: mid-stream oversized frame (#4, larger than BYTESTREAM_READ_BUFFER_SIZE so
@@ -2861,7 +3075,11 @@ mod tests {
         }
         assert_eq!(
             *received.lock().unwrap(),
-            vec!["same_tcp_after_first".to_string(), "same_tcp_after_mid".to_string()]
+            vec![
+                "bind".to_string(),
+                "same_tcp_after_first".to_string(),
+                "same_tcp_after_mid".to_string()
+            ]
         );
         assert_eq!(db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap(), 6);
         {

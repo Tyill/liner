@@ -5,8 +5,10 @@
 #include <string>
 #include <functional>
 #include <memory>
+#include <cstddef>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 class LinerBroker {
 
@@ -41,19 +43,23 @@ public:
   }
   LinerBroker& operator=(LinerBroker&& other) noexcept {
       if (this != &other) {
-          if (m_hClient) {
-              lnr_delete_client(m_hClient);
-          }
+          releaseHandle(m_hClient, std::move(m_state));
           m_hClient = other.m_hClient;
           m_state = std::move(other.m_state);
           other.m_hClient = nullptr;
       }
       return *this;
   }
+  // Deletes the client. When the library refuses (inside a user callback, or while another
+  // call on the handle is in flight) the client is stopped right away; its handle and callback
+  // state stay alive until a later LinerBroker is destroyed or overwritten and retries.
   ~LinerBroker(){
-      if (m_hClient){
-          lnr_delete_client(m_hClient);
-      }
+      releaseHandle(m_hClient, std::move(m_state));
+  }
+  /// Handles whose delete the library refused; they wait for a retry (see the destructor).
+  static std::size_t deferredDeleteCount(){
+      std::lock_guard<std::mutex> lock(deferredMutex());
+      return deferredDeletes().size();
   }
   using ReceiveCBack = std::function<void(const std::string& to, const std::string& from, const std::string& data)>;
   using StatusCBack = std::function<void(int kind, const std::string& topic, const std::string& peer, const std::string& message)>;
@@ -118,15 +124,18 @@ public:
           return false;
       }
       std::lock_guard<std::mutex> apiLock(m_state->statusApiMtx);
+      // The library goes first: it refuses the change inside a user callback and while another
+      // call on the handle is in flight. The stored callback follows only when it accepts.
       if (cb){
-          {
-              std::lock_guard<std::mutex> lock(m_state->statusMtx);
-              m_state->statusCBack = std::move(cb);
+          if (!lnr_set_status_cb(m_hClient, statusCb, m_state.get())){
+              return false;
           }
-          return lnr_set_status_cb(m_hClient, statusCb, m_state.get());
+          std::lock_guard<std::mutex> lock(m_state->statusMtx);
+          m_state->statusCBack = std::move(cb);
+          return true;
       }
       bool ok = lnr_set_status_cb(m_hClient, nullptr, nullptr);
-      {
+      if (ok){
           std::lock_guard<std::mutex> lock(m_state->statusMtx);
           m_state->statusCBack = nullptr;
       }
@@ -195,6 +204,57 @@ public:
         std::mutex statusMtx;
         StatusCBack statusCBack;
     };
+    /// Deletes `handle` unless the library refuses the delete (see the destructor).
+    /// `state` is only moved out when the handle is kept.
+    static void releaseHandle(lnr_hClient handle, std::unique_ptr<CallbackState>&& state){
+        // Runs for a moved-from object too: its destructor is another retry point.
+        drainDeferredDeletes();
+        if (!handle){
+            return;
+        }
+        if (lnr_delete_client(handle)){
+            return;
+        }
+        lnr_stop(handle);
+        std::lock_guard<std::mutex> lock(deferredMutex());
+        deferredDeletes().push_back(DeferredDelete{handle, std::move(state)});
+    }
+    /// Retries the deferred deletes; the handles still refused stay deferred.
+    static void drainDeferredDeletes(){
+        std::vector<DeferredDelete> pending;
+        {
+            std::lock_guard<std::mutex> lock(deferredMutex());
+            pending.swap(deferredDeletes());
+        }
+        // Deleted without the lock held: `lnr_delete_client` may report to the user's log
+        // callback, which is free to destroy other LinerBroker objects.
+        for (std::size_t i = 0; i < pending.size();){
+            if (lnr_delete_client(pending[i].handle)){
+                pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+        if (!pending.empty()){
+            std::lock_guard<std::mutex> lock(deferredMutex());
+            deferredDeletes().insert(deferredDeletes().end(),
+                                     std::make_move_iterator(pending.begin()),
+                                     std::make_move_iterator(pending.end()));
+        }
+    }
+    struct DeferredDelete {
+        lnr_hClient handle;
+        std::unique_ptr<CallbackState> state;
+    };
+    // Never destroyed: a handle that is still refused at process exit keeps its callback state.
+    static std::vector<DeferredDelete>& deferredDeletes(){
+        static std::vector<DeferredDelete>* list = new std::vector<DeferredDelete>();
+        return *list;
+    }
+    static std::mutex& deferredMutex(){
+        static std::mutex* mutex = new std::mutex();
+        return *mutex;
+    }
     explicit LinerBroker(lnr_hClient h) : m_hClient(h) {}
     static void receiveCb(const char* to, const char* from,  const char* data, size_t data_size, void* udata){
         if (udata){

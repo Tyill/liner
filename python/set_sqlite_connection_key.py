@@ -23,8 +23,17 @@ import sys
 from pathlib import Path
 
 
+def encode_key_component(s: str) -> str:
+    """Escape a component the same way the Rust SQLite store does (`encode_key_component`)."""
+    return s.replace("%", "%25").replace(":", "%3A").replace("\x1f", "%1F")
+
+
 def composite(sender_name: str, sender_topic: str, listener_name: str) -> str:
-    return f"{sender_name}:{sender_topic}:{listener_name}"
+    return (
+        f"{encode_key_component(sender_name)}:"
+        f"{encode_key_component(sender_topic)}:"
+        f"{encode_key_component(listener_name)}"
+    )
 
 
 def bump_seq(cur: sqlite3.Cursor, conn_key: int) -> None:

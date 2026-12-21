@@ -14,7 +14,7 @@ use crate::status::{
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::ffi::CStr;
 use mio::net::TcpListener;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::collections::{HashMap, HashSet};
 
@@ -99,13 +99,12 @@ impl ClientState {
     }
 }
 
-/// Heap-stable state. `Client` is a thin `Arc` wrapper so moving the handle
+/// Heap-stable state. `Client` is a thin `Box` wrapper so moving the handle
 /// after `run` does not invalidate references held by background threads or FFI.
 /// All mutable fields live behind interior mutability (`Mutex`) so FFI and
 /// background threads only ever form shared `&ClientRepr` references.
 #[doc(hidden)]
 pub struct ClientRepr {
-    self_weak: std::sync::Weak<ClientRepr>,
     client_id: u64,
     unique_name: String,
     source_topic: String,
@@ -119,6 +118,8 @@ pub struct ClientRepr {
     liveness: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>)>>,
     receive_cb: Mutex<(Option<UCbackIntern>, UData)>,
     status_emitter: StatusEmitter,
+    /// FFI calls currently in flight on this handle; `lnr_delete_client` refuses while non-zero.
+    active_calls: AtomicUsize,
 }
 
 struct StopFinishGuard<'a> {
@@ -144,22 +145,37 @@ impl Drop for StopFinishGuard<'_> {
     }
 }
 
-/// Public client handle. Internally reference-counted so `run` and FFI calls may
-/// keep `ClientRepr` alive across re-entrant callbacks/deletes; moving this handle
-/// does not move that state.
+/// Public client handle. A thin owner of a heap-allocated `ClientRepr`, which keeps
+/// a stable address for background threads and FFI; moving this handle does not
+/// move that state.
 pub struct Client {
-    inner: Arc<ClientRepr>,
+    inner: Box<ClientRepr>,
 }
 
 impl Client {
-    pub(crate) fn into_arc(self) -> Arc<ClientRepr> {
-        self.inner
+    /// Hands the handle to FFI: the returned pointer owns this `Client`.
+    pub(crate) fn into_raw(self) -> *mut Client {
+        Box::into_raw(Box::new(self))
     }
-}
 
-impl ClientRepr {
-    pub(crate) fn upgrade_self(&self) -> Option<Arc<ClientRepr>> {
-        self.self_weak.upgrade()
+    /// Takes the ownership back from a handle.
+    ///
+    /// # Safety
+    /// `ptr` must come from [`Self::into_raw`], and the `Client` behind it must not be freed
+    /// or taken a second time before the returned box is dropped.
+    pub(crate) unsafe fn from_raw(ptr: *mut Client) -> Box<Client> {
+        // SAFETY: the caller guarantees `ptr` is a live, not yet taken handle.
+        unsafe { Box::from_raw(ptr) }
+    }
+
+    /// Borrows the heap-stable [`ClientRepr`] behind a handle.
+    ///
+    /// # Safety
+    /// `ptr` must come from [`Self::into_raw`], and the `Client` behind it must stay alive
+    /// and be left untouched by `from_raw` for the lifetime `'a`.
+    pub(crate) unsafe fn repr<'a>(ptr: *const Client) -> &'a ClientRepr {
+        // SAFETY: the caller guarantees the pointee is alive; only a shared reference is formed.
+        unsafe { &*ptr }
     }
 }
 
@@ -182,8 +198,7 @@ fn client_fields(
         .unwrap_or_else(|e| e.into_inner())
         .insert(client_id);
     Client {
-        inner: Arc::new_cyclic(|weak| ClientRepr {
-            self_weak: weak.clone(),
+        inner: Box::new(ClientRepr {
             client_id,
             unique_name,
             source_topic,
@@ -208,6 +223,7 @@ fn client_fields(
             liveness: Mutex::new(None),
             receive_cb: Mutex::new((None, UData::null())),
             status_emitter: StatusEmitter::new(),
+            active_calls: AtomicUsize::new(0),
         }),
     }
 }
@@ -381,6 +397,29 @@ impl ClientRepr {
     pub(crate) fn set_ffi_invalid_arg(&self, msg: &str) {
         tls_set_last_error(self.client_id, ErrorCode::InvalidArg, msg);
         print_error!(msg);
+    }
+
+    /// Records a `Busy` refusal at the C FFI boundary: a call on this handle is still in flight.
+    /// Not logged: `Busy` is the caller's signal to retry and is reported through the return
+    /// value and the last error — a retrying caller would get a log line per attempt.
+    pub(crate) fn set_ffi_busy(&self, msg: &str) {
+        tls_set_last_error(self.client_id, ErrorCode::Busy, msg);
+    }
+
+    /// Registers an FFI call in flight. Called with the live-client registry locked, so
+    /// `lnr_delete_client` either sees this call or no longer finds the handle.
+    pub(crate) fn enter_ffi_call(&self) {
+        self.active_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Number of FFI calls in flight on this handle.
+    pub(crate) fn in_flight_calls(&self) -> usize {
+        self.active_calls.load(Ordering::SeqCst)
+    }
+
+    /// Unregisters a call registered by [`Self::enter_ffi_call`].
+    pub(crate) fn leave_ffi_call(&self) {
+        self.active_calls.fetch_sub(1, Ordering::SeqCst);
     }
 
     pub fn unique_name(&self) -> &str {
@@ -1497,10 +1536,7 @@ extern "C" fn client_receive_wrapper(
         return;
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        let Some(client_arc) = (&*client).upgrade_self() else {
-            return;
-        };
-        let client: &ClientRepr = &client_arc;
+        let client: &ClientRepr = &*client;
         if let Ok(to_str) = CStr::from_ptr(to).to_str() {
             if to_str == INTERNAL_CHANNEL_TOPIC {
                 let slice = std::slice::from_raw_parts(data, dsize);
@@ -1513,6 +1549,7 @@ extern "C" fn client_receive_wrapper(
             (cb_guard.0, cb_guard.1 .0)
         };
         if let Some(user_cb) = user_cb {
+            let _in_user_cb = crate::status::enter_user_callback();
             user_cb(to, from, data, dsize, user_udata);
         }
     }));
@@ -1760,6 +1797,11 @@ fn str_to_socket_addr(localhost: &str) -> Option<SocketAddr> {
 impl Drop for ClientRepr {
     fn drop(&mut self) {
         let _ = self.stop();
+        debug_assert_eq!(
+            self.active_calls.load(Ordering::SeqCst),
+            0,
+            "FFI call still in flight on a freed client"
+        );
         live_clients()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2106,12 +2148,31 @@ mod tests {
         let flag = Box::new(AtomicBool::new(false));
         let raw_flag = Box::into_raw(flag);
 
+        // The listener closes a handshake whose connection_key it does not know, so each side
+        // must list the other in `receivers_json`. The catalog is read at construction, before
+        // the peer has a bound address: both addresses are picked up front, as a deployment
+        // configures them.
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let addr_a = format!("127.0.0.1:{}", free_port());
+        let addr_b = format!("127.0.0.1:{}", free_port());
+
+        let catalog_a = serde_json::json!([{
+            "topic": "topic_iso_b",
+            "addr": addr_b,
+            "client_name": "unique_b_iso",
+        }]);
         let client_a = Client::new_sqlite(
             "unique_a_iso",
             topic_a,
-            "127.0.0.1:0",
+            &addr_a,
             db_a.to_str().unwrap(),
-            "",
+            &serde_json::to_string(&catalog_a).unwrap(),
         )
         .expect("client_a");
 
@@ -2120,14 +2181,9 @@ mod tests {
             UData(raw_flag as *mut libc::c_void),
         ));
 
-        let listen = client_a
-            .bound_listen_addr()
-            .expect("bound after run")
-            .to_string();
-
         let catalog = serde_json::json!([{
             "topic": topic_a,
-            "addr": listen,
+            "addr": addr_a,
             "client_name": client_a.unique_name(),
         }]);
         std::fs::write(&catalog_path, serde_json::to_string(&catalog).unwrap()).unwrap();
@@ -2136,7 +2192,7 @@ mod tests {
         let client_b = Client::new_sqlite(
             "unique_b_iso",
             "topic_iso_b",
-            "127.0.0.1:0",
+            &addr_b,
             db_b.to_str().unwrap(),
             &catalog,
         )
