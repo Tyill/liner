@@ -38,7 +38,7 @@
 | Бэкенд | Эффект |
 |--------|--------|
 | **Redis** | Читает **`lnr_sender:{unique}:{source_topic}:listener`** и **`SCAN MATCH lnr_connection:{unique}:{source_topic}:*:key`** (включая осиротевшие ключи после краша). Для каждого найденного **`connection_key`** выполняет **`DEL lnr_connection:{id}:messages`** и **`DEL lnr_connection:{id}:mess_number`**. В конце **`DEL`** hash **`lnr_sender:…:listener`**. |
-| **SQLite / PostgreSQL** | Собирает **`connection_key`** из **`conn_key_map`** для этой пары `(unique_name, source_topic)` (покрывая осиротевшие ключи новой схемы, плюс fallback по **`sender_listener`** для строк до миграции и ручного seeding), выполняет **`DELETE FROM conn_messages`** и **`DELETE FROM conn_mess_number`** для этих ключей, затем **`DELETE FROM sender_listener`** для этого **`sender_key`**. |
+| **SQLite / PostgreSQL** | Собирает **`connection_key`** из **`conn_key_map`** для этой пары `(unique_name, source_topic)` (покрывая осиротевшие ключи новой схемы, плюс fallback по **`sender_listener`** для строк до миграции), выполняет **`DELETE FROM conn_messages`** и **`DELETE FROM conn_mess_number`** для этих ключей, затем **`DELETE FROM sender_listener`** для этого **`sender_key`**. |
 
 **Не удаляет:**
 
@@ -63,7 +63,7 @@ Rust-зависимость **`redis = "0.26.1"`** (см. `Cargo.toml`). Бро�
 
 ### Файлы на диске
 
-- **Основной путь к БД** — аргумент `Client::new_sqlite` / `lnr_new_client_sqlite`. Необязательный **`receivers_json`** (последний параметр C / последний аргумент Rust) сидирует **`topic_addr`** и **`topic_key`** (проволочный ключ **1** на пира и для вашего `source_topic`), плюс **`conn_sender`** / **`conn_key_map`** для пиров; см. [backends.md](backends.md) (*Изолированный SQLite*).
+- **Основной путь к БД** — аргумент `Client::new_sqlite` / `lnr_new_client_sqlite` (четыре аргумента: имя, тема, адрес привязки, путь к БД). Пиры в других файлах БД добавляются через **`add_peer_addr`** / **`lnr_add_peer_addr`** до **`run`**; их строки **`topic_addr`** и **`topic_key`** приходят в hello-ack пира, библиотека записывает их сама — см. [using-sqlite.md](using-sqlite.md) (*Пиры в других файлах БД: `add_peer_addr`*) и [backends.md](backends.md) (*Изолированный SQLite*).
 - **Режим WAL** — SQLite может создавать **`<db>-wal`** и **`<db>-shm`** рядом с основным файлом, пока открыты соединения. Это нормально.
 
 Библиотека при открытии выставляет **`journal_mode=WAL`** и **`busy_timeout`** (см. [backends.md](backends.md)).

@@ -14,7 +14,7 @@ This guide is for integrators who run the broker with **Redis** as the shared st
 
 **Not a fit** when you need a **single portable file** with no server process — use **SQLite**. When you want **durable SQL** and ops tooling on tables — consider **PostgreSQL** ([using-postgres.md](using-postgres.md)).
 
-There is **no `receivers_json`** on Redis clients. Peers discover each other after **`run`** registers `lnr_topic:{topic}:addr`; the **internal channel** keeps address caches in sync at runtime (see [using-the-api.md](using-the-api.md)).
+There is **no peer catalog argument** on Redis clients: every connection opens with the **hello** frame and the listener answers hello-ack; on a shared URL **`add_peer_addr` is not needed**. Peers discover each other after **`run`** registers `lnr_topic:{topic}:addr`; the **internal channel** keeps address caches in sync at runtime (see [using-the-api.md](using-the-api.md)).
 
 ---
 
@@ -56,7 +56,7 @@ Rules match other backends: non-empty **`unique_name`**, **`topic`**, and **`loc
 | **Catalog** | Hash **`lnr_topic:{topic}:addr`** (address → `unique_name`) is visible to **all** clients on the same URL. |
 | **Starting a mesh** | Typical order: peer A **`run`**, peer B **`run`**; then **`send_to`** (address cache updates via the internal channel). **`refresh_address_topic`** is optional—see [using-the-api.md](using-the-api.md). |
 | **`at_least_once_delivery`** | With **one shared URL**, listener acks in **`lnr_connection:{id}:mess_number`** are visible to the sender on the same Redis — use **`true`** when you need offline persistence. |
-| **Multi-peer** | **One-to-many** / **many-to-many** on a **single URL** work without JSON seed files (contrast with **isolated SQLite files** in [using-sqlite.md](using-sqlite.md)). |
+| **Multi-peer** | **One-to-many** / **many-to-many** work on the **single URL** alone; **`add_peer_addr`** is only for peers on **other SQLite files** ([using-sqlite.md](using-sqlite.md)). |
 
 Wire **`topic_key`** integers live under **`lnr_topic:{topic}:key`**. **`connection_key`** values are allocated from **`lnr_unique_key`** (see [routing-and-store-layout.md](routing-and-store-layout.md)).
 
@@ -174,7 +174,7 @@ LINER_TEST_REDIS_PORT=16379 LINER_TEST_REDIS_CONTAINER=liner-test-redis \
 ## Related
 
 - [backends.md](backends.md) — compare Redis, SQLite, PostgreSQL.  
-- [using-sqlite.md](using-sqlite.md) — isolated files and `receivers_json`.  
+- [using-sqlite.md](using-sqlite.md) — isolated files and `add_peer_addr`.  
 - [using-postgres.md](using-postgres.md) — SQL shared URL.  
 - [offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md) — queues and `connection_key`.  
 - [debug-and-tests.md](debug-and-tests.md) — `test/redis/` harness.

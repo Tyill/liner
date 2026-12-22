@@ -4,6 +4,7 @@ use crate::store::Store;
 use crate::{print_error, print_debug};
 use crate::settings;
 use crate::common;
+use crate::hello::{self, Hello, HelloAck, HelloResult};
 use crate::status::{
     StatusEmitter, StatusMsg, LNR_SENDER_ROUTE_LOST, LNR_SENDER_SEND_ERROR, LNR_SENDER_STORE_ERROR,
 };
@@ -14,7 +15,7 @@ use std::sync::{Arc, Mutex, Condvar};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::thread;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Write};
 use std::net::TcpStream;
 
 /// Topic reported in status callbacks for a peer slot. Shared by the slot's `Address` /
@@ -27,6 +28,122 @@ fn route_topic(topic: &str) -> RouteTopic {
 
 fn route_label(topic: &RouteTopic) -> String {
     topic.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Peer keys on the wire, learned from its hello-ack. Messages are created and stored under
+/// the sender's local keys; on a shared store both sets coincide, on isolated files they do not.
+/// A topic the peer did not list has no wire key ([`PeerWire::topic_key`] is `None`): such a
+/// message is never written, under a local key it would reach the peer as another topic.
+/// Cheap to clone (table and maps are shared), so the writer takes a snapshot per batch.
+#[derive(Clone)]
+struct PeerWire{
+    connection_key: i32,
+    topics: Arc<HashMap<String, i32>>, // topic -> key in the listener's store
+    topic_keys: Arc<Mutex<HashMap<String, i32>>>, // topic -> key in the sender's store
+    topic_map: Arc<Mutex<HashMap<i32, i32>>>, // sender's key -> listener's key, rebuilt when `topic_keys` grows
+    topic_keys_len: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl PeerWire{
+    fn new(ack: &HelloAck, topic_keys: Arc<Mutex<HashMap<String, i32>>>) -> PeerWire{
+        PeerWire{
+            connection_key: ack.key,
+            topics: Arc::new(ack.topics.iter().map(|(key, topic)| (topic.clone(), *key)).collect()),
+            topic_keys,
+            topic_map: Arc::new(Mutex::new(HashMap::new())),
+            topic_keys_len: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    /// Whether the peer listed `topic` in the hello-ack this wire comes from.
+    fn has_topic(&self, topic: &str) -> bool{
+        self.topics.contains_key(topic)
+    }
+
+    /// The peer's key of the topic stored locally under `local_key`; `None` for a topic the
+    /// peer did not list.
+    fn topic_key(&self, local_key: i32) -> Option<i32>{
+        let local = self.topic_keys.lock().unwrap_or_else(|e| e.into_inner());
+        if self.topic_keys_len.load(Ordering::Relaxed) != local.len(){
+            *self.topic_map.lock().unwrap_or_else(|e| e.into_inner()) = local
+                .iter()
+                .filter_map(|(topic, key)| self.topics.get(topic).map(|peer| (*key, *peer)))
+                .collect();
+            self.topic_keys_len.store(local.len(), Ordering::Relaxed);
+        }
+        self.topic_map.lock().unwrap_or_else(|e| e.into_inner()).get(&local_key).copied()
+    }
+
+    /// The local name of the topic stored under `local_key`; `None` for a key that is not a
+    /// topic of this store.
+    fn topic_name(&self, local_key: i32) -> Option<String> {
+        self.topic_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|(_, key)| **key == local_key)
+            .map(|(topic, _)| topic.clone())
+    }
+}
+
+/// Hello-acks of the connected peers, shared between the API thread ([`Sender::ensure_send_route`])
+/// and the writer thread ([`append_streams`]): a route is used only for a topic the peer listed.
+#[derive(Default)]
+struct PeerTables{
+    /// By peer slot: the wire keys of its current connection.
+    wires: Mutex<HashMap<usize, Arc<Mutex<PeerWire>>>>,
+    /// `(slot, topic)`: the peer's hello-ack did not list the topic, with the wire that refused it
+    /// (a later hello-ack decides again).
+    refused: Mutex<HashMap<(usize, String), Arc<Mutex<PeerWire>>>>,
+    /// `(slot, topic)`: routes used before the connection answered; its hello-ack decides them.
+    unverified: Mutex<HashSet<(usize, String)>>,
+}
+
+impl PeerTables{
+    /// The connection of slot `ix` answered its hello with `ack` and writes through `wire`.
+    fn connected(&self, ix: usize, addr: &str, ack: &HelloAck, wire: &Arc<Mutex<PeerWire>>){
+        if ack.truncated{
+            print_error!(&format!(
+                "peer {} lists {} topics and cuts its table: topics beyond that are not reachable",
+                addr, ack.len()
+            ));
+        }
+        let pending: Vec<String> = self
+            .unverified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(slot, _)| *slot == ix)
+            .map(|(_, topic)| topic.clone())
+            .collect();
+        self.unverified.lock().unwrap_or_else(|e| e.into_inner()).retain(|(slot, _)| *slot != ix);
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        refused.retain(|(slot, _), _| *slot != ix);
+        for topic in pending{
+            if !ack.topics.iter().any(|(_, t)| t == &topic){
+                print_error!(&format!("peer {} does not accept topic {}, route dropped", addr, topic));
+                refused.insert((ix, topic), wire.clone());
+            }
+        }
+        self.wires.lock().unwrap_or_else(|e| e.into_inner()).insert(ix, wire.clone());
+    }
+
+    fn wire_of(&self, ix: usize) -> Option<Arc<Mutex<PeerWire>>>{
+        self.wires.lock().unwrap_or_else(|e| e.into_inner()).get(&ix).cloned()
+    }
+
+    /// Whether `wire` refused `topic` for slot `ix`.
+    fn is_refused(&self, ix: usize, topic: &str, wire: &Arc<Mutex<PeerWire>>) -> bool{
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(ix, topic.to_owned()))
+            .is_some_and(|w| Arc::ptr_eq(w, wire))
+    }
+
+    /// The peer subscribed to `topic` again: an earlier refusal is void.
+    fn topic_subscribed(&self, topic: &str){
+        self.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, t), _| t != topic);
+    }
 }
 
 struct WriteStream{
@@ -46,9 +163,16 @@ struct WriteStream{
     /// write does not rescan them; counted toward `max_send_queue` via `unacked_count`.
     unacked: VecDeque<Message>,
     unacked_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// `None` until the connection's hello-ack is read (see `connect_hello`). Shared with
+    /// [`Sender::peers`]: replaced in place when a later hello-ack lists more topics.
+    wire: Option<Arc<Mutex<PeerWire>>>,
+    /// Failures in a row before this connection opened: a connection that does not outlive
+    /// the longest pause ([`settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS`]) counts as the next of them.
+    backoff: ReconnectBackoff,
+    opened_at: Instant,
 }
 impl WriteStream {
-    pub fn new() -> WriteStream {          
+    pub fn new() -> WriteStream {
         Self{
             ix: 0,
             connection_key: 0,
@@ -61,6 +185,9 @@ impl WriteStream {
             is_active: false,
             has_close_request: true,
             is_closed: true,
+            backoff: ReconnectBackoff::default(),
+            opened_at: Instant::now(),
+            wire: None,
             unacked: VecDeque::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -78,6 +205,36 @@ impl WriteStream {
     }
 }
 
+/// Reconnect schedule of one address of the connect queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ReconnectBackoff{
+    /// Attempts in a row that did not give a lasting connection.
+    failures: u32,
+    /// Earliest time of the next attempt. `None`: connect on the next turn of the sender loop
+    /// (a new address, a connection that just closed).
+    retry_at: Option<Instant>,
+}
+
+impl ReconnectBackoff{
+    /// Pause after `failures` attempts in a row: 100, 200, 400 ms, ... up to the periodic round.
+    fn pause(failures: u32) -> Duration{
+        let step = 1u64 << failures.saturating_sub(1).min(16);
+        Duration::from_millis(settings::SENDER_RECONNECT_BACKOFF_MS.saturating_mul(step))
+            .min(Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS))
+    }
+
+    /// The attempt did not give a lasting connection: one more failure, the next pause.
+    fn failed(self, now: Instant) -> Self{
+        let failures = self.failures.saturating_add(1);
+        Self{ failures, retry_at: Some(now + Self::pause(failures)) }
+    }
+
+    /// The same failures with no pause: for a connection that opened after them.
+    fn connected(self) -> Self{
+        Self{ failures: self.failures, retry_at: None }
+    }
+}
+
 #[derive(Clone)]
 struct Address{
     ix: usize,
@@ -86,6 +243,7 @@ struct Address{
     topic: RouteTopic,
     listener_name: String,
     unacked_count: Arc<std::sync::atomic::AtomicUsize>,
+    backoff: ReconnectBackoff,
 }
 
 type MempoolList = Vec<Arc<Mutex<Mempool>>>;
@@ -106,7 +264,8 @@ pub struct Sender{
     slot_connection_keys: Arc<Mutex<Vec<i32>>>,
     peer_mempools: Vec<Arc<Mutex<Mempool>>>,
     unacked_counts: Vec<Arc<std::sync::atomic::AtomicUsize>>,
-    topic_keys: HashMap<String, i32>, // listener_topic -> wire topic_key
+    topic_keys: Arc<Mutex<HashMap<String, i32>>>, // listener_topic -> key in the sender's store
+    hello_frame: Arc<Vec<u8>>,
     failed_addrs: Arc<Mutex<HashSet<String>>>,
     has_failed_addrs: Arc<AtomicBool>,
     rebound_addrs: Arc<Mutex<Vec<(usize, String, String)>>>,
@@ -116,7 +275,38 @@ pub struct Sender{
     is_alive: Arc<AtomicBool>,
     delay_write_cvar: Arc<(Mutex<bool>, Condvar)>,
     wdelay_thread: Option<JoinHandle<()>>,
+    /// Peers known by address only (`add_peer_addr`) that have not answered a hello yet.
+    pending_peers: Vec<String>,
+    /// Subset of `pending_peers` whose failed greeting was already reported.
+    reported_peers: HashSet<String>,
+    /// Earliest next hello of a peer that failed slowly (timeouts, not a refused connection):
+    /// one such attempt costs its connect and hello timeouts, so it is not repeated per call.
+    hello_retry_at: HashMap<String, Instant>,
+    /// Hello-acks of the connected peers; a route serves only a topic its peer listed.
+    peers: Arc<PeerTables>,
     status_emitter: StatusEmitter,
+}
+
+/// Outcome of [`Sender::ensure_send_route`] for one (address, topic) route.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteCheck {
+    /// Enqueue: the peer listed the topic in its hello-ack (or has not answered yet, which its
+    /// hello-ack then decides, see [`PeerTables::connected`]).
+    Ready,
+    /// The peer answered a hello without this topic: it does not accept it (any more).
+    Refused,
+    /// The address is gone from the store catalog: the route cache is stale.
+    UnknownAddr,
+    /// The peer could not be asked (down, not answering, hello throttled).
+    Unreachable,
+    /// The store failed.
+    Error,
+}
+
+impl RouteCheck {
+    pub(crate) fn is_ready(self) -> bool {
+        self == RouteCheck::Ready
+    }
 }
 
 /// Result of enqueueing a message on the sender worklist.
@@ -135,6 +325,26 @@ impl Sender {
         let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(Vec::new()));
         let mempools_ = mempools.clone();
         let addrs_for: HashMap<String, usize> = HashMap::new();
+        let topic_keys: Arc<Mutex<HashMap<String, i32>>> = Arc::new(Mutex::new(HashMap::new()));
+        let topic_keys_thread = topic_keys.clone();
+        // Every connection opens with this hello; the listener answers with the wire keys.
+        let hello_frame: Arc<Vec<u8>> = {
+            let db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
+            let frame = Hello::new(db_guard.unique_name(), source_topic, db_guard.source_localhost(), 0)
+                .map(|hello| {
+                    let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
+                    hello.encode(&mut frame);
+                    frame
+                })
+                .inspect_err(|err| {
+                    print_error!(&format!(
+                        "hello (unique name {}, source topic {}): {:?}",
+                        db_guard.unique_name(), source_topic, err
+                    ));
+                })
+                .unwrap_or_default();
+            Arc::new(frame)
+        };
         let addrs_new: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
         let mut addrs_new_ = addrs_new.clone();
         db.lock().unwrap_or_else(|e| e.into_inner()).set_source_topic(source_topic);
@@ -159,6 +369,9 @@ impl Sender {
         let rebound_addrs_ = rebound_addrs.clone();
         let has_rebound_addrs = Arc::new(AtomicBool::new(false));
         let has_rebound_addrs_ = has_rebound_addrs.clone();
+        let hello_frame_sender = hello_frame.clone();
+        let peers: Arc<PeerTables> = Arc::new(PeerTables::default());
+        let peers_thread = peers.clone();
         let wdelay_thread = thread::spawn(move||{
             let status_on_panic = status_emitter_thread.clone();
             let is_close_on_panic = is_close_.clone();
@@ -166,6 +379,8 @@ impl Sender {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut prev_time: [u64; 2] = [common::current_time_ms(); 2];
                 let mut ppl_wait = false;
+        // Earliest retry of an address in reconnect backoff (see [`ReconnectBackoff`]).
+        let mut retry_at: Option<Instant> = None;
                 while !is_close_.load(Ordering::Acquire){ // write delay cycle
                     let (lock, cvar) = &*delay_write_cvar_;
                     let mut can_write;
@@ -177,20 +392,23 @@ impl Sender {
                         can_write = check_writable_messages(&streams, &messages_);
                         if !can_write && !ppl_wait && !is_new_addr_.load(Ordering::Relaxed){
                             *_started = false;
-                            // Wake-on-work via cvar; long timeout only for periodic maintenance.
+                            // Wake-on-work via cvar; long timeout only for periodic maintenance
+                            // and until the next attempt of an address in backoff.
+                            let maintenance = Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS);
+                            let until_retry = retry_at
+                                .map_or(maintenance, |at| at.saturating_duration_since(Instant::now()));
                             _started = cvar
-                                .wait_timeout(
-                                    _started,
-                                    Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS),
-                                )
+                                .wait_timeout(_started, maintenance.min(until_retry))
                                 .unwrap_or_else(|e| e.into_inner())
                                 .0;
                             can_write = check_writable_messages(&streams, &messages_);
                         }
                     }
                     let ctime = common::current_time_ms();
-                    if check_available_stream(&is_new_addr_, ctime, &mut prev_time[0]) {
-                        append_streams(
+                    if check_available_stream(&is_new_addr_, ctime, &mut prev_time[0])
+                        || retry_at.is_some_and(|at| at <= Instant::now())
+                    {
+                        retry_at = append_streams(
                             &mut streams,
                             &mut addrs_new_,
                             &db_thread,
@@ -201,6 +419,9 @@ impl Sender {
                             &rebound_addrs_,
                             &has_rebound_addrs_,
                             &is_new_addr_,
+                            &hello_frame,
+                            &topic_keys_thread,
+                            &peers_thread,
                             &status_emitter_thread,
                         );
                         can_write = check_writable_messages(&streams, &messages_);
@@ -238,6 +459,7 @@ impl Sender {
                         &messages_,
                         &mempools_,
                         &status_emitter_thread,
+                        &is_new_addr_,
                     );
                 }
             })) {
@@ -283,7 +505,8 @@ impl Sender {
             connection_key: Vec::new(),
             slot_connection_keys,
             peer_mempools: Vec::new(),
-            topic_keys: HashMap::new(),
+            topic_keys,
+            hello_frame: hello_frame_sender,
             unacked_counts: Vec::new(),
             failed_addrs,
             has_failed_addrs,
@@ -294,8 +517,22 @@ impl Sender {
             is_alive,
             delay_write_cvar,
             wdelay_thread: Some(wdelay_thread),
+            pending_peers: Vec::new(),
+            reported_peers: HashSet::new(),
+            hello_retry_at: HashMap::new(),
+            peers,
             status_emitter,
         }
+    }
+
+    /// The peer subscribed to `topic`: a route refused earlier is asked for again.
+    pub fn topic_subscribed(&mut self, topic: &str) {
+        self.peers.topic_subscribed(topic);
+    }
+
+    /// Whether a slow failed hello of `addr` is still throttled.
+    fn hello_throttled(&self, addr: &str) -> bool {
+        self.hello_retry_at.get(addr).is_some_and(|at| Instant::now() < *at)
     }
 
     fn apply_rebound_addrs(&mut self) {
@@ -331,6 +568,114 @@ impl Sender {
                 self.saved_routes.insert((new_addr.clone(), topic));
             }
         }
+    }
+
+    /// Greet, one by one, the peers known by address only that have not answered yet. A peer
+    /// that is down costs its connect and hello timeouts and is reported once. The answers go
+    /// to [`Self::apply_peer_acks`], which needs the store; takes no store lock.
+    pub fn greet_pending_peers(&mut self) -> Vec<(String, HelloAck)> {
+        let mut acks = Vec::new();
+        let pending = std::mem::take(&mut self.pending_peers);
+        for addr in pending {
+            if self.hello_throttled(&addr) {
+                // A peer that did not answer last time: the call does not wait its timeouts again.
+                self.pending_peers.push(addr);
+                continue;
+            }
+            let reported = self.reported_peers.contains(&addr);
+            match self.probe_peer_quiet(&addr, reported) {
+                Some(ack) => {
+                    self.reported_peers.remove(&addr);
+                    acks.push((addr, ack));
+                }
+                None => self.pending_peers.push(addr),
+            }
+        }
+        acks
+    }
+
+    /// Apply hello-acks of [`Self::greet_pending_peers`] exactly as a peer that answered at
+    /// start: catalog, routes and the lasting connection. Returns true when a route was opened.
+    pub fn apply_peer_acks(&mut self, db: &mut dyn Store, acks: Vec<(String, HelloAck)>) -> bool {
+        let mut opened = false;
+        for (addr, ack) in acks {
+            opened |= self.apply_peer_ack(db, &addr, &ack);
+        }
+        opened
+    }
+
+    /// Open a route to a probed peer for every topic its hello-ack lists (its source topic,
+    /// the internal channel, subscriptions). The first route creates the peer slot and the
+    /// connection, the rest attach to it. Returns false when no route could be opened.
+    pub fn apply_peer_ack(&mut self, db: &mut dyn Store, addr: &str, ack: &HelloAck) -> bool {
+        let mut opened = false;
+        for (_, topic) in &ack.topics {
+            if let Err(err) = db.publish_peer_addr(topic, addr, ack.name()) {
+                print_error!(&format!("db.publish_peer_addr {}", err));
+                continue;
+            }
+            if let Err(err) = db.save_listener_for_sender(addr, topic, ack.name()) {
+                print_error!(&format!("db.save_listener_for_sender {}", err));
+                continue;
+            }
+            if self.ensure_send_route(db, addr, topic).is_ready() {
+                opened = true;
+            }
+        }
+        if opened {
+            wdelay_thread_notify(&self.delay_write_cvar);
+        }
+        opened
+    }
+
+    /// A peer known by address only that did not answer at start: the background retry
+    /// greets it again until it does.
+    /// A peer known by address only. It is greeted on the first send to a topic that is not
+    /// known yet (see [`Sender::greet_pending_peers`]).
+    pub fn add_pending_peer(&mut self, addr: &str) {
+        if !self.pending_peers.iter().any(|known| known == addr) {
+            self.pending_peers.push(addr.to_string());
+        }
+    }
+
+    pub fn has_pending_peers(&self) -> bool {
+        !self.pending_peers.is_empty()
+    }
+
+    /// [`Self::probe_peer`] with the failure report optional: a peer that stays down is
+    /// reported once per address, not on every send.
+    fn probe_peer_quiet(&mut self, addr: &str, reported: bool) -> Option<HelloAck> {
+        match self.probe_peer(addr) {
+            Ok(ack) => Some(ack),
+            Err(err) => {
+                if !reported {
+                    print_error!(&format!("peer addr {}, {}", addr, err));
+                }
+                None
+            }
+        }
+    }
+
+    /// Open a throwaway connection to `addr`, send the hello, read the hello-ack, drop the
+    /// socket. A failure that took its timeouts (unreachable host, a peer that accepts TCP and
+    /// does not answer) throttles the next hello of this address for
+    /// [`settings::SENDER_HELLO_RETRY_THROTTLE_MS`]; a refused connection is cheap and is retried
+    /// on the next call.
+    fn probe_peer(&mut self, addr: &str) -> Result<HelloAck, String> {
+        let started = Instant::now();
+        let timeout = Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
+        let result = connect_with_timeout(addr, timeout).and_then(|mut stream| {
+            let _ = stream.set_nodelay(true);
+            hello_handshake(&mut stream, &self.hello_frame)
+        });
+        let slow = started.elapsed() >= Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
+        if result.is_err() && slow {
+            self.hello_retry_at
+                .insert(addr.to_owned(), Instant::now() + Duration::from_millis(settings::SENDER_HELLO_RETRY_THROTTLE_MS));
+        } else {
+            self.hello_retry_at.remove(addr);
+        }
+        result.map_err(|err| err.to_string())
     }
 
     fn rebind_slot(
@@ -410,6 +755,7 @@ impl Sender {
                 topic: topic.clone(),
                 listener_name: peer_name,
                 unacked_count: unacked_count.clone(),
+                backoff: ReconnectBackoff::default(),
             });
         }
         self.is_new_addr.store(true, Ordering::Relaxed);
@@ -438,7 +784,7 @@ impl Sender {
             return;
         }
         if db.count_pending_messages(ck).unwrap_or(0) > 0
-            && self.ensure_send_route(db, new_addr, listener_topic)
+            && self.ensure_send_route(db, new_addr, listener_topic).is_ready()
         {
             wdelay_thread_notify(&self.delay_write_cvar);
         }
@@ -492,19 +838,37 @@ impl Sender {
         rows
     }
 
-    /// True when enqueue needs the shared store (unknown addr and/or topic_key).
-    pub fn needs_store_for_send(&self, addr_to: &str, listener_topic: &str) -> bool {
-        !self.addrs_for.contains_key(addr_to) || !self.topic_keys.contains_key(listener_topic)
+    /// Whether `addr_to` is the address of a peer slot of this sender (the slot was not rebound
+    /// to another address since).
+    pub fn routes_address(&mut self, addr_to: &str) -> bool {
+        self.apply_rebound_addrs();
+        self.addrs_for.contains_key(addr_to)
     }
 
-    /// Warm `addrs_for` / `topic_keys` (and kick connect for new addr). Hold store only here —
-    /// not across `Message::new` / compress.
+    /// True when enqueue needs the store (unknown addr and/or topic_key), or the peer has not
+    /// listed the topic in its hello-ack (so the route is verified again).
+    pub fn needs_store_for_send(&self, addr_to: &str, listener_topic: &str) -> bool {
+        if !self.addrs_for.contains_key(addr_to)
+            || !self.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(listener_topic)
+        {
+            return true;
+        }
+        let verified = match self.addrs_for.get(addr_to).and_then(|ix| self.peers.wire_of(*ix)) {
+            Some(wire) => wire.lock().unwrap_or_else(|e| e.into_inner()).has_topic(listener_topic),
+            None => false,
+        };
+        !verified
+    }
+
+    /// Warm `addrs_for` / `topic_keys` (and kick connect for new addr) and make sure the peer
+    /// listed `listener_topic` in its hello-ack (see [`Self::verify_topic`]). Hold store only
+    /// here — not across `Message::new` / compress.
     pub fn ensure_send_route(
         &mut self,
         db: &mut dyn Store,
         addr_to: &str,
         listener_topic: &str,
-    ) -> bool {
+    ) -> RouteCheck {
         self.apply_rebound_addrs();
         if let Some(&ix) = self.addrs_for.get(addr_to) {
             // Known peer reached under another topic (e.g. internal events came first):
@@ -532,7 +896,9 @@ impl Sender {
                 self.rebind_slot(db, ix, addr_to, listener_topic, &name);
             } else {
                 if !self.append_new_state(db, addr_to, listener_topic) {
-                    return false;
+                    // No listener of this topic under this address in the catalog any more (it
+                    // may have re-registered under another address): the caller re-reads the catalog.
+                    return RouteCheck::UnknownAddr;
                 }
                 let ix = self.connection_key.len() - 1;
                 let (connection_key, topic, listener_name) = match (
@@ -546,7 +912,7 @@ impl Sender {
                             "ensure_send_route: connection_key missing after append, addr={}",
                             addr_to
                         ));
-                        return false;
+                        return RouteCheck::Error;
                     }
                 };
                 self.addrs_for.insert(addr_to.to_string(), ix);
@@ -557,25 +923,79 @@ impl Sender {
                     topic,
                     listener_name,
                     unacked_count: self.unacked_counts[ix].clone(),
+                    backoff: ReconnectBackoff::default(),
                 });
                 self.is_new_addr.store(true, Ordering::Relaxed);
             }
         }
-        if !self.topic_keys.contains_key(listener_topic) {
+        if !self.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(listener_topic) {
             match db.get_topic_key(listener_topic) {
                 Ok(key) => {
-                    self.topic_keys.insert(listener_topic.to_owned(), key);
+                    self.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(listener_topic.to_owned(), key);
                 }
                 Err(err) => {
                     print_error!(format!(
                         "couldn't db.get_topic_key {}, err {}",
                         listener_topic, err
                     ));
-                    return false;
+                    return RouteCheck::Error;
                 }
             }
         }
-        true
+        match self.addrs_for.get(addr_to) {
+            Some(&ix) => self.verify_topic(addr_to, ix, listener_topic),
+            None => RouteCheck::UnknownAddr,
+        }
+    }
+
+    /// A message goes to a peer only under a topic key of its own hello-ack, so a route counts
+    /// only for a topic the peer listed. No connection yet: the route waits as unverified and
+    /// the connection's hello-ack decides ([`PeerTables::connected`]). The peer did not list the
+    /// topic: a stale route (the peer restarted without this subscription) is refused for good,
+    /// and the peer is asked once more, because the route may be newer than the hello-ack
+    /// (a subscription added on the fly): a fresh hello-ack that lists the topic replaces the
+    /// wire keys of the live connection.
+    fn verify_topic(&mut self, addr: &str, ix: usize, topic: &str) -> RouteCheck {
+        let Some(wire) = self.peers.wire_of(ix) else {
+            self.peers.unverified.lock().unwrap_or_else(|e| e.into_inner()).insert((ix, topic.to_owned()));
+            return RouteCheck::Ready;
+        };
+        let peer_key = wire.lock().unwrap_or_else(|e| e.into_inner()).connection_key;
+        if wire.lock().unwrap_or_else(|e| e.into_inner()).has_topic(topic) {
+            self.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).remove(&(ix, topic.to_owned()));
+            return RouteCheck::Ready;
+        }
+        if self.peers.is_refused(ix, topic, &wire) {
+            return RouteCheck::Refused;
+        }
+        if self.hello_throttled(addr) {
+            return RouteCheck::Unreachable;
+        }
+        match self.probe_peer(addr) {
+            Ok(ack) => {
+                let listed = ack.topics.iter().any(|(_, t)| t == topic);
+                if !listed {
+                    print_error!(&format!(
+                        "peer {} does not accept topic {}, route dropped",
+                        addr, topic
+                    ));
+                    self.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).insert((ix, topic.to_owned()), wire);
+                    return RouteCheck::Refused;
+                }
+                if ack.key != peer_key {
+                    // Another session of the peer (its store was reset): this connection is
+                    // stale and is replaced by its own reconnect.
+                    return RouteCheck::Unreachable;
+                }
+                *wire.lock().unwrap_or_else(|e| e.into_inner()) = PeerWire::new(&ack, self.topic_keys.clone());
+                self.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|(slot, _), _| *slot != ix);
+                RouteCheck::Ready
+            }
+            Err(err) => {
+                print_error!(&format!("peer addr {}, {}", addr, err));
+                RouteCheck::Unreachable
+            }
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -621,7 +1041,7 @@ impl Sender {
                 return EnqueueResult::Fail;
             }
         };
-        let Some(&listener_topic_key) = self.topic_keys.get(listener_topic) else {
+        let Some(&listener_topic_key) = self.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).get(listener_topic) else {
             print_error!(&format!(
                 "send_to: topic_key not prepared: {}",
                 listener_topic
@@ -843,6 +1263,15 @@ impl Sender {
             Ok(addr_topic) => {
                 // One row per (addr, topic): the peer gets one slot, other topics are routes.
                 for t in addr_topic{
+                    // Messages restored from the store go under this route: its local topic key
+                    // must resolve, or the writer cannot name the topic for the peer's table.
+                    if let Ok(key) = db.get_topic_key(&t.1) {
+                        self.topic_keys
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .entry(t.1.clone())
+                            .or_insert(key);
+                    }
                     if let Some(&ix) = self.addrs_for.get(&t.0) {
                         self.note_route(ix, &t.0, &t.1);
                     } else if self.append_new_state(db, &t.0, &t.1){
@@ -853,7 +1282,8 @@ impl Sender {
                                                                     address: t.0.clone(),
                                                                     topic: self.route_topics[ix].clone(),
                                                                     listener_name: self.slot_listener_names[ix].clone(),
-                                                                    unacked_count: self.unacked_counts[ix].clone()});
+                                                                    unacked_count: self.unacked_counts[ix].clone(),
+                                                                    backoff: ReconnectBackoff::default()});
                         self.addrs_for.insert(t.0, ix);
                     }
                 }
@@ -957,6 +1387,20 @@ fn update_last_mess_number(streams: &mut WriteStreamList,
                            messages: &Arc<Mutex<MessList>>,
                            mempools: &Arc<Mutex<MempoolList>>,
                            status_emitter: &StatusEmitter){
+    // A peer that closed after its write, or between the check before the write and the write
+    // itself, is noticed here: nothing else reads a data socket. Checked for streams that wait
+    // for an ack and only while nobody writes through the socket.
+    for stream_lock in streams.iter() {
+        if let Ok(mut stream) = stream_lock.lock() {
+            if !stream.is_active && !stream.is_closed && !stream.has_close_request && !stream.unacked.is_empty() {
+                if let Some(tcp) = stream.stream.as_ref() {
+                    if peer_closed(tcp) {
+                        stream.has_close_request = true;
+                    }
+                }
+            }
+        }
+    }
     let mut connection_keys: Vec<(usize, i32)> = Vec::new();
     for (ix, stream_lock) in streams.iter().enumerate() {
         if let Ok(stream) = stream_lock.lock() {
@@ -1057,7 +1501,51 @@ fn connect_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<TcpStr
     Err(last_err.unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "could not resolve address")))
 }
 
-fn append_streams(streams: &mut WriteStreamList, 
+/// Write the hello on a connected stream and read the listener's hello-ack. `Ok` only for a
+/// successful ack; the stream stays blocking without a read timeout afterwards.
+fn hello_handshake(stream: &mut TcpStream, hello_frame: &[u8]) -> std::io::Result<HelloAck>{
+    use std::io::{Error, ErrorKind};
+    if hello_frame.len() != hello::HELLO_FRAME_LEN{
+        return Err(Error::new(ErrorKind::InvalidData, "hello frame is not built"));
+    }
+    // The ack carries the peer's topic table, so its length varies: the length prefix must be
+    // one of a hello-ack (checked before anything is read or allocated for the rest).
+    let mut prefix = [0u8; std::mem::size_of::<u32>()];
+    stream.set_read_timeout(Some(Duration::from_millis(settings::SENDER_HELLO_TIMEOUT_MS)))?;
+    stream.write_all(hello_frame)?;
+    stream.read_exact(&mut prefix)?;
+    let count = hello::ack_topics_count(u32::from_be_bytes(prefix) as usize).ok_or_else(|| {
+        Error::new(ErrorKind::InvalidData, format!("hello-ack: unexpected frame length {}", u32::from_be_bytes(prefix)))
+    })?;
+    let mut frame: Vec<u8> = vec![0; hello::ack_frame_len(count)];
+    frame[..std::mem::size_of::<u32>()].copy_from_slice(&prefix);
+    if let Err(err) = stream.read_exact(&mut frame[std::mem::size_of::<u32>()..]){
+        return Err(err);
+    }
+    let _ = stream.set_read_timeout(None);
+    let ack = HelloAck::decode(&frame)
+        .map_err(|err| Error::new(ErrorKind::InvalidData, format!("hello-ack: {:?}", err)))?;
+    if ack.result != HelloResult::Ok{
+        return Err(Error::new(ErrorKind::Other, format!("hello-ack: {:?}", ack.result)));
+    }
+    Ok(ack)
+}
+
+/// Connect and run the hello handshake. `Ok` only when the listener answered with a
+/// successful hello-ack; anything else is a failed connect for the caller.
+fn connect_hello(addr: &str, hello_frame: &[u8], connect_timeout: Duration)
+    -> std::io::Result<(TcpStream, HelloAck)>{
+    let mut stream = connect_with_timeout(addr, connect_timeout)?;
+    // Use blocking sockets for the sender side.
+    // Our bytestream writer expects blocking semantics (no WouldBlock on write/flush).
+    let _ = stream.set_nonblocking(false);
+    // Avoid Nagle + delayed-ACK ~40ms stalls on small end-of-batch writes.
+    let _ = stream.set_nodelay(true);
+    let ack = hello_handshake(&mut stream, hello_frame)?;
+    Ok((stream, ack))
+}
+
+fn append_streams(streams: &mut WriteStreamList,
                   addrs: &mut Arc<Mutex<Vec<Address>>>,
                   db: &Arc<Mutex<dyn Store>>,
                   messages: &Arc<Mutex<MessList>>,
@@ -1067,19 +1555,23 @@ fn append_streams(streams: &mut WriteStreamList,
                   rebound_addrs: &Arc<Mutex<Vec<(usize, String, String)>>>,
                   has_rebound_addrs: &Arc<AtomicBool>,
                   is_new_addr: &Arc<AtomicBool>,
-                  status_emitter: &StatusEmitter){
+                  hello_frame: &[u8],
+                  topic_keys: &Arc<Mutex<HashMap<String, i32>>>,
+                  peers: &PeerTables,
+                  status_emitter: &StatusEmitter) -> Option<Instant>{
     // Take the queue so we don't hold `addrs` across connect/db (ensure_send_route also pushes here).
     let pending: Vec<Address> = std::mem::take(&mut *addrs.lock().unwrap_or_else(|e| e.into_inner()));
     let mut addrs_lost: Vec<Address> = Vec::new();
     let connect_timeout = Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
+    let now = Instant::now();
     for mut addr in pending {
-        match connect_with_timeout(&addr.address, connect_timeout){
-            Ok(stream)=>{
-                // Use blocking sockets for the sender side.
-                // Our bytestream writer expects blocking semantics (no WouldBlock on write/flush).
-                let _ = stream.set_nonblocking(false);
-                // Avoid Nagle + delayed-ACK ~40ms stalls on small end-of-batch writes.
-                let _ = stream.set_nodelay(true);
+        // In backoff after a failed attempt: waits for its time, no connect.
+        if addr.backoff.retry_at.is_some_and(|at| at > now){
+            addrs_lost.push(addr);
+            continue;
+        }
+        match connect_hello(&addr.address, hello_frame, connect_timeout){
+            Ok((stream, ack))=>{
                 let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(addr.ix) {
                     Some(mp) => mp.clone(),
                     None => {
@@ -1174,17 +1666,22 @@ fn append_streams(streams: &mut WriteStreamList,
                         }
                     }
                 }
+                let wire = Arc::new(Mutex::new(PeerWire::new(&ack, topic_keys.clone())));
+                peers.connected(addr.ix, &addr.address, &ack, &wire);
                 let wstream = WriteStream{ix: addr.ix,
-                                                       connection_key: addr.connection_key,  
+                                                       connection_key: addr.connection_key,
                                                        address: addr.address.clone(),
                                                        topic: addr.topic.clone(),
                                                        listener_name: addr.listener_name.clone(),
-                                                       stream: Arc::new(Some(stream)), 
+                                                       stream: Arc::new(Some(stream)),
                                                        last_send_mess_number: last_ack_mess_number,
                                                        last_mess_number: last_ack_mess_number,
                                                        is_active: false, has_close_request: false, is_closed: false,
                                                        unacked: VecDeque::new(),
-                                                       unacked_count: addr.unacked_count.clone()};
+                                                       unacked_count: addr.unacked_count.clone(),
+                                                       backoff: addr.backoff.connected(),
+                                                       opened_at: Instant::now(),
+                                                       wire: Some(wire)};
                 while addr.ix >= streams.len() {
                     streams.push(Arc::new(Mutex::new(WriteStream::new())));
                 }
@@ -1216,6 +1713,7 @@ fn append_streams(streams: &mut WriteStreamList,
                         .push((addr.ix, old_addr, new_addr));
                     has_rebound_addrs.store(true, Ordering::Release);
                     is_new_addr.store(true, Ordering::Relaxed);
+                    addr.backoff = ReconnectBackoff::default();
                     addrs_lost.push(addr);
                     continue;
                 }
@@ -1246,10 +1744,14 @@ fn append_streams(streams: &mut WriteStreamList,
                         print_error!(&format!("append_streams: messages index out of bounds on connect fail {}", addr.ix));
                     }
                 }
+                // Next attempt after a growing pause, not on the next turn and not in 10 s.
+                addr.backoff = addr.backoff.failed(Instant::now());
                 addrs_lost.push(addr);
             }
         }
     }
+    // Earliest retry of the addresses left in backoff: the loop wakes for it.
+    let next_retry = addrs_lost.iter().filter_map(|a| a.backoff.retry_at).min();
     // Re-queue failures; keep any addresses pushed by ensure_send_route / rebind_slot while we were connecting.
     if !addrs_lost.is_empty() {
         let mut q = addrs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1259,6 +1761,7 @@ fn append_streams(streams: &mut WriteStreamList,
             }
         }
     }
+    next_retry
 }
 
 struct WriteBatchGuard {
@@ -1320,8 +1823,8 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
         let status_on_panic = status_emitter.clone();
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut is_shutdown = false;
-            let (ix, mut last_send_mess_number, arc_stream) = match stream.lock() {
-                Ok(s) => (s.ix, s.last_send_mess_number, s.stream.clone()),
+            let (ix, mut last_send_mess_number, arc_stream, wire) = match stream.lock() {
+                Ok(s) => (s.ix, s.last_send_mess_number, s.stream.clone(), s.wire.clone()),
                 Err(_) => {
                     wdelay_thread_notify(&delay_write_cvar);
                     return;
@@ -1342,6 +1845,13 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
                         return;
                     }
                 };
+                // The peer may have closed while this stream was idle. Nothing reads this
+                // socket, so that is seen only when a write fails, and the first write after
+                // the peer's close succeeds: one at-least-once message would wait for its ack
+                // on a dead socket until the next one is sent.
+                if peer_closed(tcp_stream) {
+                    is_shutdown = true;
+                }
                 // Holds every message drained from the slot so an unwind returns them in order.
                 let mut guard = WriteBatchGuard {
                     ix,
@@ -1366,16 +1876,57 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
                         guard.buff.extend(batch);
                         break;
                     }
+                    // Taken after the batch: at least the hello-ack every message of the batch
+                    // was admitted by (`ensure_send_route`).
+                    let peer_wire = match wire.as_ref(){
+                        Some(wire) => Some(wire.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+                        None => None,
+                    };
                     guard.in_flight = batch.into_iter();
                     for mess in guard.in_flight.by_ref() {
                         let num_mess = mess.number_mess;
+                        let topic_key = match peer_wire.as_ref(){
+                            Some(wire) => match wire.topic_key(mess.listener_topic_key){
+                                Some(key) => Some((wire.connection_key, key)),
+                                // The peer did not list this topic in any hello-ack: the message
+                                // is dropped here, never sent under a key of our own numbering.
+                                None => {
+                                    last_send_mess_number = num_mess;
+                                    let (route_topic, address) = write_stream_route_labels(&stream);
+                                    // The status names the topic of the message: one stream
+                                    // carries every topic of the peer, the route's label is only
+                                    // the first of them.
+                                    let topic = wire
+                                        .topic_name(mess.listener_topic_key)
+                                        .unwrap_or(route_topic);
+                                    print_error!(&format!(
+                                        "message #{} to {} dropped: topic {} is not in the peer's hello-ack",
+                                        num_mess, address, topic
+                                    ));
+                                    status_emitter.emit_msg(
+                                        LNR_SENDER_SEND_ERROR,
+                                        &topic,
+                                        &address,
+                                        StatusMsg::TopicNotListedByPeer,
+                                        &[&num_mess.to_string()],
+                                    );
+                                    mess.free(&mempool);
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
                         guard.buff.push_back(mess);
                         if !is_shutdown && last_send_mess_number < num_mess{
                             last_send_mess_number = num_mess;
                             if test_take_panic_write_task() {
                                 panic!("injected write_task panic");
                             }
-                            if !guard.buff.back().unwrap().to_stream(&mempool, &mut writer){
+                            let sent = match topic_key{
+                                Some((connection_key, topic_key)) => guard.buff.back().unwrap().to_stream_with_keys(&mempool, &mut writer, connection_key, topic_key),
+                                None => guard.buff.back().unwrap().to_stream(&mempool, &mut writer),
+                            };
+                            if !sent{
                                 is_shutdown = true;
                                 let (topic, address) = write_stream_route_labels(&stream);
                                 status_emitter.emit_msg(
@@ -1478,6 +2029,30 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
     });
 }
 
+/// Whether the peer has closed its end of the stream. Nothing reads a data socket, so the
+/// peer's FIN is otherwise noticed only by a failed write. `peek` leaves pending bytes in
+/// place; "nothing to read" means the peer is still there.
+fn peer_closed(tcp_stream: &TcpStream) -> bool {
+    let _ = tcp_stream.set_nonblocking(true);
+    let closed = peek_error_means_closed(&tcp_stream.peek(&mut [0u8; 1]));
+    let _ = tcp_stream.set_nonblocking(false);
+    closed
+}
+
+/// What a `peek` on a data socket says about its peer: EOF, a reset or another hard error mean
+/// the peer is gone; "nothing to read yet" (`WouldBlock`, `TimedOut`) and an interrupted call
+/// leave it open.
+fn peek_error_means_closed(peeked: &std::io::Result<usize>) -> bool {
+    match peeked {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(err) => !matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+        ),
+    }
+}
+
 fn write_stream_route_labels(stream: &Arc<Mutex<WriteStream>>) -> (String, String) {
     let s = stream.lock().unwrap_or_else(|e| e.into_inner());
     (route_label(&s.topic), s.address.clone())
@@ -1488,7 +2063,8 @@ fn check_streams_close(streams: &mut WriteStreamList,
                        db: &Arc<Mutex<dyn Store>>,
                        messages: &Arc<Mutex<MessList>>,
                        mempools: &Arc<Mutex<MempoolList>>,
-                       status_emitter: &StatusEmitter){
+                       status_emitter: &StatusEmitter,
+                       is_new_addr: &Arc<AtomicBool>){
     for stream in streams.iter(){
         let mut stream = stream.lock().unwrap_or_else(|e| e.into_inner());
         if stream.has_close_request && !stream.is_closed && !stream.is_active {
@@ -1524,6 +2100,16 @@ fn check_streams_close(streams: &mut WriteStreamList,
                 &[&address],
             );
             let listener_name = stream.listener_name.clone();
+            // A connection that did not last counts as a failed attempt: a peer that takes the
+            // hello and drops the socket is not reconnected in a tight loop. To last, a connection
+            // has to outlive the longest pause of the schedule: a peer that drops its connections
+            // a little later would start the schedule over on every one of them. A connection
+            // that lasted starts the schedule over.
+            let backoff = if stream.opened_at.elapsed() >= Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS){
+                ReconnectBackoff::default()
+            }else{
+                stream.backoff.failed(Instant::now())
+            };
             {
                 let mut q = addrs_new.lock().unwrap_or_else(|e| e.into_inner());
                 if !q.iter().any(|a| a.ix == ix) {
@@ -1534,13 +2120,18 @@ fn check_streams_close(streams: &mut WriteStreamList,
                         topic,
                         listener_name,
                         unacked_count: stream.unacked_count.clone(),
+                        backoff,
                     });
                 }
             }
         
+            // The address is back in the queue: outside backoff it reconnects on the next turn
+            // of the loop, not on the next 10 s round. Until the new hello-ack is in, the route counts as ready and
+            // takes messages that the ack may refuse.
+            is_new_addr.store(true, Ordering::Relaxed);
             stream.is_closed = true;
         }
-    }  
+    }
 }
 
 fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
@@ -1878,6 +2469,9 @@ mod tests {
         messages.lock().unwrap()[0] = Some(vec![mess]);
 
         let ws = WriteStream {
+            backoff: ReconnectBackoff::default(),
+            opened_at: Instant::now() - Duration::from_secs(1),
+            wire: None,
             ix: 0,
             connection_key: 777,
             address: addr.to_string(),
@@ -1944,6 +2538,9 @@ mod tests {
         messages.lock().unwrap()[0] = Some(vec![mess]);
 
         let ws = WriteStream {
+            backoff: ReconnectBackoff::default(),
+            opened_at: Instant::now() - Duration::from_secs(1),
+            wire: None,
             ix: 0,
             connection_key: 888,
             address: addr.to_string(),
@@ -2010,6 +2607,9 @@ mod tests {
         assert_eq!(sender.send_mess_notify(m1, 0, 1), EnqueueResult::Ok);
 
         let ws = WriteStream {
+            backoff: ReconnectBackoff::default(),
+            opened_at: Instant::now() - Duration::from_secs(1),
+            wire: None,
             ix: 0,
             connection_key: 999,
             address: addr.to_string(),
@@ -2078,6 +2678,9 @@ mod tests {
         messages.lock().unwrap()[0] = Some(vec![mess]);
 
         let ws = WriteStream {
+            backoff: ReconnectBackoff::default(),
+            opened_at: Instant::now() - Duration::from_secs(1),
+            wire: None,
             ix: 0,
             connection_key: 999,
             address: addr.to_string(),
@@ -2154,6 +2757,9 @@ mod tests {
         let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
 
         let mut ws = WriteStream {
+            backoff: ReconnectBackoff::default(),
+            opened_at: Instant::now() - Duration::from_secs(1),
+            wire: None,
             ix: 0,
             connection_key: 5,
             address: addr.to_string(),
@@ -2183,6 +2789,212 @@ mod tests {
             "write to a shut-down socket should request close"
         );
         assert!(stream.lock().unwrap().unacked.is_empty());
+        let slot: Vec<u64> = messages.lock().unwrap()[0]
+            .as_ref()
+            .map(|v| v.iter().map(|m| m.number_mess).collect())
+            .unwrap_or_default();
+        assert_eq!(slot, vec![1, 2], "unacked go back ahead of unsent for check_streams_close");
+    }
+
+    #[test]
+    fn peek_result_closed_only_for_eof_or_hard_error() {
+        use std::io::ErrorKind;
+        assert!(peek_error_means_closed(&Ok(0)), "EOF: the peer closed");
+        assert!(!peek_error_means_closed(&Ok(1)), "pending bytes: the peer is there");
+        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut, ErrorKind::Interrupted] {
+            assert!(!peek_error_means_closed(&Err(std::io::Error::new(kind, "again"))), "{:?}", kind);
+        }
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::Other,
+        ] {
+            assert!(peek_error_means_closed(&Err(std::io::Error::new(kind, "gone"))), "{:?}", kind);
+        }
+    }
+
+    /// The peer sets `SO_LINGER 0` and closes: its RST, not a FIN, is what the socket reports.
+    #[cfg(unix)]
+    #[test]
+    fn peer_closed_sees_a_reset_connection() {
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+        let rc = unsafe {
+            libc::setsockopt(
+                client.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                &linger as *const libc::linger as *const libc::c_void,
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "SO_LINGER 0");
+        drop(client);
+        assert!(
+            wait_until(Duration::from_secs(2), || peer_closed(&server)),
+            "an RST from the peer is seen as a closed connection"
+        );
+    }
+
+    /// Close is requested only for a stream that waits for an ack of at-least-once messages
+    /// and is not being written through: a stream mid-write and one with nothing unacked are
+    /// left alone, although their peer is gone.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn update_last_mess_number_spares_active_and_fully_acked_streams() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        drop(client);
+        assert!(wait_until(Duration::from_secs(2), || peer_closed(&server)));
+        let idle = server.try_clone().unwrap();
+        let writing = server.try_clone().unwrap();
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_close_guards_test", ":memory:").unwrap(),
+        ));
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let make = |ix: usize, key: i32, tcp: TcpStream, unacked: bool| {
+            let mut ws = WriteStream::new();
+            ws.ix = ix;
+            ws.connection_key = key;
+            ws.stream = Arc::new(Some(tcp));
+            ws.is_closed = false;
+            ws.has_close_request = false;
+            if unacked {
+                ws.unacked.push_back(Message::new(mempool.clone(), key, 1, 5, b"sent", true).unwrap());
+                ws.sync_unacked_count();
+            }
+            Arc::new(Mutex::new(ws))
+        };
+        let idle = make(0, 11, idle, true);
+        let writing = make(1, 22, writing, true);
+        let fully_acked = make(2, 33, server.try_clone().unwrap(), false);
+        writing.lock().unwrap().is_active = true;
+        let mut streams: WriteStreamList = vec![idle.clone(), writing.clone(), fully_acked.clone()];
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None, None, None]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new((0..3).map(|_| mempool.clone()).collect()));
+
+        update_last_mess_number(&mut streams, &db, &messages, &mempools, &StatusEmitter::new());
+        assert!(idle.lock().unwrap().has_close_request, "idle, ack pending, peer gone: close");
+        assert!(
+            !writing.lock().unwrap().has_close_request,
+            "a write is in flight through the socket: the failed write decides"
+        );
+        assert!(
+            !fully_acked.lock().unwrap().has_close_request,
+            "nothing waits for an ack: the peer's close is not the writer's business"
+        );
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn update_last_mess_number_requests_close_of_idle_stream_whose_peer_closed() {
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_client = TcpStream::connect(closed.local_addr().unwrap()).unwrap();
+        let _live_client = TcpStream::connect(live.local_addr().unwrap()).unwrap();
+        let (closed_server, _) = closed.accept().unwrap();
+        let (live_server, _) = live.accept().unwrap();
+        // The peer closed after the write: no write fails, only its FIN tells.
+        drop(closed_client);
+        assert!(
+            wait_until(Duration::from_secs(2), || peer_closed(&closed_server)),
+            "the peer's FIN should be seen"
+        );
+
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_idle_close_test", ":memory:").unwrap(),
+        ));
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let mut ws_closed = WriteStream::new();
+        ws_closed.ix = 0;
+        ws_closed.connection_key = 11;
+        ws_closed.stream = Arc::new(Some(closed_server));
+        ws_closed.is_closed = false;
+        ws_closed.has_close_request = false;
+        ws_closed.unacked.push_back(Message::new(mempool.clone(), 11, 1, 5, b"sent", true).unwrap());
+        ws_closed.sync_unacked_count();
+        let mut ws_live = WriteStream::new();
+        ws_live.ix = 1;
+        ws_live.connection_key = 22;
+        ws_live.stream = Arc::new(Some(live_server));
+        ws_live.is_closed = false;
+        ws_live.has_close_request = false;
+        ws_live.unacked.push_back(Message::new(mempool.clone(), 22, 1, 5, b"sent", true).unwrap());
+        ws_live.sync_unacked_count();
+        let mut streams: WriteStreamList = vec![Arc::new(Mutex::new(ws_closed)), Arc::new(Mutex::new(ws_live))];
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None, None]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool]));
+
+        update_last_mess_number(&mut streams, &db, &messages, &mempools, &StatusEmitter::new());
+        assert!(
+            streams[0].lock().unwrap().has_close_request,
+            "a stream whose peer closed while its messages wait for an ack should request close"
+        );
+        assert!(
+            !streams[1].lock().unwrap().has_close_request,
+            "a stream whose peer is alive is left alone, however long the ack takes"
+        );
+    }
+
+    #[test]
+    fn idle_stream_closed_by_peer_requests_close_before_writing() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        // The peer closes while the stream is idle: only its FIN tells, no write fails yet.
+        drop(client);
+        assert!(
+            wait_until(Duration::from_secs(2), || peer_closed(&server)),
+            "the peer's FIN should be seen"
+        );
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
+
+        let mut ws = WriteStream {
+            backoff: ReconnectBackoff::default(),
+            opened_at: Instant::now() - Duration::from_secs(1),
+            wire: None,
+            ix: 0,
+            connection_key: 5,
+            address: addr.to_string(),
+            topic: route_topic("test_topic"),
+            listener_name: String::new(),
+            stream: Arc::new(Some(server)),
+            last_send_mess_number: 1,
+            last_mess_number: 0,
+            is_active: false,
+            has_close_request: false,
+            is_closed: false,
+            unacked: VecDeque::new(),
+            unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        };
+        ws.unacked.push_back(Message::new(mempool.clone(), 5, 7, 1, b"sent", true).unwrap());
+        let stream = Arc::new(Mutex::new(ws));
+        messages.lock().unwrap()[0] =
+            Some(vec![Message::new(mempool.clone(), 5, 7, 2, b"queued", true).unwrap()]);
+
+        let cvar: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+        write_stream(&stream, &messages, &mempools, cvar, StatusEmitter::new());
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                let s = stream.lock().unwrap();
+                !s.is_active && s.has_close_request
+            }),
+            "a stream the peer closed while idle should request close"
+        );
+        assert!(
+            stream.lock().unwrap().unacked.is_empty(),
+            "nothing may wait for an ack on a socket the peer closed"
+        );
         let slot: Vec<u64> = messages.lock().unwrap()[0]
             .as_ref()
             .map(|v| v.iter().map(|m| m.number_mess).collect())
@@ -2244,6 +3056,9 @@ mod tests {
         let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![Some(Vec::new())]));
 
         let ws = WriteStream {
+            backoff: ReconnectBackoff::default(),
+            opened_at: Instant::now() - Duration::from_secs(1),
+            wire: None,
             ix: 0,
             connection_key: 0,
             address: "127.0.0.1:0".to_string(),
@@ -2306,11 +3121,243 @@ mod tests {
         let mut streams: WriteStreamList = vec![stream.clone()];
         let addrs_new: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
 
-        check_streams_close(&mut streams, &addrs_new, &db, &messages, &mempools, &StatusEmitter::new());
+        let is_new_addr = Arc::new(AtomicBool::new(false));
+        check_streams_close(&mut streams, &addrs_new, &db, &messages, &mempools, &StatusEmitter::new(), &is_new_addr);
 
         let s = stream.lock().unwrap();
         assert!(s.is_closed);
         assert!(s.stream.is_none(), "closed WriteStream must release TcpStream FD");
+        drop(s);
+        assert!(
+            is_new_addr.load(Ordering::Relaxed),
+            "a closed stream hands its address back to the sender loop, not to the 10 s round alone"
+        );
+        let queued = addrs_new.lock().unwrap();
+        assert_eq!(queued.len(), 1, "the address is back in the connect queue");
+        assert_eq!((queued[0].ix, queued[0].address.as_str()), (0, addr.to_string().as_str()));
+    }
+
+    /// The pause after a failed attempt grows 100, 200, 400 ms, ... up to the periodic round;
+    /// a new address and a connection that opened are not paused.
+    #[test]
+    fn reconnect_backoff_grows_up_to_the_periodic_round() {
+        let now = Instant::now();
+        let cap = Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS);
+        let mut pause = Duration::from_millis(settings::SENDER_RECONNECT_BACKOFF_MS);
+        let mut expected = Vec::new();
+        while pause < cap {
+            expected.push(pause);
+            pause *= 2;
+        }
+        expected.push(cap);
+
+        let mut backoff = ReconnectBackoff::default();
+        assert_eq!(backoff.retry_at, None, "a new address connects without a pause");
+        let mut pauses = Vec::new();
+        for _ in 0..(expected.len() + 3) {
+            backoff = backoff.failed(now);
+            pauses.push(backoff.retry_at.expect("a failed attempt waits") - now);
+            assert_eq!(backoff.failures as usize, pauses.len());
+        }
+        assert_eq!(&pauses[..expected.len()], expected.as_slice(), "100, 200, 400 ms, ... then the cap");
+        assert!(
+            pauses[expected.len()..].iter().all(|p| *p == cap),
+            "the pause stays at the periodic round: {:?}",
+            pauses
+        );
+
+        let connected = backoff.connected();
+        assert_eq!(connected.retry_at, None, "a connection that opened is not paused");
+        assert_eq!(connected.failures, backoff.failures, "its failures stay counted until it lasts");
+    }
+
+    /// A connection that lasted reconnects on the next turn of the loop. One that closed earlier
+    /// counts as a failed attempt: the next one waits for the growing pause. Closing after the
+    /// first pause is not lasting: a peer that drops its connections 150 ms after the hello
+    /// would be reconnected several times a second for as long as it goes on.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn check_streams_close_backs_off_short_lived_connections() {
+        let close_after = |opened_ago: Duration, backoff: ReconnectBackoff| -> ReconnectBackoff {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let _client = TcpStream::connect(addr).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+                crate::store::sqlite::Sqlite::new("sender_backoff_close", ":memory:").unwrap(),
+            ));
+            let mempool = Arc::new(Mutex::new(Mempool::new()));
+            let mut ws = WriteStream::new();
+            ws.stream = Arc::new(Some(server));
+            ws.has_close_request = true;
+            ws.is_closed = false;
+            ws.opened_at = Instant::now() - opened_ago;
+            ws.backoff = backoff;
+            let mut streams: WriteStreamList = vec![Arc::new(Mutex::new(ws))];
+            let addrs_new: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
+            let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
+            let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool]));
+            check_streams_close(&mut streams, &addrs_new, &db, &messages, &mempools, &StatusEmitter::new(), &Arc::new(AtomicBool::new(false)));
+            let queued = addrs_new.lock().unwrap()[0].backoff;
+            queued
+        };
+        let first = Duration::from_millis(settings::SENDER_RECONNECT_BACKOFF_MS);
+
+        let cap = Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS);
+        let lasted = close_after(cap, ReconnectBackoff { failures: 3, retry_at: None });
+        assert_eq!(lasted, ReconnectBackoff::default(), "a connection that lasted starts over");
+
+        let outlived_first = close_after(first * 4, ReconnectBackoff { failures: 3, retry_at: None });
+        assert_eq!(outlived_first.failures, 4, "a connection that outlived the first pause only is a failed attempt");
+        assert!(
+            outlived_first.retry_at.is_some_and(|at| at > Instant::now() + first * 7),
+            "paused for the next pause of the schedule: {:?}",
+            outlived_first
+        );
+
+        let dropped = close_after(Duration::from_millis(1), ReconnectBackoff::default());
+        assert_eq!(dropped.failures, 1, "a connection dropped at once is a failed attempt");
+        assert!(dropped.retry_at.is_some_and(|at| at > Instant::now() + first / 2), "paused: {:?}", dropped);
+
+        let dropped_again = close_after(Duration::from_millis(1), dropped);
+        assert_eq!(dropped_again.failures, 2, "a peer that keeps dropping the socket backs off further");
+    }
+
+    /// An address whose connect failed is not tried again on the next turn: it waits out its
+    /// pause, and the failed attempt after it counts as the next one.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn append_streams_waits_out_the_backoff_before_the_next_attempt() {
+        // Nothing listens here any more: the connect is refused at once.
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap().to_string();
+        drop(probe);
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_backoff_connect", ":memory:").unwrap(),
+        ));
+        let mut addrs: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![Some(Vec::new())]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![Arc::new(Mutex::new(Mempool::new()))]));
+        let failed_addrs = Arc::new(Mutex::new(HashSet::new()));
+        let hello_frame: Vec<u8> = {
+            let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
+            Hello::new("sender_backoff_connect", "rx_backoff", &addr, 55)
+                .unwrap()
+                .encode(&mut frame);
+            frame
+        };
+        let rebound: std::sync::Arc<std::sync::Mutex<Vec<(usize, String, String)>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let noop_flag = || std::sync::Arc::new(AtomicBool::new(false));
+        let (has_failed, has_rebound, is_new_addr) = (noop_flag(), noop_flag(), noop_flag());
+        let topic_keys = std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let run = |streams: &mut WriteStreamList,
+                   addrs: &mut Arc<Mutex<Vec<Address>>>,
+                   backoff: ReconnectBackoff|
+         -> Option<Instant> {
+            *addrs.lock().unwrap() = vec![Address {
+                ix: 0,
+                connection_key: 55,
+                address: addr.clone(),
+                topic: route_topic("rx_backoff"),
+                listener_name: String::new(),
+                unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                backoff,
+            }];
+            append_streams(
+                streams,
+                addrs,
+                &db,
+                &messages,
+                &mempools,
+                &failed_addrs,
+                &has_failed,
+                &rebound,
+                &has_rebound,
+                &is_new_addr,
+                &hello_frame,
+                &topic_keys,
+                &PeerTables::default(),
+                &StatusEmitter::new(),
+            )
+        };
+        let first = Duration::from_millis(settings::SENDER_RECONNECT_BACKOFF_MS);
+
+        let mut streams: WriteStreamList = Vec::new();
+        let started = Instant::now();
+        let retry_at = run(&mut streams, &mut addrs, ReconnectBackoff::default())
+            .expect("the failed address is in backoff");
+        assert!(streams.is_empty(), "nothing listens there");
+        assert_eq!(failed_addrs.lock().unwrap().len(), 1, "the failure is reported once");
+        assert!(
+            retry_at >= started + first && retry_at <= Instant::now() + first,
+            "the next attempt comes after the first pause: {:?}",
+            retry_at
+        );
+        let after_first = addrs.lock().unwrap()[0].backoff;
+        assert_eq!((after_first.failures, after_first.retry_at), (1, Some(retry_at)));
+
+        // Not due yet: no attempt (still one failure), the same time is kept.
+        assert_eq!(run(&mut streams, &mut addrs, after_first), Some(retry_at));
+        assert_eq!(addrs.lock().unwrap()[0].backoff, after_first);
+        assert_eq!(failed_addrs.lock().unwrap().len(), 1);
+
+        std::thread::sleep(retry_at.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
+        let second = run(&mut streams, &mut addrs, after_first).expect("still in backoff");
+        let after_second = addrs.lock().unwrap()[0].backoff;
+        assert_eq!(after_second.failures, 2, "the attempt after the pause failed and counts");
+        assert!(
+            second > retry_at && second <= Instant::now() + first * 2,
+            "the pause doubled: {:?}",
+            second
+        );
+    }
+
+    /// A hello-ack naming another `connection_key` than the live connection of the peer comes
+    /// from another session of that peer: the keys of the live connection are not replaced by
+    /// it, and the route is not taken on their strength.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn hello_ack_of_another_session_leaves_the_live_connection_alone() {
+        let mut raw_db = crate::store::sqlite::Sqlite::new("tx_other_session", ":memory:").unwrap();
+        raw_db.set_source_topic("tx_other_session");
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(raw_db));
+        let mut sender = Sender::new(db, "tx_other_session", StatusEmitter::new());
+
+        // The peer answers the next hello as its other session: key 8, and it lists `new`.
+        let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = peer.local_addr().unwrap().to_string();
+        let answer = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut tcp, _) = peer.accept().unwrap();
+            let mut hello = vec![0u8; crate::hello::HELLO_FRAME_LEN];
+            tcp.read_exact(&mut hello).unwrap();
+            let mut ack = crate::hello::HelloAck::ok(8, "peer", "127.0.0.1:1").unwrap();
+            assert!(ack.push_topic(80, "new"));
+            let mut wire = Vec::new();
+            ack.encode(&mut wire);
+            tcp.write_all(&wire).unwrap();
+        });
+        // The live connection is of the session with key 7; it never listed `new`.
+        let mut old = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
+        assert!(old.push_topic(70, "old"));
+        let live = Arc::new(Mutex::new(PeerWire::new(&old, sender.topic_keys.clone())));
+        sender.peers.connected(0, &addr, &old, &live);
+        sender.addrs_for.insert(addr.clone(), 0);
+
+        let check = sender.verify_topic(&addr, 0, "new");
+        answer.join().unwrap();
+
+        assert_eq!(check, RouteCheck::Unreachable);
+        let live = sender.peers.wire_of(0).expect("the connection stays until the peer closes it");
+        let live = live.lock().unwrap();
+        assert_eq!(live.connection_key, 7, "the wire keys are not replaced by another session's");
+        assert!(!live.has_topic("new"));
+        assert!(live.has_topic("old"));
+        assert!(
+            !sender.peers.is_refused(0, "new", &sender.peers.wire_of(0).unwrap()),
+            "not a refusal: the next ask meets the peer's new session"
+        );
     }
 
     #[cfg(feature = "sqlite")]
@@ -2476,6 +3523,7 @@ mod tests {
             topic: Arc::new(Mutex::new("rx_poison".to_string())),
             listener_name: String::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            backoff: ReconnectBackoff::default(),
         }]));
         let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![Some(Vec::new())]));
         let failed_addrs = Arc::new(Mutex::new(HashSet::new()));
@@ -2484,19 +3532,41 @@ mod tests {
         let rebound = Arc::new(Mutex::new(Vec::new()));
         let has_rebound = Arc::new(AtomicBool::new(false));
         let is_new_addr = Arc::new(AtomicBool::new(false));
-        append_streams(
-            &mut streams,
-            &mut addrs,
-            &db,
-            &messages,
-            &mempools,
-            &failed_addrs,
-            &has_failed,
-            &rebound,
-            &has_rebound,
-            &is_new_addr,
-            &StatusEmitter::new(),
-        );
+        let hello_frame: Vec<u8> = {
+            let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
+            Hello::new("sender_poison_helpers", "rx_poison", &addr, 55)
+                .unwrap()
+                .encode(&mut frame);
+            frame
+        };
+        let topic_keys = Arc::new(Mutex::new(HashMap::new()));
+        thread::scope(|scope| {
+            // Every connection opens with a hello; the raw peer answers with a hello-ack.
+            scope.spawn(move || {
+                let (mut tcp, _) = listener.accept().unwrap();
+                let mut hello_bytes = vec![0u8; hello::HELLO_FRAME_LEN];
+                tcp.read_exact(&mut hello_bytes).unwrap();
+                let mut ack = Vec::with_capacity(hello::ack_frame_len(0));
+                HelloAck::ok(55, "peer", "").unwrap().encode(&mut ack);
+                tcp.write_all(&mut ack).unwrap();
+            });
+            append_streams(
+                &mut streams,
+                &mut addrs,
+                &db,
+                &messages,
+                &mempools,
+                &failed_addrs,
+                &has_failed,
+                &rebound,
+                &has_rebound,
+                &is_new_addr,
+                &hello_frame,
+                &topic_keys,
+                &PeerTables::default(),
+                &StatusEmitter::new(),
+            );
+        });
         assert_eq!(
             streams.len(),
             1,

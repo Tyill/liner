@@ -68,7 +68,7 @@ Error <file>:<line>: <message>
 |----------|---------------------|
 | Неверный дескриптор клиента (`NULL`) в любой функции с `lnr_hClient` | `FALSE` / `0` / `NULL` по смыслу функции; возможна запись `client was not created` |
 | `lnr_new_client_redis` / `lnr_new_client` | `NULL` при сбое: null/некорректные UTF-8 указатели, пустые `unique_name`, `topic`, `localhost` или строка хранилища, либо **хранилище не открылось** (Redis недоступен и т.п.) |
-| `lnr_new_client_sqlite` | `NULL` при тех же правилах для указателей/пустых строк, **ошибке открытия SQLite**, **некорректном непустом `receivers_json`** или ошибках **`seed_receivers`** / БД. **`NULL` или пустой `receivers_json`**, либо JSON **`[]`**, — **не** ошибка (сидинга нет). |
+| `lnr_new_client_sqlite` | `NULL` при тех же правилах для указателей/пустых строк или **ошибке открытия SQLite**. |
 | `lnr_new_client_postgres` | `NULL` при сбое (нужна сборка с фичей **`postgres`**): null/некорректные указатели, пустые строки или ошибки **подключения / схемы PostgreSQL** |
 | `lnr_run` | `TRUE`, если старт прошёл или клиент уже running (`LNR_OK`). `FALSE` + `LNR_ERR_BIND` / `LNR_ERR_STORE` при сбое bind или регистрации. `FALSE` + **`LNR_ERR_STARTUP`**, если после bind не удалось поднять listener (без паники). |
 | `lnr_stop` | `TRUE` (идемпотентно). Очищает `published_addr`, сохраняет `bound_listen_addr`. Ставит `LNR_OK`. |
@@ -93,7 +93,7 @@ Error <file>:<line>: <message>
 |-----|----------------|
 | Create / `run` / `send_*` / валидация subscribe / clear / advertise | Сразу **`NULL` / `FALSE`** + **`lnr_last_error_code`**, часто плюс stderr / log hook |
 | Peer connect / disconnect / subscribe / unsubscribe (только связанные топики) | Status callback `LNR_PEER_*` |
-| Сбой TCP connect / закрытие потока / flush / паника рабочего потока (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, плюс stderr / log hook |
+| Сбой TCP connect / закрытие потока / flush / паника рабочего потока (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR` (в том числе сообщение из очереди, топика которого нет в hello-ack пира: `message #N dropped: its topic is not in the peer's hello-ack`), плюс stderr / log hook |
 | Синхронная постановка в очередь отклонена из-за переполнения очереди пира | Синхронный **`LNR_ERR_BUSY`** и статус **`LNR_SENDER_BUSY`** (если установлен status callback) |
 | `lnr_delete_client` / `lnr_set_status_cb` вызваны из пользовательского колбэка или пока на том же хэндле идёт другой вызов | Синхронный **`LNR_ERR_INVALID_ARG`** (из колбэка) или **`LNR_ERR_BUSY`** (вызов в полёте), без статуса; ничего не меняется. Отказ с `LNR_ERR_BUSY` в журнал не пишется — это сигнал вызывающему повторить |
 | Фоновые ошибки хранилища на reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, плюс stderr / log hook |
@@ -108,7 +108,7 @@ Status callback **не** заменяет sync-коды возврата. Вид
 | API | Успех | Сбой |
 |-----|---------|---------|
 | `Client::new_redis` / `Client::new` | `Some(Client)` | `None`, если store не открылся — **молча** (без `print_error!` на этом пути); проверяйте `None` |
-| `Client::new_sqlite` | `Some(Client)` | `None`, если store не открылся (молча), **`receivers_json` нельзя разобрать** как JSON-массив seed-записей (пишет в лог), **`seed_receivers`** падает (пишет в лог); некорректный UTF-8 у Rust-`&str` на практике не возникает |
+| `Client::new_sqlite` | `Some(Client)` | `None`, если store не открылся (молча) |
 | `Client::new_postgres` | `Some(Client)` | `None`, если PostgreSQL не открылся (нужна фича **`postgres`** на этапе компиляции) |
 | `run` | `true`, если цикл событий стартовал, или уже running (`ErrorCode::Ok`) | `false` + `Bind` / `Store` / **`Startup`** / … |
 | `stop` | `true` (идемпотентно) | N/A для живого клиента |

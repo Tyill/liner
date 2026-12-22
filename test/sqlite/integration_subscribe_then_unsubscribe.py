@@ -48,7 +48,7 @@ def main() -> int:
         recv_count = 0
         lock = threading.Lock()
 
-        h2 = liner.Client.new_sqlite("client2", "topic2", addr2, db_path, "")
+        h2 = liner.Client.new_sqlite("client2", "topic2", addr2, db_path)
 
         def rcb(to: str, from_: str, data_: bytes):
             nonlocal recv_count

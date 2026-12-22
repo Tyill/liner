@@ -1,6 +1,6 @@
 use crate::{message::Message, mempool::Mempool, print_error};
 
-use super::store::{DbError, DbResult, ReceiverSeedEntry, Store};
+use super::store::{DbError, DbResult, Store};
 use ::redis::{Commands, ConnectionLike, ErrorKind, RedisResult};
 
 use std::collections::HashMap;
@@ -373,6 +373,62 @@ impl Redis {
         }
     }
 
+    /// See [`Store::register_sender_hello`].
+    pub fn register_sender_hello(
+        &mut self,
+        sender_name: &str,
+        sender_topic: &str,
+        sender_addr: &str,
+    ) -> RedisResult<i32> {
+        let map_key = format!(
+            "lnr_connection:{}:{}:{}:key",
+            redis_safe(sender_name),
+            redis_safe(sender_topic),
+            redis_safe(&self.unique_name)
+        );
+        let existing: Option<String> = self.get_dbconn()?.get(&map_key)?;
+        let key = match existing {
+            Some(s) => parse_i32_res(&s, "invalid connection key")?,
+            None => {
+                // INCR hands out each id once: a bound key is never issued twice.
+                let candidate: i32 = self.get_dbconn()?.incr("lnr_unique_key", 1)?;
+                let inserted: bool = self.get_dbconn()?.set_nx(&map_key, candidate)?;
+                if inserted {
+                    candidate
+                } else {
+                    // Registered concurrently.
+                    let bound: String = self.get_dbconn()?.get(&map_key)?;
+                    parse_i32_res(&bound, "invalid connection key")?
+                }
+            }
+        };
+        let source_topic = sender_topic.to_string();
+        let topic_k = redis_safe(sender_topic);
+        {
+            let dbconn = self.get_dbconn()?;
+            let () = dbconn.set(format!("lnr_connection:{key}:sender"), source_topic)?;
+            if !sender_addr.is_empty() {
+                let hash = format!("lnr_topic:{topic_k}:addr");
+                // The hello is the sender's current address: drop what it advertised before.
+                let stale: Vec<String> = dbconn
+                    .hgetall::<_, std::collections::HashMap<String, String>>(&hash)?
+                    .into_iter()
+                    .filter(|(addr, name)| {
+                        name.as_str() == sender_name && addr.as_str() != sender_addr
+                    })
+                    .map(|(addr, _)| addr)
+                    .collect();
+                if !stale.is_empty() {
+                    let () = dbconn.hdel(&hash, stale)?;
+                }
+                let () = dbconn.hset(hash, sender_addr, sender_name)?;
+            }
+        }
+        if !sender_addr.is_empty() {
+            self.init_addresses_of_topic(sender_topic)?;
+        }
+        Ok(key)
+    }
     pub fn get_listener_unique_name(&mut self, topic: &str, address: &str) -> RedisResult<String> {
         if !self.topic_addr_cache.contains_key(topic) {
             self.init_addresses_of_topic(topic)?;
@@ -614,12 +670,6 @@ impl Redis {
         }
         Ok(&mut self.conn)
     }  
-
-    /// No-op: Redis uses a shared catalog; `receivers_json` seeding (including SQLite-only
-    /// `conn_sender` / first `connection_key` convention) applies only to SQLite.
-    pub fn seed_receivers(&mut self, _entries: &[ReceiverSeedEntry]) -> RedisResult<()> {
-        Ok(())
-    }
 }
 
 impl Store for Redis {
@@ -629,6 +679,14 @@ impl Store for Redis {
 
     fn set_source_localhost(&mut self, localhost: &str) {
         Redis::set_source_localhost(self, localhost);
+    }
+
+    fn unique_name(&self) -> &str {
+        &self.unique_name
+    }
+
+    fn source_localhost(&self) -> &str {
+        &self.source_localhost
     }
 
     fn regist_topic(&mut self, topic: &str) -> DbResult<()> {
@@ -711,6 +769,75 @@ impl Store for Redis {
         map_db(Redis::get_connection_key_for_sender(self, listener_name))
     }
 
+    /// Peers configured with `add_peer_addr` live in the set `lnr_client:{unique_name}:peers`.
+    fn save_peer_addr(&mut self, addr: &str) -> DbResult<bool> {
+        let key = format!("lnr_client:{}:peers", redis_safe(self.unique_name()));
+        let saved = (|| -> RedisResult<bool> {
+            let dbconn = self.get_dbconn()?;
+            let added: i64 = dbconn.sadd(&key, addr)?;
+            Ok(added > 0)
+        })();
+        map_db(saved)
+    }
+
+    fn get_peer_addrs(&mut self) -> DbResult<Vec<String>> {
+        let key = format!("lnr_client:{}:peers", redis_safe(self.unique_name()));
+        let listed = (|| -> RedisResult<Vec<String>> {
+            let dbconn = self.get_dbconn()?;
+            let mut addrs: Vec<String> = dbconn.smembers(&key)?;
+            addrs.sort();
+            Ok(addrs)
+        })();
+        map_db(listed)
+    }
+
+    fn remove_peer_addr(&mut self, addr: &str) -> DbResult<bool> {
+        let key = format!("lnr_client:{}:peers", redis_safe(self.unique_name()));
+        let removed = (|| -> RedisResult<bool> {
+            let dbconn = self.get_dbconn()?;
+            let gone: i64 = dbconn.srem(&key, addr)?;
+            Ok(gone > 0)
+        })();
+        map_db(removed)
+    }
+
+    fn publish_peer_addr(&mut self, topic: &str, addr: &str, client_name: &str) -> DbResult<()> {
+        let published = (|| -> RedisResult<()> {
+            let topic_k = redis_safe(topic);
+            let dbconn = self.get_dbconn()?;
+            let hash = format!("lnr_topic:{topic_k}:addr");
+            let stale: Vec<String> = dbconn
+                .hgetall::<_, std::collections::HashMap<String, String>>(&hash)?
+                .into_iter()
+                .filter(|(peer_addr, name)| {
+                    name.as_str() == client_name && peer_addr.as_str() != addr
+                })
+                .map(|(peer_addr, _)| peer_addr)
+                .collect();
+            if !stale.is_empty() {
+                let () = dbconn.hdel(&hash, stale)?;
+            }
+            let () = dbconn.hset(hash, addr, client_name)?;
+            Ok(())
+        })();
+        map_db(published)?;
+        map_db(Redis::init_addresses_of_topic(self, topic))
+    }
+
+    fn register_sender_hello(
+        &mut self,
+        sender_name: &str,
+        sender_topic: &str,
+        sender_addr: &str,
+    ) -> DbResult<i32> {
+        map_db(Redis::register_sender_hello(
+            self,
+            sender_name,
+            sender_topic,
+            sender_addr,
+        ))
+    }
+
     fn get_topic_key(&mut self, topic: &str) -> DbResult<i32> {
         map_db(Redis::get_topic_key(self, topic))
     }
@@ -780,10 +907,6 @@ impl Store for Redis {
             connection_key,
         ))
     }
-
-    fn seed_receivers(&mut self, entries: &[ReceiverSeedEntry]) -> DbResult<()> {
-        map_db(Redis::seed_receivers(self, entries))
-    }
 }
 
 fn encode_and_free_messages(mempool: &Arc<Mutex<Mempool>>, mess: Vec<Message>) -> Vec<Vec<u8>> {
@@ -805,6 +928,60 @@ fn encode_and_free_messages(mempool: &Arc<Mutex<Mempool>>, mess: Vec<Message>) -
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    #[ignore]
+    fn register_sender_hello_binds_each_channel_once() {
+        // Requires a running Redis instance.
+        let redis_url =
+            std::env::var("LINER_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
+        let mut c = Redis::new("it_redis_hello_listener", &redis_url).expect("redis connect failed");
+        let topic = "it_redis_hello_t";
+        let a = c.register_sender_hello("it_redis_hello_a", topic, "").unwrap();
+        assert!(a > 0);
+        // A bound channel keeps its key.
+        assert_eq!(c.register_sender_hello("it_redis_hello_a", topic, "").unwrap(), a);
+        // A bound channel keeps its key; a new sender with the same topic gets its own.
+        let b = c.register_sender_hello("it_redis_hello_b", topic, "").unwrap();
+        assert_ne!(b, a);
+        assert_eq!(c.get_sender_topic_by_connection_key(b).unwrap(), topic);
+        let addr = "10.0.0.1:4000";
+        let d = c.register_sender_hello("it_redis_hello_c", topic, addr).unwrap();
+        assert_eq!(d, c.register_sender_hello("it_redis_hello_c", topic, addr).unwrap());
+        assert!(c.get_addresses_of_topic(true, topic).unwrap().contains(&addr.to_string()));
+    }
+
+    #[test]
+    #[ignore]
+    fn peer_addr_is_saved_listed_and_removed_and_survives_clear() {
+        // Requires a running Redis instance.
+        let redis_url =
+            std::env::var("LINER_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
+        let mut c = Redis::new("it_redis_peer_addr", &redis_url).expect("redis connect failed");
+        c.set_source_topic("topic_it_redis_peer_addr");
+        c.set_source_localhost("127.0.0.1:0");
+        let a = "127.0.0.1:5001";
+        let b = "127.0.0.1:5002";
+        for addr in [a, b] {
+            let _ = c.remove_peer_addr(addr).expect("clean start");
+        }
+
+        assert!(c.save_peer_addr(a).unwrap());
+        assert!(!c.save_peer_addr(a).unwrap(), "saved already");
+        assert!(c.save_peer_addr(b).unwrap());
+        assert_eq!(c.get_peer_addrs().unwrap(), vec![a, b]);
+
+        c.clear_stored_messages().expect("clear_stored_messages");
+        assert_eq!(c.get_peer_addrs().unwrap(), vec![a, b], "peers are not stored messages");
+
+        let mut other = Redis::new("it_redis_peer_addr_other", &redis_url).expect("redis connect failed");
+        assert!(other.get_peer_addrs().unwrap().is_empty(), "the list belongs to unique_name");
+
+        assert!(c.remove_peer_addr(a).unwrap());
+        assert!(!c.remove_peer_addr(a).unwrap(), "it is not saved any more");
+        assert!(c.remove_peer_addr(b).unwrap());
+        assert!(c.get_peer_addrs().unwrap().is_empty());
+    }
 
     #[test]
     #[ignore]

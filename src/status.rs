@@ -39,10 +39,12 @@ pub enum StatusMsg {
     SaveMessagesFromSender,
     SetLastMessNumberFromListener,
     GetLastMessNumberForListener,
-    GetSenderTopicByConnectionKey,
+    RegisterSenderHello,
     SetSenderTopicByConnectionKey,
     SendQueueFull,
     ListenerFrameDropped,
+    /// A message was dropped on the sender: the peer's hello-ack does not list its topic.
+    TopicNotListedByPeer,
 }
 
 /// Template strings for [`StatusMsg`]. Placeholders are `{}` in order of `args`.
@@ -66,6 +68,10 @@ fn status_msg_templates() -> &'static HashMap<StatusMsg, &'static str> {
                 StatusMsg::TcpConnectFailed,
                 "tcp connect failed: {} {}",
             ),
+            (
+                StatusMsg::TopicNotListedByPeer,
+                "message #{} dropped: its topic is not in the peer's hello-ack",
+            ),
             (StatusMsg::WriteFailed, "write failed: {}"),
             (StatusMsg::FlushFailed, "flush failed: {} {} {}"),
             (StatusMsg::StreamClosed, "stream closed: {}"),
@@ -86,8 +92,8 @@ fn status_msg_templates() -> &'static HashMap<StatusMsg, &'static str> {
                 "get_last_mess_number_for_listener: {}",
             ),
             (
-                StatusMsg::GetSenderTopicByConnectionKey,
-                "get_sender_topic conn_key {}: {}",
+                StatusMsg::RegisterSenderHello,
+                "register sender hello {}: {}",
             ),
             (
                 StatusMsg::SetSenderTopicByConnectionKey,

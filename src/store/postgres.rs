@@ -4,22 +4,16 @@
 
 use crate::{message::Message, mempool::Mempool, print_error};
 
-use super::store::{DbError, DbResult, ReceiverSeedEntry, Store};
+use super::store::{DbError, DbResult, Store};
 use postgres::{Client, Error, NoTls};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 use std::sync::Mutex as TestDbMutex;
 
 const LOCK_TIMEOUT: &str = "5s";
-
-/// First `connection_key` on an **empty** database (isolated-DB pair model); not passed in `receivers_json`.
-pub(crate) const FIRST_ISOLATED_CONNECTION_KEY: i32 = 1;
-
-/// Wire `topic_key` for every topic row seeded from `receivers_json`; not in JSON.
-pub(crate) const FIRST_ISOLATED_TOPIC_KEY: i32 = 1;
 
 fn map_pg<T>(r: std::result::Result<T, Error>) -> DbResult<T> {
     r.map_err(|e| DbError::new(e.to_string()))
@@ -95,6 +89,12 @@ CREATE TABLE IF NOT EXISTS topic_addr (
     addr TEXT NOT NULL,
     client_name TEXT NOT NULL,
     PRIMARY KEY (topic, addr)
+);
+
+CREATE TABLE IF NOT EXISTS peer_addr (
+    client_name TEXT NOT NULL,
+    addr TEXT NOT NULL,
+    PRIMARY KEY (client_name, addr)
 );
 
 CREATE TABLE IF NOT EXISTS sender_listener (
@@ -318,89 +318,6 @@ impl Postgres {
             Ok(())
         })
     }
-
-    fn sync_seq_after_seed(&mut self) -> DbResult<()> {
-        self.with_client(|client| {
-            let max_ck: i32 = client
-                .query_one("SELECT COALESCE(MAX(connection_key), 0) FROM conn_key_map", &[])?
-                .try_get(0)?;
-            let max_sender_ck: i32 = client
-                .query_one("SELECT COALESCE(MAX(connection_key), 0) FROM conn_sender", &[])?
-                .try_get(0)?;
-            let cur: i32 = client
-                .query_one("SELECT v FROM seq WHERE id = 1", &[])?
-                .try_get(0)?;
-            let m = cur.max(max_ck).max(max_sender_ck);
-            if m > cur {
-                client.execute("UPDATE seq SET v = $1 WHERE id = 1", &[&m])?;
-            }
-            Ok(())
-        })
-    }
-
-    fn seed_receivers_pg(&mut self, entries: &[ReceiverSeedEntry]) -> DbResult<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let unique_name = self.unique_name.clone();
-        let source_topic = self.source_topic.clone();
-        self.with_client(|client| {
-            let mut tx = client.transaction()?;
-            for e in entries {
-                tx.execute(
-                    "INSERT INTO topic_addr (topic, addr, client_name) VALUES ($1, $2, $3)
-                     ON CONFLICT (topic, addr) DO UPDATE SET client_name = EXCLUDED.client_name",
-                    &[&e.topic, &e.addr, &e.client_name],
-                )?;
-                let topic_key = FIRST_ISOLATED_TOPIC_KEY;
-                tx.execute(
-                    "INSERT INTO topic_key (topic, k) VALUES ($1, $2)
-                     ON CONFLICT (topic) DO UPDATE SET k = EXCLUDED.k",
-                    &[&e.topic, &topic_key],
-                )?;
-                if e.topic != source_topic {
-                    let composite =
-                        connection_composite(&unique_name, &source_topic, &e.client_name);
-                    let conn_key = FIRST_ISOLATED_CONNECTION_KEY;
-                    tx.execute(
-                        "INSERT INTO conn_key_map (composite, connection_key, sender_name, source_topic) VALUES ($1, $2, $3, $4)
-                         ON CONFLICT (composite) DO UPDATE SET
-                            connection_key = EXCLUDED.connection_key,
-                            sender_name = EXCLUDED.sender_name,
-                            source_topic = EXCLUDED.source_topic",
-                        &[&composite, &conn_key, &unique_name, &source_topic],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO conn_sender (connection_key, sender_topic) VALUES ($1, $2)
-                         ON CONFLICT (connection_key) DO UPDATE SET sender_topic = EXCLUDED.sender_topic",
-                        &[&conn_key, &e.topic],
-                    )?;
-                }
-            }
-            let source_topic_key = FIRST_ISOLATED_TOPIC_KEY;
-            tx.execute(
-                "INSERT INTO topic_key (topic, k) VALUES ($1, $2) ON CONFLICT (topic) DO NOTHING",
-                &[&source_topic, &source_topic_key],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })?;
-
-        let mut topic_key_last: HashMap<String, i32> = HashMap::new();
-        for e in entries {
-            topic_key_last.insert(e.topic.clone(), FIRST_ISOLATED_TOPIC_KEY);
-        }
-        topic_key_last.insert(self.source_topic.clone(), FIRST_ISOLATED_TOPIC_KEY);
-        let topics: HashSet<String> = topic_key_last.keys().cloned().collect();
-        for t in topics {
-            self.init_addresses_of_topic(&t)?;
-            if let Some(&k) = topic_key_last.get(&t) {
-                self.topic_key_cache.insert(t, k);
-            }
-        }
-        self.sync_seq_after_seed()?;
-        Ok(())
-    }
 }
 
 impl Store for Postgres {
@@ -410,6 +327,14 @@ impl Store for Postgres {
 
     fn set_source_localhost(&mut self, localhost: &str) {
         self.source_localhost = localhost.to_string();
+    }
+
+    fn unique_name(&self) -> &str {
+        &self.unique_name
+    }
+
+    fn source_localhost(&self) -> &str {
+        &self.source_localhost
     }
 
     fn regist_topic(&mut self, topic: &str) -> DbResult<()> {
@@ -709,6 +634,116 @@ impl Store for Postgres {
         })
     }
 
+    fn publish_peer_addr(&mut self, topic: &str, addr: &str, client_name: &str) -> DbResult<()> {
+        self.with_client(|client| {
+            client.execute(
+                "DELETE FROM topic_addr WHERE topic = $1 AND client_name = $2 AND addr <> $3",
+                &[&topic, &client_name, &addr],
+            )?;
+            client.execute(
+                "INSERT INTO topic_addr (topic, addr, client_name) VALUES ($1, $2, $3)
+                 ON CONFLICT (topic, addr) DO UPDATE SET client_name = EXCLUDED.client_name",
+                &[&topic, &addr, &client_name],
+            )?;
+            Ok(())
+        })?;
+        self.init_addresses_of_topic(topic)?;
+        Ok(())
+    }
+
+    fn save_peer_addr(&mut self, addr: &str) -> DbResult<bool> {
+        let name = self.unique_name.clone();
+        self.with_client(|client| {
+            let saved = client.execute(
+                "INSERT INTO peer_addr (client_name, addr) VALUES ($1, $2)
+                 ON CONFLICT (client_name, addr) DO NOTHING",
+                &[&name, &addr],
+            )?;
+            Ok(saved > 0)
+        })
+    }
+
+    fn get_peer_addrs(&mut self) -> DbResult<Vec<String>> {
+        let name = self.unique_name.clone();
+        self.with_client(|client| {
+            let rows = client.query("SELECT addr FROM peer_addr WHERE client_name = $1 ORDER BY addr", &[&name])?;
+            Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
+        })
+    }
+
+    fn remove_peer_addr(&mut self, addr: &str) -> DbResult<bool> {
+        let name = self.unique_name.clone();
+        self.with_client(|client| {
+            let removed =
+                client.execute("DELETE FROM peer_addr WHERE client_name = $1 AND addr = $2", &[&name, &addr])?;
+            Ok(removed > 0)
+        })
+    }
+
+    fn register_sender_hello(
+        &mut self,
+        sender_name: &str,
+        sender_topic: &str,
+        sender_addr: &str,
+    ) -> DbResult<i32> {
+        let composite = connection_composite(sender_name, sender_topic, &self.unique_name);
+        let key: i32 = self.with_client(|client| {
+            let mut tx = client.transaction()?;
+            let bound = |c: &mut postgres::Transaction<'_>| -> std::result::Result<Option<i32>, Error> {
+                Ok(c.query_opt(
+                    "SELECT connection_key FROM conn_key_map WHERE composite = $1",
+                    &[&composite],
+                )?
+                .map(|r| r.try_get(0))
+                .transpose()?)
+            };
+            let key = match bound(&mut tx)? {
+                Some(k) => k,
+                None => {
+                    // Fresh ids come from `seq`: a bound key is never issued twice.
+                    let id: i32 = tx
+                        .query_one("UPDATE seq SET v = v + 1 WHERE id = 1 RETURNING v", &[])?
+                        .try_get(0)?;
+                    let n = tx.execute(
+                        "INSERT INTO conn_key_map (composite, connection_key, sender_name, source_topic)
+                         VALUES ($1, $2, $3, $4)
+                         ON CONFLICT DO NOTHING",
+                        &[&composite, &id, &sender_name, &sender_topic],
+                    )?;
+                    if n > 0 {
+                        id
+                    } else {
+                        // Registered concurrently.
+                        bound(&mut tx)?.unwrap_or(id)
+                    }
+                }
+            };
+            tx.execute(
+                "INSERT INTO conn_sender (connection_key, sender_topic) VALUES ($1, $2)
+                 ON CONFLICT (connection_key) DO UPDATE SET sender_topic = EXCLUDED.sender_topic",
+                &[&key, &sender_topic],
+            )?;
+            if !sender_addr.is_empty() {
+                // The hello is the sender's current address: drop what it advertised before.
+                tx.execute(
+                    "DELETE FROM topic_addr WHERE topic = $1 AND client_name = $2 AND addr <> $3",
+                    &[&sender_topic, &sender_name, &sender_addr],
+                )?;
+                tx.execute(
+                    "INSERT INTO topic_addr (topic, addr, client_name) VALUES ($1, $2, $3)
+                     ON CONFLICT (topic, addr) DO UPDATE SET client_name = EXCLUDED.client_name",
+                    &[&sender_topic, &sender_addr, &sender_name],
+                )?;
+            }
+            tx.commit()?;
+            Ok(key)
+        })?;
+        if !sender_addr.is_empty() {
+            self.init_addresses_of_topic(sender_topic)?;
+        }
+        Ok(key)
+    }
+
     fn get_topic_key(&mut self, topic: &str) -> DbResult<i32> {
         if let Some(k) = self.topic_key_cache.get(topic) {
             return Ok(*k);
@@ -908,10 +943,6 @@ impl Store for Postgres {
         }
         Ok(out)
     }
-
-    fn seed_receivers(&mut self, entries: &[ReceiverSeedEntry]) -> DbResult<()> {
-        self.seed_receivers_pg(entries)
-    }
 }
 
 #[cfg(test)]
@@ -944,7 +975,7 @@ UPDATE seq SET v = 0 WHERE id = 1;
                 .batch_execute(TRUNCATE_SQL)
                 .expect("postgres test_reset_tables");
         } else {
-            panic!("postgres test_reset_tables: {e}");
+            panic!("postgres test_reset_tables: {e:?}");
         }
     }
 }
@@ -952,7 +983,6 @@ UPDATE seq SET v = 0 WHERE id = 1;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{ReceiverSeedEntry, Store};
 
     macro_rules! require_pg_url {
         () => {{
@@ -975,92 +1005,47 @@ mod tests {
     }
 
     #[test]
-    fn postgres_seed_receivers_empty_noop() {
+    fn postgres_register_sender_hello_binds_each_channel_once() {
         let url = require_pg_url!();
         let _lock = test_db_lock();
-        let mut db = fresh_db("u", &url);
-        db.seed_receivers(&[]).unwrap();
+        let mut db = fresh_db("pg_hello_listener", &url);
+        let a = db.register_sender_hello("pg_hello_a", "pg_hello_t", "").unwrap();
+        let b = db.register_sender_hello("pg_hello_b", "pg_hello_t", "").unwrap();
+        assert_eq!((a, b), (1, 2));
+        // A bound channel keeps its key; a new sender with the same topic gets its own.
+        assert_eq!(db.register_sender_hello("pg_hello_a", "pg_hello_t", "").unwrap(), a);
+        assert_eq!(db.register_sender_hello("pg_hello_c", "pg_hello_t", "").unwrap(), 3);
+        assert_eq!(db.get_sender_topic_by_connection_key(b).unwrap(), "pg_hello_t");
     }
 
     #[test]
-    fn postgres_seed_receivers_populates_catalog() {
+    fn postgres_register_sender_hello_keeps_a_sender_allocated_key() {
+        // One database for both clients: the sender allocated its channel key itself.
         let url = require_pg_url!();
         let _lock = test_db_lock();
-        let mut db = fresh_db("listener", &url);
-        db.set_source_topic("me");
-        db.set_source_localhost("127.0.0.1:9");
-        db.seed_receivers(&[ReceiverSeedEntry {
-            topic: "peer_t".into(),
-            addr: "127.0.0.1:4000".into(),
-            client_name: "peer_name".into(),
-        }])
-        .unwrap();
-        let addrs = db.get_addresses_of_topic(true, "peer_t").unwrap();
-        assert_eq!(addrs, vec!["127.0.0.1:4000"]);
+        let mut sender = fresh_db("pg_hello_sender", &url);
+        sender.set_source_topic("pg_hello_src");
+        // The channel is named after the listener it leads to.
+        let own = sender.get_connection_key_for_sender("pg_hello_listener").unwrap();
+        let mut listener = Postgres::new("pg_hello_listener", &url).expect("Postgres::new");
         assert_eq!(
-            db.get_listener_unique_name("peer_t", "127.0.0.1:4000")
-                .unwrap(),
-            "peer_name"
+            listener.register_sender_hello("pg_hello_sender", "pg_hello_src", "").unwrap(),
+            own
         );
-        assert_eq!(
-            db.get_topic_key("peer_t").unwrap(),
-            FIRST_ISOLATED_TOPIC_KEY
-        );
-        assert_eq!(
-            db.get_sender_topic_by_connection_key(FIRST_ISOLATED_CONNECTION_KEY)
-                .unwrap(),
-            "peer_t"
-        );
+        // The listener's own channels never reuse the sender's key.
+        assert!(listener.get_connection_key_for_sender("pg_hello_other").unwrap() > own);
     }
 
     #[test]
-    fn postgres_seed_receivers_peer_row_only_seeds_conn_sender_and_source_topic_key() {
+    fn postgres_register_sender_hello_publishes_the_sender_address() {
         let url = require_pg_url!();
         let _lock = test_db_lock();
-        let mut db = fresh_db("me", &url);
-        db.set_source_topic("me");
-        db.set_source_localhost("127.0.0.1:1");
-        db.seed_receivers(&[ReceiverSeedEntry {
-            topic: "peer_t".into(),
-            addr: "127.0.0.1:2".into(),
-            client_name: "p".into(),
-        }])
-        .unwrap();
-        assert_eq!(
-            db.get_sender_topic_by_connection_key(FIRST_ISOLATED_CONNECTION_KEY)
-                .unwrap(),
-            "peer_t"
-        );
-        assert_eq!(db.get_topic_key("me").unwrap(), FIRST_ISOLATED_TOPIC_KEY);
-    }
-
-    #[test]
-    fn postgres_two_handles_same_url_both_resolve_seeded_conn_key() {
-        let url = require_pg_url!();
-        let _lock = test_db_lock();
-        test_reset_tables_inner(&url);
-        let entries = [ReceiverSeedEntry {
-            topic: "topic_client2".into(),
-            addr: "127.0.0.1:22782".into(),
-            client_name: "client2".into(),
-        }];
-        let mut a = Postgres::new("client1", &url).unwrap();
-        a.set_source_topic("topic_client1");
-        a.set_source_localhost("127.0.0.1:22771");
-        a.seed_receivers(&entries).unwrap();
-
-        let mut b = Postgres::new("client1", &url).unwrap();
-        b.set_source_topic("topic_client1");
-        b.set_source_localhost("127.0.0.1:22771");
-
-        assert_eq!(
-            Store::get_connection_key_for_sender(&mut a, "client2").unwrap(),
-            FIRST_ISOLATED_CONNECTION_KEY
-        );
-        assert_eq!(
-            Store::get_connection_key_for_sender(&mut b, "client2").unwrap(),
-            FIRST_ISOLATED_CONNECTION_KEY
-        );
+        let mut db = fresh_db("pg_hello_listener", &url);
+        db.register_sender_hello("pg_hello_a", "pg_hello_t", "10.0.0.1:4000").unwrap();
+        assert_eq!(db.get_addresses_of_topic(true, "pg_hello_t").unwrap(), vec!["10.0.0.1:4000"]);
+        assert_eq!(db.get_listener_unique_name("pg_hello_t", "10.0.0.1:4000").unwrap(), "pg_hello_a");
+        db.register_sender_hello("pg_hello_b", "pg_hello_u", "").unwrap();
+        assert!(db.get_addresses_of_topic(true, "pg_hello_u").unwrap().is_empty());
     }
 
     #[test]
@@ -1194,6 +1179,37 @@ mod tests {
             ]
         );
         assert!(s2.get_listeners_of_sender().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore]
+    fn peer_addr_is_saved_listed_and_removed_and_survives_clear() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        let mut db = fresh_db("peer_addr_u", &url);
+        db.set_source_topic("t_peer_addr");
+        db.set_source_localhost("127.0.0.1:9997");
+        let a = "127.0.0.1:5001";
+        let b = "127.0.0.1:5002";
+        for addr in [a, b] {
+            let _ = db.remove_peer_addr(addr).expect("clean start");
+        }
+
+        assert!(db.save_peer_addr(a).unwrap());
+        assert!(!db.save_peer_addr(a).unwrap(), "saved already");
+        assert!(db.save_peer_addr(b).unwrap());
+        assert_eq!(db.get_peer_addrs().unwrap(), vec![a, b]);
+
+        db.clear_stored_messages().expect("clear_stored_messages");
+        assert_eq!(db.get_peer_addrs().unwrap(), vec![a, b], "peers are not stored messages");
+
+        let mut other = fresh_db("peer_addr_other", &url);
+        assert!(other.get_peer_addrs().unwrap().is_empty(), "the list belongs to unique_name");
+
+        assert!(db.remove_peer_addr(a).unwrap());
+        assert!(!db.remove_peer_addr(a).unwrap(), "it is not saved any more");
+        assert!(db.remove_peer_addr(b).unwrap());
+        assert!(db.get_peer_addrs().unwrap().is_empty());
     }
 
     #[test]

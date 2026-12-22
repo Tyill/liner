@@ -55,7 +55,7 @@ def main() -> int:
             got = threading.Event()
             received: dict = {}
 
-            h2 = liner.Client.new_sqlite(client2_name, topic2, addr2, db_path, "")
+            h2 = liner.Client.new_sqlite(client2_name, topic2, addr2, db_path)
 
             def rcb(to: str, from_: str, data_: bytes):
                 received["to"] = to

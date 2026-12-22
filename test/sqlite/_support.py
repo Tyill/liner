@@ -2,14 +2,13 @@
 """Shared helpers for SQLite-backed integration tests (one shared DB file per scenario).
 
 Avoid opening the same DB with Python sqlite3 while a liner Client on that path is still open
-(SIGBUS risk). Use peer_catalog_json for seeding; use get_connection_key / pending_messages_count
-only after all such clients are closed.
+(SIGBUS risk). Use add_peer_addrs for clients kept on another database (peers come from the hello-ack);
+use get_connection_key / pending_messages_count only after all such clients are closed.
 """
 
 from __future__ import annotations
 
 import datetime
-import json
 import os
 import shutil
 import socket
@@ -23,11 +22,19 @@ MODULE_PATH = Path(__file__).resolve().parent
 PROJECT_ROOT = MODULE_PATH.parent.parent
 
 
-def peer_catalog_json(peers: list[tuple[str, str, str]]) -> str:
-    """``receivers_json`` for :meth:`liner.Client.new_sqlite` — each tuple is ``(peer_topic, listen_addr, client_name)``."""
-    return json.dumps(
-        [{"topic": t, "addr": a, "client_name": n} for (t, a, n) in peers],
-        separators=(",", ":"),
+def add_peer_addrs(client, peers: list[tuple[str, str, str]]) -> None:
+    """Register peers of a client kept on another database: each tuple is (peer_topic, addr, client_name),
+    only the address is needed (name, topics and keys come from the hello-ack). Call before run()."""
+    for _topic, addr, _name in peers:
+        assert client.add_peer_addr(addr), f"add_peer_addr failed for {addr}"
+
+
+def wait_route_learned(sender, topic: str, addr: str, timeout_s: float = 10.0) -> None:
+    """Wait until ``sender`` lists ``addr`` under ``topic`` (route opened from the peer's hello-ack)."""
+    wait_until(
+        lambda: any(a == addr for a, _name in (sender.list_addresses(topic) or [])),
+        timeout_s=timeout_s,
+        what=f"sender route to {topic} at {addr}",
     )
 
 

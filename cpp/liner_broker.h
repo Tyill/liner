@@ -20,13 +20,12 @@ public:
   static LinerBroker createRedis(const std::string& clientName, const std::string& topic, const std::string& addr, const std::string& redisAddr){
       return LinerBroker(lnr_new_client_redis(clientName.c_str(), topic.c_str(), addr.c_str(), redisAddr.c_str()));
   }
-  static LinerBroker createSqlite(const std::string& clientName, const std::string& topic, const std::string& addr, const std::string& sqlitePath, const std::string& receiversJson = ""){
+  static LinerBroker createSqlite(const std::string& clientName, const std::string& topic, const std::string& addr, const std::string& sqlitePath){
       return LinerBroker(lnr_new_client_sqlite(
           clientName.c_str(),
           topic.c_str(),
           addr.c_str(),
-          sqlitePath.c_str(),
-          receiversJson.empty() ? nullptr : receiversJson.c_str()));
+          sqlitePath.c_str()));
   }
   static LinerBroker createPostgres(const std::string& clientName, const std::string& topic, const std::string& addr, const std::string& postgresUrl){
       return LinerBroker(lnr_new_client_postgres(clientName.c_str(), topic.c_str(), addr.c_str(), postgresUrl.c_str()));
@@ -93,6 +92,43 @@ public:
           return lnr_stop(m_hClient);
       }
       return false;
+  }
+
+  /// Address (host:port) of a peer kept in another database (isolated SQLite files).
+  /// The address is saved in the client's store under its `unique_name` and survives the
+  /// process: `run` registers them, and a send or a refresh that finds no known address for a
+  /// topic greets them with hello.
+  /// Call before `run`. Fails while the client is running, for an empty address or one longer
+  /// than 64 bytes, and when the store fails.
+  bool addPeerAddr(const std::string& addr){
+      if (m_hClient){
+          return lnr_add_peer_addr(m_hClient, addr.c_str());
+      }
+      return false;
+  }
+
+  /// Remove a peer address saved by `addPeerAddr` (false if it was not saved). Call before `run`.
+  bool delPeerAddr(const std::string& addr){
+      if (m_hClient){
+          return lnr_del_peer_addr(m_hClient, addr.c_str());
+      }
+      return false;
+  }
+
+  /// Peer addresses saved by `addPeerAddr` for this client's `unique_name` (any process),
+  /// appended as `(addr, unique_name)` to `out`. False when the client is null or the store fails.
+  bool listPeerAddrs(std::vector<std::pair<std::string, std::string>>* out, lnr_uData udata = nullptr){
+      if (!m_hClient){
+          return false;
+      }
+      lnr_addr_cb cb = nullptr;
+      if (out){
+          cb = [](const char* addr, const char* name, lnr_uData ud){
+              static_cast<std::vector<std::pair<std::string, std::string>>*>(ud)->
+                  emplace_back(addr ? addr : "", name ? name : "");
+          };
+      }
+      return lnr_list_peer_addrs(m_hClient, cb, out ? static_cast<lnr_uData>(out) : udata);
   }
 
   bool isRunning() const {

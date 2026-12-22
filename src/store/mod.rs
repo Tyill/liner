@@ -89,7 +89,7 @@ pub fn open_store_mutex(
     }
 }
 
-pub use store::{ReceiverSeedEntry, Store};
+pub use store::Store;
 
 /// Frees accumulated `Message` slots back to `mempool` if dropped before `into_inner()`.
 pub(crate) struct MessageVecGuard<'a> {

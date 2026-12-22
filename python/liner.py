@@ -214,7 +214,7 @@ def _configure_lib(lib):
         lib.lnr_new_client_redis.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p)
         lib.lnr_new_client_redis.restype = ctypes.c_void_p
     if hasattr(lib, 'lnr_new_client_sqlite'):
-        lib.lnr_new_client_sqlite.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p)
+        lib.lnr_new_client_sqlite.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p)
         lib.lnr_new_client_sqlite.restype = ctypes.c_void_p
     if hasattr(lib, 'lnr_new_client_postgres'):
         lib.lnr_new_client_postgres.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p)
@@ -243,6 +243,15 @@ def _configure_lib(lib):
 
     lib.lnr_set_advertise_addr.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
     lib.lnr_set_advertise_addr.restype = ctypes.c_bool
+
+    lib.lnr_add_peer_addr.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
+    lib.lnr_add_peer_addr.restype = ctypes.c_bool
+
+    lib.lnr_del_peer_addr.argtypes = (ctypes.c_void_p, ctypes.c_char_p)
+    lib.lnr_del_peer_addr.restype = ctypes.c_bool
+
+    lib.lnr_list_peer_addrs.argtypes = (ctypes.c_void_p, _ADDR_CB_TYPE, ctypes.c_void_p)
+    lib.lnr_list_peer_addrs.restype = ctypes.c_bool
 
     lib.lnr_stop.argtypes = (ctypes.c_void_p,)
     lib.lnr_stop.restype = ctypes.c_bool
@@ -351,9 +360,9 @@ class Client:
         topic: str,
         localhost: str,
         sqlite_path: str,
-        receivers_json: str = "",
     ):
-        """SQLite-backed client (``lnr_new_client_sqlite``). Use one shared ``sqlite_path`` for cooperating peers."""
+        """SQLite-backed client (``lnr_new_client_sqlite``). Use one shared ``sqlite_path`` for cooperating
+        peers; peers on other database files are added with :meth:`add_peer_addr` before ``run``."""
         global lib_
         if not lib_:
             raise Exception('lib not load')
@@ -366,11 +375,10 @@ class Client:
                 topic.encode("utf-8"),
                 localhost.encode("utf-8"),
                 sqlite_path.encode("utf-8"),
-                receivers_json.encode("utf-8"),
             )
         )
         if not inst.hClient_:
-            raise Exception('error init sqlite client, check sqlite_path / receivers_json')
+            raise Exception('error init sqlite client, check sqlite_path')
         inst._init_common()
         return inst
 
@@ -580,6 +588,39 @@ class Client:
         if addr is None:
             return bool(lib_.lnr_set_advertise_addr(self.hClient_, None))
         return bool(lib_.lnr_set_advertise_addr(self.hClient_, addr.encode("utf-8")))
+
+    def add_peer_addr(self, addr: str)->bool:
+        """Add the address (``host:port``) of a peer kept in another database (isolated SQLite files).
+
+        The address is saved in the client's store under its ``unique_name`` and survives the process:
+        ``run`` registers them: a send or a refresh that finds no known address for a topic greets them
+        with hello, and their topics become routable.
+        Call before ``run``.
+
+        Fails with ``ERR_ALREADY_RUNNING`` while running; empty or longer than 64 bytes - ``ERR_INVALID_ARG``;
+        a store failure - ``ERR_STORE``.
+        """
+        return bool(lib_.lnr_add_peer_addr(self.hClient_, addr.encode("utf-8")))
+
+    def del_peer_addr(self, addr: str)->bool:
+        """Remove a peer address saved by ``add_peer_addr``. Returns False if it was not saved.
+
+        Call before ``run``: ``ERR_ALREADY_RUNNING`` while running; a store failure - ``ERR_STORE``.
+        """
+        return bool(lib_.lnr_del_peer_addr(self.hClient_, addr.encode("utf-8")))
+
+    def list_peer_addrs(self):
+        """Return ``[addr, ...]``: peer addresses saved by ``add_peer_addr`` for this client's
+        ``unique_name`` (any process), or None when the store fails."""
+        out = []
+
+        @ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p)
+        def c_cb(addr, _name, _udata):
+            out.append(addr.decode("utf-8") if addr else "")
+
+        if not lib_.lnr_list_peer_addrs(self.hClient_, c_cb, ctypes.c_void_p(0)):
+            return None
+        return out
 
     def stop(self)->bool:
         """Stop listener/sender and unregister (idempotent). Allows ``clear_*`` / ``run`` again."""

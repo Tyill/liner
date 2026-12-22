@@ -24,7 +24,7 @@
 | PostgreSQL | Shared relational DB | Production persistence, ops familiarity |
 
 - Redis — shared URL, default build. See [using-redis.md](docs/using-redis.md).
-- SQLite — per-process files; `receivers_json` seeds peers on isolated DBs. See [using-sqlite.md](docs/using-sqlite.md).
+- SQLite — per-process files or one shared file; peers on other files are reached by `add_peer_addr` and the hello handshake. See [using-sqlite.md](docs/using-sqlite.md).
 - PostgreSQL — one shared database URL (Cargo feature `postgres`). See [using-postgres.md](docs/using-postgres.md).
 
 ---
@@ -144,7 +144,7 @@ Three binaries run the same workload: **two clients, `send_to` loop** (10k messa
 | Binary | Store | Notes |
 | :--- | :--- | :--- |
 | `bench_pair_sendto_redis` | Redis | `redis://localhost/`, default build |
-| `bench_pair_sendto_sqlite` | SQLite | Two temp `.sqlite` files; fixed ports; each side seeds the peer via `receivers_json` |
+| `bench_pair_sendto_sqlite` | SQLite | Two temp `.sqlite` files; fixed ports; each side adds the peer via `add_peer_addr` |
 | `bench_pair_sendto_postgres` | PostgreSQL | One shared URL; `cargo build --release --features postgres` |
 
 ```bash
@@ -239,7 +239,7 @@ LINER_TEST_REDIS_PORT=16379 LINER_TEST_REDIS_CONTAINER=liner-test-redis \
 ### Docs
 
 - [Using Redis](docs/using-redis.md) — `new_redis`, shared URL, `test/redis/`
-- [Using SQLite](docs/using-sqlite.md) — `new_sqlite`, `receivers_json`, isolated DB limits
+- [Using SQLite](docs/using-sqlite.md) — `new_sqlite`, `add_peer_addr` / hello handshake, isolated DB limits
 - [Using PostgreSQL](docs/using-postgres.md) — `--features postgres`, shared database
 - [Crate API on docs.rs](https://docs.rs/liner_broker/)
 - [Developer notes](docs/README.md) — errors, backends, C API, lifecycle

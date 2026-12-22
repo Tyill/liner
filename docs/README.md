@@ -15,7 +15,7 @@ Supplements the [crate docs on docs.rs](https://docs.rs/liner_broker/) and the p
 | [errors-and-logging.md](errors-and-logging.md) | Last-error codes, stderr / log hook, C/Rust outcomes, status callback vs sync returns |
 | [backends.md](backends.md) | Redis vs SQLite vs PostgreSQL: URLs, files, locking, `unique_name` |
 | [using-redis.md](using-redis.md) | **Redis how-to:** `new_redis`, shared URL, `lnr_*` keys, C/Rust/Python, `test/redis/` |
-| [using-sqlite.md](using-sqlite.md) | **SQLite how-to:** `new_sqlite`, `receivers_json`, C API, reference test walkthrough |
+| [using-sqlite.md](using-sqlite.md) | **SQLite how-to:** `new_sqlite`, `add_peer_addr`, hello handshake, C API, reference test walkthrough |
 | [using-postgres.md](using-postgres.md) | **PostgreSQL how-to:** `--features postgres`, shared URL, C/Rust/Python, tests |
 | [using-the-api.md](using-the-api.md) | Lifecycle, bind vs advertise, stop/restart, threading, introspection, runtime limits |
 | [offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md) | Disconnects, store-backed queues, reconnect interval, `number_mess`, deduplication, listener accept-slot index affinity |

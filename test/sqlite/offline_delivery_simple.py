@@ -16,9 +16,10 @@ from _support import (  # noqa: E402
     free_port,
     get_connection_key,
     log,
-    peer_catalog_json,
+    add_peer_addrs,
     pending_messages_count,
     temp_shared_db,
+    wait_route_learned,
     wait_until,
 )
 
@@ -33,31 +34,37 @@ def main() -> int:
         sender_addr = f"127.0.0.1:{free_port()}"
         listener_addr = f"127.0.0.1:{free_port()}"
 
-        s = liner.Client.new_sqlite(
-            sender_name,
-            sender_topic,
-            sender_addr,
-            db_path,
-            peer_catalog_json([(listener_topic, listener_addr, listener_name)]),
-        )
-        s.clear_stored_messages()
-        s.clear_addresses_of_topic()
-
-        assert s.run(lambda _to, _from, _data: None), "sender failed to run"
-        s.refresh_address_topic(listener_topic)
-
-        payload = b"offline_simple"
-        log(f"[sender] send_to {listener_topic} while offline payload={payload!r}")
-        assert s.send_to(listener_topic, payload, True), "send_to failed"
-
         got = {"data": None}
 
         def on_recv(_to: str, _from: str, data: bytes):
             got["data"] = data
             log(f"[listener] recv from={_from} data={data!r}")
 
-        l = liner.Client.new_sqlite(listener_name, listener_topic, listener_addr, db_path, "")
-        assert l.run(on_recv), "listener failed to run"
+        # First contact: the listener is up first, the sender greets it (hello) on its first refresh or send and learns its route.
+        l = liner.Client.new_sqlite(listener_name, listener_topic, listener_addr, db_path)
+        assert l.run(lambda _to, _from, _data: None), "listener failed to run"
+
+        s = liner.Client.new_sqlite(
+            sender_name,
+            sender_topic,
+            sender_addr,
+            db_path,
+        )
+        add_peer_addrs(s, [(listener_topic, listener_addr, listener_name)])
+        s.clear_stored_messages()
+        s.clear_addresses_of_topic()
+
+        assert s.run(lambda _to, _from, _data: None), "sender failed to run"
+        s.refresh_address_topic(listener_topic)
+        wait_route_learned(s, listener_topic, listener_addr)
+        log("[listener] stop after first contact; sender keeps the route")
+        assert l.stop(), "listener failed to stop after first contact"
+
+        payload = b"offline_simple"
+        log(f"[sender] send_to {listener_topic} while offline payload={payload!r}")
+        assert s.send_to(listener_topic, payload, True), "send_to failed"
+
+        assert l.run(on_recv), "listener failed to run after restart"
 
         wait_until(lambda: got["data"] is not None, timeout_s=25.0, what="listener receive after offline")
         assert got["data"] == payload, f"unexpected payload: {got['data']!r}"

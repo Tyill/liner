@@ -18,8 +18,9 @@ from _support import (  # noqa: E402
     ensure_release_lib,
     free_port,
     log,
-    peer_catalog_json,
+    add_peer_addrs,
     temp_shared_db,
+    wait_route_learned,
     wait_until,
 )
 
@@ -34,18 +35,29 @@ def main() -> int:
         addr1 = f"127.0.0.1:{free_port()}"
         addr2 = f"127.0.0.1:{free_port()}"
 
+        # First contact: client1 is up first, client2 greets it (hello) on its first refresh or send and learns its route.
+        c1 = liner.Client.new_sqlite(client1_name, topic1, addr1, db_path)
+        assert c1.run(lambda _to, _from, _data: None), "client1 failed to run"
+
         c2 = liner.Client.new_sqlite(
             client2_name,
             topic2,
             addr2,
             db_path,
-            peer_catalog_json([(topic1, addr1, client1_name)]),
         )
+        add_peer_addrs(c2, [(topic1, addr1, client1_name)])
         c2.clear_stored_messages()
         c2.clear_addresses_of_topic()
 
         assert c2.run(lambda _to, _from, _data: None), "client2 failed to run"
         c2.refresh_address_topic(topic1)
+        wait_route_learned(c2, topic1, addr1)
+        log("[client1] stop after first contact; client2 keeps the route")
+        assert c1.stop(), "client1 failed to stop after first contact"
+
+        def echo_cb(_to: str, from_: str, data_: bytes):
+            c1.send_to(from_, data_, True)
+
         payload = b"repeat_last"
         log(f"[client2] send_to {topic1} while client1 offline payload={payload!r}")
         assert c2.send_to(topic1, payload, True), "send_to failed"
@@ -53,17 +65,12 @@ def main() -> int:
         c2.close()
         time.sleep(0.5)
 
-        c1 = liner.Client.new_sqlite(client1_name, topic1, addr1, db_path, "")
-
-        def echo_cb(_to: str, from_: str, data_: bytes):
-            c1.send_to(from_, data_, True)
-
-        assert c1.run(echo_cb), "client1 failed to run"
+        assert c1.run(echo_cb), "client1 failed to run after restart"
 
         got = {"data": None}
         ev = threading.Event()
 
-        c2b = liner.Client.new_sqlite(client2_name, topic2, addr2, db_path, "")
+        c2b = liner.Client.new_sqlite(client2_name, topic2, addr2, db_path)
 
         def on_recv(_to: str, _from: str, data: bytes):
             got["data"] = data

@@ -21,7 +21,6 @@ from _support import (
     ensure_release_lib,
     free_port,
     log,
-    peer_catalog_json,
     temp_shared_db,
     wait_until,
 )
@@ -46,7 +45,6 @@ def test_concurrent_set_status_callback(lib_path: Path) -> None:
         liner.loadLib(str(lib_path))
         p_lis = free_port()
         p_snd = free_port()
-        cat = peer_catalog_json([("topic_lis", f"127.0.0.1:{p_lis}", "lis")])
         received: list[bytes] = []
 
         def on_recv(_to: str, _from: str, data: bytes) -> None:
@@ -59,8 +57,8 @@ def test_concurrent_set_status_callback(lib_path: Path) -> None:
         sys.setswitchinterval(1e-6)
         try:
             with (
-                liner.Client.new_sqlite("lis", "topic_lis", f"127.0.0.1:{p_lis}", db_path, "") as lis,
-                liner.Client.new_sqlite("snd", "topic_snd", f"127.0.0.1:{p_snd}", db_path, cat) as snd,
+                liner.Client.new_sqlite("lis", "topic_lis", f"127.0.0.1:{p_lis}", db_path) as lis,
+                liner.Client.new_sqlite("snd", "topic_snd", f"127.0.0.1:{p_snd}", db_path) as snd,
             ):
                 assert lis.run(on_recv), "lis.run failed"
                 assert snd.run(lambda _t, _f, _d: None), "snd.run failed"
@@ -131,14 +129,13 @@ import liner
 
 liner.loadLib({str(lib_path)!r})
 db_path = {db_path!r}
-cat = {peer_catalog_json([("topic_lis", f"127.0.0.1:{p_lis}", "lis")])!r}
 
 got = []
 def on_recv(_to, _from, data):
     got.append(bytes(data))
 
-lis = liner.Client.new_sqlite("lis", "topic_lis", "127.0.0.1:{p_lis}", db_path, "")
-snd = liner.Client.new_sqlite("snd", "topic_snd", "127.0.0.1:{p_snd}", db_path, cat)
+lis = liner.Client.new_sqlite("lis", "topic_lis", "127.0.0.1:{p_lis}", db_path)
+snd = liner.Client.new_sqlite("snd", "topic_snd", "127.0.0.1:{p_snd}", db_path)
 assert lis.run(on_recv)
 assert snd.run(lambda _t, _f, _d: None)
 assert snd.send_to("topic_lis", bytearray(b"before-del"), True)
@@ -184,8 +181,8 @@ liner.loadLib({str(lib_path)!r})
 # 1) GC of Client inside receive_cback + subsequent send + deferred drain
 done1 = threading.Event()
 holder1 = []
-lis1 = liner.Client.new_sqlite("py_gc_rx_lis", "t_gc_rx", "127.0.0.1:0", {db_path!r}, "")
-snd1 = liner.Client.new_sqlite("py_gc_rx_snd", "t_gc_rx_s", "127.0.0.1:0", {db_path!r}, "")
+lis1 = liner.Client.new_sqlite("py_gc_rx_lis", "t_gc_rx", "127.0.0.1:0", {db_path!r})
+snd1 = liner.Client.new_sqlite("py_gc_rx_snd", "t_gc_rx_s", "127.0.0.1:0", {db_path!r})
 holder1.append(lis1)
 
 def on_recv1(_to, _from, data):
@@ -208,8 +205,8 @@ assert len(liner._deferred_handles) == 0, "deferred handles should drain on next
 # 2) Explicit client.close() inside receive_cback (must stop client even before deferred drain)
 done2 = threading.Event()
 calls2 = [0]
-lis2 = liner.Client.new_sqlite("py_close_rx_lis", "t_close_rx", "127.0.0.1:0", {db_path!r}, "")
-snd2 = liner.Client.new_sqlite("py_close_rx_snd", "t_close_rx_s", "127.0.0.1:0", {db_path!r}, "")
+lis2 = liner.Client.new_sqlite("py_close_rx_lis", "t_close_rx", "127.0.0.1:0", {db_path!r})
+snd2 = liner.Client.new_sqlite("py_close_rx_snd", "t_close_rx_s", "127.0.0.1:0", {db_path!r})
 
 def on_recv2(_to, _from, data):
     calls2[0] += 1
@@ -232,8 +229,8 @@ assert len(liner._deferred_handles) == 0
 # 3) GC of Client inside status_cback
 done3 = threading.Event()
 holder3 = []
-lis3 = liner.Client.new_sqlite("py_gc_st_lis", "t_gc_st", "127.0.0.1:0", {db_path!r}, "")
-snd3 = liner.Client.new_sqlite("py_gc_st_snd", "t_gc_st_s", "127.0.0.1:0", {db_path!r}, "")
+lis3 = liner.Client.new_sqlite("py_gc_st_lis", "t_gc_st", "127.0.0.1:0", {db_path!r})
+snd3 = liner.Client.new_sqlite("py_gc_st_snd", "t_gc_st_s", "127.0.0.1:0", {db_path!r})
 holder3.append(snd3)
 
 def on_status3(_kind, _topic, _peer, _msg):
@@ -257,8 +254,8 @@ assert len(liner._deferred_handles) == 0
 entered4 = threading.Event()
 release4 = threading.Event()
 exited4 = threading.Event()
-lis4 = liner.Client.new_sqlite("py_cross_st_lis", "t_cross_st", "127.0.0.1:0", {db_path!r}, "")
-snd4 = liner.Client.new_sqlite("py_cross_st_snd", "t_cross_st_s", "127.0.0.1:0", {db_path!r}, "")
+lis4 = liner.Client.new_sqlite("py_cross_st_lis", "t_cross_st", "127.0.0.1:0", {db_path!r})
+snd4 = liner.Client.new_sqlite("py_cross_st_snd", "t_cross_st_s", "127.0.0.1:0", {db_path!r})
 
 def on_status4(_kind, _topic, _peer, _msg):
     if not entered4.is_set():
@@ -330,8 +327,8 @@ ADDR_CB = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void
 
 
 def new_pair(tag, on_recv):
-    lis = liner.Client.new_sqlite(tag + "_lis", "t_" + tag, "127.0.0.1:0", db, "")
-    snd = liner.Client.new_sqlite(tag + "_snd", "t_" + tag + "_s", "127.0.0.1:0", db, "")
+    lis = liner.Client.new_sqlite(tag + "_lis", "t_" + tag, "127.0.0.1:0", db)
+    snd = liner.Client.new_sqlite(tag + "_snd", "t_" + tag + "_s", "127.0.0.1:0", db)
     assert lis.run(on_recv), "lis.run"
     assert snd.run(lambda _t, _f, _d: None), "snd.run"
     assert snd.send_to("t_" + tag, bytearray(b"route"), True), "route message"

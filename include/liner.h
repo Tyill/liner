@@ -66,9 +66,8 @@ LINER_API lnr_hClient lnr_new_client_redis(const char* unique_name, const char* 
 /// @param topic - current topic
 /// @param localhost - bind address (host:port)
 /// @param sqlite_path - path to SQLite database file
-/// @param receivers_json - optional UTF-8 JSON array of {topic,addr,client_name}; NULL, "", whitespace, or "[]" skips seeding. For SQLite: list peers only — `topic` is their registered topic. With one shared SQLite file for all peers, prefer "" so live rows come from the store.
 /// @return lnr_hClient
-LINER_API lnr_hClient lnr_new_client_sqlite(const char* unique_name, const char* topic, const char* localhost, const char* sqlite_path, const char* receivers_json);
+LINER_API lnr_hClient lnr_new_client_sqlite(const char* unique_name, const char* topic, const char* localhost, const char* sqlite_path);
 
 /// Create new client backed by PostgreSQL (libpq URL, e.g. postgresql://user:pass@127.0.0.1/liner).
 /// Available only when liner_broker was built with Cargo feature `postgres` (`--features postgres`).
@@ -273,6 +272,25 @@ LINER_API size_t lnr_get_max_send_queue(void);
 /// Optional address published to the store catalog instead of the bind string.
 /// Call before `lnr_run`. `NULL` or `""` clears. Fails with `LNR_ERR_ALREADY_RUNNING` while running.
 LINER_API BOOL lnr_set_advertise_addr(lnr_hClient client, const char* addr);
+
+/// Add the address (host:port) of a peer kept in another database (isolated SQLite files).
+/// The address is saved in the client's store under its `unique_name` and survives the process:
+/// `lnr_run` registers them: a send or a refresh that finds no known address for a topic greets
+/// them with hello, and their topics become routable.
+/// Call before `lnr_run`. Fails with `LNR_ERR_ALREADY_RUNNING` while running; empty, longer than
+/// 64 bytes or invalid UTF-8 - `LNR_ERR_INVALID_ARG`; a store failure - `LNR_ERR_STORE`.
+LINER_API BOOL lnr_add_peer_addr(lnr_hClient client, const char* addr);
+
+/// Remove a peer address saved by `lnr_add_peer_addr`. Returns FALSE without an error code when
+/// the address was not saved.
+/// Call before `lnr_run`: `LNR_ERR_ALREADY_RUNNING` while running, `LNR_ERR_INVALID_ARG` for an
+/// invalid address, `LNR_ERR_STORE` if the store fails.
+LINER_API BOOL lnr_del_peer_addr(lnr_hClient client, const char* addr);
+
+/// List the peer addresses saved by `lnr_add_peer_addr` for this client's `unique_name`, whatever
+/// process added them: `cb` gets one call per address (`addr`, `unique_name`); `cb` may be NULL
+/// (then only the store is read). Allowed while running. `LNR_ERR_STORE` if the store fails.
+LINER_API BOOL lnr_list_peer_addrs(lnr_hClient client, lnr_addr_cb cb, lnr_uData);
 
 /// Configured advertise string; NULL if never set / cleared. Independent of `lnr_published_addr`.
 /// Returned pointer is valid until the next `lnr_advertise_addr` call on the same thread.

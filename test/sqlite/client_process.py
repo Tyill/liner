@@ -42,7 +42,6 @@ if __name__ == "__main__":
         args.client_topic,
         args.client_addr,
         args.sqlite_db,
-        "",
     )
     h.clear_addresses_of_topic()
     h.clear_stored_messages()

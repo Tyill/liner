@@ -12,8 +12,6 @@ const AT_LEAST_ONCE_DELIVERY: u8 = 0x02;
 const HEADER_LEN: usize = 8 + 4 + 4 + 1;
 /// Offset of `connection_key` in the framed body.
 const CONNECTION_KEY_POS: usize = 8;
-/// Bytes of a wire frame (u32 length prefix + body) needed by [`connection_key_from_wire`].
-pub const WIRE_CONNECTION_KEY_END: usize = 4 + CONNECTION_KEY_POS + 4;
 
 /// Reason a listener rejected/dropped a frame during decode or header check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,44 +28,6 @@ impl FrameDropReason {
             Self::TooLarge => "payload exceeds listener max_message_size",
             Self::InvalidFrame => "invalid frame",
         }
-    }
-}
-
-/// Result of inspecting the first [`WIRE_CONNECTION_KEY_END`] bytes of a wire frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WireHeaderPeek {
-    Ok(i32),
-    TooLarge { number_mess: u64, connection_key: i32 },
-    Invalid,
-}
-
-/// Inspect the start of a wire frame (u32 length prefix + `number_mess` + `connection_key`).
-/// Distinguishes an oversized frame (where `number_mess` and `connection_key` are still usable
-/// to advance the peer cursor and report the drop) from invalid framing.
-pub fn inspect_wire_header(frame: &[u8]) -> WireHeaderPeek {
-    let Some(frame) = frame.get(..WIRE_CONNECTION_KEY_END) else {
-        return WireHeaderPeek::Invalid;
-    };
-    let body_len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
-    if body_len < framed_body_size_raw(0) {
-        return WireHeaderPeek::Invalid;
-    }
-    let key_pos = 4 + CONNECTION_KEY_POS;
-    let connection_key = i32::from_be_bytes(frame[key_pos..key_pos + 4].try_into().unwrap());
-    if body_len > settings::max_message_size() {
-        let number_mess = u64::from_be_bytes(frame[4..12].try_into().unwrap());
-        return WireHeaderPeek::TooLarge { number_mess, connection_key };
-    }
-    WireHeaderPeek::Ok(connection_key)
-}
-
-/// `connection_key` from the start of a wire frame, u32 length prefix included.
-/// `None` if fewer than [`WIRE_CONNECTION_KEY_END`] bytes or the frame length is invalid.
-#[cfg(test)]
-pub fn connection_key_from_wire(frame: &[u8]) -> Option<i32> {
-    match inspect_wire_header(frame) {
-        WireHeaderPeek::Ok(ck) => Some(ck),
-        WireHeaderPeek::TooLarge { .. } | WireHeaderPeek::Invalid => None,
     }
 }
 
@@ -270,7 +230,30 @@ impl Message{
     }
     pub fn to_stream<T>(&self, mempool: &Arc<Mutex<Mempool>>, stream: &mut T)->bool 
         where T: Write{        
-        bytestream::write_stream(stream, self.mem_alloc_pos, self.mem_alloc_length, mempool)       
+        bytestream::write_stream(stream, self.mem_alloc_pos, self.mem_alloc_length, mempool)
+    }
+
+    /// Same as [`Self::to_stream`], but the header carries the peer's wire keys instead of the
+    /// local ones (a listener on an isolated store numbers senders and topics by its own store).
+    pub fn to_stream_with_keys<T>(&self, mempool: &Arc<Mutex<Mempool>>, stream: &mut T,
+                                   connection_key: i32, listener_topic_key: i32) -> bool
+        where T: Write{
+        let prefix_len = std::mem::size_of::<u32>();
+        let mut frame: Vec<u8> = vec![0; prefix_len + self.mem_alloc_length];
+        frame[..prefix_len].copy_from_slice(&(self.mem_alloc_length as u32).to_be_bytes());
+        let body = &mut frame[prefix_len..];
+        let Ok(mp) = mempool.lock() else{
+            return false;
+        };
+        mp.read_data(self.mem_alloc_pos, body);
+        drop(mp);
+        let key_len = std::mem::size_of::<i32>();
+        body[CONNECTION_KEY_POS..CONNECTION_KEY_POS + key_len]
+            .copy_from_slice(&connection_key.to_be_bytes());
+        let topic_key_pos = CONNECTION_KEY_POS + key_len;
+        body[topic_key_pos..topic_key_pos + key_len]
+            .copy_from_slice(&listener_topic_key.to_be_bytes());
+        stream.write_all(&frame).is_ok()
     }
 
     pub fn wire_body_len(&self) -> usize {
@@ -455,19 +438,6 @@ mod tests {
         let mut shutdown = false;
         let decoded = Message::from_stream(&mempool, &mut &wire[..], &mut shutdown).unwrap();
         assert!(decoded.at_least_once_delivery());
-    }
-
-    #[test]
-    fn connection_key_from_wire_matches_encoded_message() {
-        let mp = Arc::new(Mutex::new(Mempool::new()));
-        let m = Message::new(mp.clone(), -42, 7, 3, b"wire", false).unwrap();
-        let mut wire = Vec::new();
-        assert!(m.to_stream(&mp, &mut wire));
-        assert_eq!(connection_key_from_wire(&wire), Some(-42));
-        assert_eq!(connection_key_from_wire(&wire[..WIRE_CONNECTION_KEY_END - 1]), None);
-        let mut bad = wire.clone();
-        bad[..4].copy_from_slice(&3u32.to_be_bytes());
-        assert_eq!(connection_key_from_wire(&bad), None);
     }
 
     #[test]

@@ -38,7 +38,7 @@ After this call, other clients may still have **cached** old addresses until the
 | Backend | Effect |
 |---------|--------|
 | **Redis** | Reads **`lnr_sender:{unique}:{source_topic}:listener`** and **`SCAN MATCH lnr_connection:{unique}:{source_topic}:*:key`** (including orphaned keys after crash). For each resolved **`connection_key`**, runs **`DEL lnr_connection:{id}:messages`** and **`DEL lnr_connection:{id}:mess_number`**. Finally **`DEL`** the **`lnr_sender:…:listener`** hash. |
-| **SQLite / PostgreSQL** | Collects **`connection_key`** from **`conn_key_map`** for this `(unique_name, source_topic)` (covering orphaned keys created on the current schema, plus **`sender_listener`** fallback for pre-migration or manually seeded rows), runs **`DELETE FROM conn_messages`** and **`DELETE FROM conn_mess_number`** for those keys, then **`DELETE FROM sender_listener`** for this **`sender_key`**. |
+| **SQLite / PostgreSQL** | Collects **`connection_key`** from **`conn_key_map`** for this `(unique_name, source_topic)` (covering orphaned keys created on the current schema, plus **`sender_listener`** fallback for pre-migration rows), runs **`DELETE FROM conn_messages`** and **`DELETE FROM conn_mess_number`** for those keys, then **`DELETE FROM sender_listener`** for this **`sender_key`**. |
 
 **Does not remove:**
 
@@ -63,7 +63,7 @@ The Rust dependency is **`redis = "0.26.1"`** (see `Cargo.toml`). The broker use
 
 ### Files on disk
 
-- **Main DB path** — the path argument to `Client::new_sqlite` / `lnr_new_client_sqlite`. Optional **`receivers_json`** (last C parameter / last Rust argument) seeds **`topic_addr`** and **`topic_key`** (wire key **1** per peer and for your `source_topic`), plus **`conn_sender`** / **`conn_key_map`** for peers; see [backends.md](backends.md) (*Isolated SQLite*).
+- **Main DB path** — the path argument to `Client::new_sqlite` / `lnr_new_client_sqlite` (four arguments: name, topic, bind address, database path). Peers on other database files are added with **`add_peer_addr`** / **`lnr_add_peer_addr`** before **`run`**; the **`topic_addr`** and **`topic_key`** rows for them arrive with the peer's hello-ack and are written by the library — see [using-sqlite.md](using-sqlite.md) (*Peers on other database files: `add_peer_addr`*) and [backends.md](backends.md) (*Isolated SQLite*).
 - **WAL mode** — SQLite may create **`<db>-wal`** and **`<db>-shm`** next to the main file while connections are open. This is normal.
 
 The library sets **`journal_mode=WAL`** and **`busy_timeout`** (see [backends.md](backends.md)) on open.

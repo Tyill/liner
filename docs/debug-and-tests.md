@@ -47,11 +47,11 @@ python3 test/sqlite/run_integration.py
 
 `--list`, `--only`, and `--continue-on-fail` match `test/redis/run_integration.py`. You need a built **`target/release/libliner_broker.so`** and **`python/liner.py`** with **`Client.new_sqlite`**.
 
-Tests seed the “listener offline” catalog via **`receivers_json`** at client construction; do not run ad-hoc `sqlite3` on the same file while liner clients on that path are still alive (risk of process crash).
+Scenarios with a peer on another database file (for example “listener offline”) add its address with **`Client.add_peer_addr`** before `run` (helper **`add_peer_addrs`** in `test/sqlite/_support.py`); the catalog rows come from the listener's hello-ack. Do not run ad-hoc `sqlite3` on the same file while liner clients on that path are still alive (risk of process crash).
 
 ### PostgreSQL integration tests (`test/postgres/`)
 
-Same scenarios as `test/sqlite/`, using a **shared PostgreSQL database** (no `receivers_json`; catalog lives in the DB). From the repository root:
+Same scenarios as `test/sqlite/`, using a **shared PostgreSQL database** (the catalog lives in the DB; `add_peer_addr` is not needed). From the repository root:
 
 ```bash
 export LINER_TEST_POSTGRES_URL='postgresql://user:pass@127.0.0.1/liner_test'

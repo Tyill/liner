@@ -31,7 +31,7 @@
 //! ```
 
 mod store;
-pub use store::{open_store, open_store_mutex, ReceiverSeedEntry, Store, StoreBackend};
+pub use store::{open_store, open_store_mutex, Store, StoreBackend};
 #[cfg(feature = "redis")]
 pub use store::redis;
 
@@ -55,6 +55,7 @@ pub use log::set_log_cb;
 
 mod client;
 pub use client::Client;
+mod hello;
 mod message;
 mod mempool;
 mod bytestream;
@@ -273,28 +274,25 @@ impl Liner {
     }
 
     /// Creates a client backed by **SQLite** (`sqlite_path` is the database file path).
-    /// Use empty `receivers_json` (`""` / `[]`) when sharing one DB file so the catalog and
-    /// `conn_sender` come from the store; with isolated empty files, pass JSON per `docs/using-sqlite.md`.
+    /// Peers on other database files are added with [`Liner::add_peer_addr`] before `run`
+    /// (peers sharing the file come from the store).
     #[cfg(feature = "sqlite")]
     pub fn new_sqlite(
         unique_name: &str,
         topic: &str,
         localhost: &str,
         sqlite_path: &str,
-        receivers_json: &str,
     ) -> Liner {
         unsafe {
             let unique = cstring_or_empty(unique_name);
             let path = cstring_or_empty(sqlite_path);
             let localhost = cstring_or_empty(localhost);
             let topic_c = cstring_or_empty(topic);
-            let recv = cstring_or_empty(receivers_json);
             let hclient = lnr_new_client_sqlite(
                 unique.as_ptr(),
                 topic_c.as_ptr(),
                 localhost.as_ptr(),
                 path.as_ptr(),
-                recv.as_ptr(),
             );
             Self::from_raw_handle(hclient)
         }
@@ -433,6 +431,30 @@ impl Liner {
         }
     }
 
+    /// Add the address (`host:port`) of a peer kept in another database (isolated SQLite
+    /// files). Call before `run`: the peer is greeted at start and its topics become routable.
+    pub fn add_peer_addr(&self, addr: &str) -> bool {
+        unsafe {
+            let c = cstring_or_empty(addr);
+            lnr_add_peer_addr(self.hclient, c.as_ptr())
+        }
+    }
+
+    /// Remove a peer address saved by [`Liner::add_peer_addr`]. Allowed before `run()` only.
+    /// Returns whether the address was saved.
+    pub fn del_peer_addr(&self, addr: &str) -> bool {
+        unsafe {
+            let c = cstring_or_empty(addr);
+            lnr_del_peer_addr(self.hclient, c.as_ptr())
+        }
+    }
+
+    /// Peer addresses saved by [`Liner::add_peer_addr`] for this client's `unique_name`
+    /// in any process. `None` when the store fails.
+    pub fn list_peer_addrs(&mut self) -> Option<Vec<String>> {
+        unsafe { (*self.hclient).list_peer_addrs() }
+    }
+
     pub fn stop(&mut self) -> bool {
         unsafe { lnr_stop(self.hclient) }
     }
@@ -558,7 +580,6 @@ unsafe fn new_client_inner(
     topic: *const i8,
     localhost: *const i8,
     store_path: *const i8,
-    receivers_json: *const i8,
     sqlite: bool,
 ) -> *mut Client {
     if unique_name.is_null() || topic.is_null() || localhost.is_null() || store_path.is_null() {
@@ -586,30 +607,13 @@ unsafe fn new_client_inner(
         print_error!("store_path empty");
         return std::ptr::null_mut();
     }
-    let receivers_ref: &str = if sqlite {
-        if receivers_json.is_null() {
-            ""
-        } else {
-            match CStr::from_ptr(receivers_json).to_str() {
-                Ok(s) => s,
-                Err(_) => {
-                    print_error!("receivers_json invalid UTF-8");
-                    return std::ptr::null_mut();
-                }
-            }
-        }
-    } else {
-        ""
-    };
-
     let client_opt = if sqlite {
         #[cfg(feature = "sqlite")]
         {
-            Client::new_sqlite(unique_name, topic, localhost, store_path, receivers_ref)
+            Client::new_sqlite(unique_name, topic, localhost, store_path)
         }
         #[cfg(not(feature = "sqlite"))]
         {
-            let _ = receivers_ref;
             print_error!("SQLite backend disabled (rebuild with --features sqlite)");
             None
         }
@@ -643,7 +647,7 @@ pub unsafe extern "C" fn lnr_new_client_redis(
     redis_url: *const i8,
 ) -> *mut Client {
     ffi_catch("lnr_new_client_redis", std::ptr::null_mut(), || {
-        new_client_inner(unique_name, topic, localhost, redis_url, std::ptr::null(), false)
+        new_client_inner(unique_name, topic, localhost, redis_url, false)
     })
 }
 
@@ -657,10 +661,9 @@ pub unsafe extern "C" fn lnr_new_client_sqlite(
     topic: *const i8,
     localhost: *const i8,
     sqlite_path: *const i8,
-    receivers_json: *const i8,
 ) -> *mut Client {
     ffi_catch("lnr_new_client_sqlite", std::ptr::null_mut(), || {
-        new_client_inner(unique_name, topic, localhost, sqlite_path, receivers_json, true)
+        new_client_inner(unique_name, topic, localhost, sqlite_path, true)
     })
 }
 
@@ -1047,6 +1050,90 @@ pub unsafe extern "C" fn lnr_set_advertise_addr(client: *mut Client, addr: *cons
             return false;
         };
         client.set_advertise_addr(Some(addr))
+    })
+}
+
+/// Add the address (`host:port`) of a peer kept in another database (isolated SQLite files).
+/// The address is saved in the client's store under its `unique_name` and survives the process:
+/// `lnr_run` registers them: a send or a refresh that finds no known address for a topic greets
+/// them with hello, and their topics become routable.
+/// Call before `lnr_run`. Fails with `LNR_ERR_ALREADY_RUNNING` while running; empty, longer
+/// than 64 bytes or invalid UTF-8 — `LNR_ERR_INVALID_ARG`; a store failure — `LNR_ERR_STORE`.
+///
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn lnr_add_peer_addr(client: *mut Client, addr: *const i8) -> bool {
+    ffi_catch_client("lnr_add_peer_addr", client, false, || {
+        let Some(client) = get_live_client(client) else {
+            return false;
+        };
+        let addr = if addr.is_null() {
+            ""
+        } else {
+            match CStr::from_ptr(addr).to_str() {
+                Ok(s) => s,
+                Err(_) => {
+                    client.set_ffi_invalid_arg("invalid UTF-8 argument");
+                    return false;
+                }
+            }
+        };
+        client.add_peer_addr(addr)
+    })
+}
+
+/// Remove a peer address saved by [`lnr_add_peer_addr`]. Returns FALSE with
+/// `LNR_ERR_ALREADY_RUNNING` while running, with `LNR_ERR_INVALID_ARG` for an invalid address,
+/// with `LNR_ERR_STORE` if the store fails, and FALSE without an error code when the address
+/// was not saved.
+///
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn lnr_del_peer_addr(client: *mut Client, addr: *const i8) -> bool {
+    ffi_catch_client("lnr_del_peer_addr", client, false, || {
+        let Some(client) = get_live_client(client) else {
+            return false;
+        };
+        if addr.is_null() {
+            client.set_ffi_invalid_arg("null pointer argument");
+            return false;
+        }
+        let Ok(addr) = CStr::from_ptr(addr).to_str() else {
+            client.set_ffi_invalid_arg("invalid UTF-8 argument");
+            return false;
+        };
+        client.del_peer_addr(addr)
+    })
+}
+
+/// List the peer addresses saved by [`lnr_add_peer_addr`] for this client's `unique_name`,
+/// whatever process added them: `cb` is called once per address, `unique_name` being the second
+/// argument. `cb` may be NULL: then only the store is read. Allowed while running.
+/// Fails with `LNR_ERR_STORE` if the store fails.
+///
+/// # Safety
+#[no_mangle]
+pub unsafe extern "C" fn lnr_list_peer_addrs(
+    client: *mut Client,
+    cb: AddrCbackC,
+    udata: *mut libc::c_void,
+) -> bool {
+    ffi_catch_client("lnr_list_peer_addrs", client, false, || {
+        let Some(client) = get_live_client(client) else {
+            return false;
+        };
+        let Some(rows) = client.list_peer_addrs() else {
+            return false;
+        };
+        if let Some(cb) = cb {
+            for addr in rows {
+                let Ok(a) = CString::new(addr) else { continue };
+                let Ok(n) = CString::new(client.unique_name()) else { continue };
+                let _in_user_cb = crate::status::enter_user_callback();
+                cb(a.as_ptr(), n.as_ptr(), udata);
+            }
+        }
+        true
     })
 }
 
@@ -1453,7 +1540,6 @@ mod tests {
                 topic.as_ptr(),
                 host.as_ptr(),
                 path_c.as_ptr(),
-                std::ptr::null(),
             );
             assert!(!client.is_null());
             assert_eq!(lnr_last_error_code(client), ErrorCode::Ok.as_i32());
@@ -1495,7 +1581,7 @@ mod tests {
         let f_clone = Arc::clone(&first_hits);
         let s_clone = Arc::clone(&second_hits);
 
-        let mut rx = Liner::new_sqlite("rx_idemp_c", "rx_idemp_t", "127.0.0.1:0", db_str, "");
+        let mut rx = Liner::new_sqlite("rx_idemp_c", "rx_idemp_t", "127.0.0.1:0", db_str);
         assert!(rx.run(Box::new(move |_to, _from, _data| {
             f_clone.fetch_add(1, Ordering::SeqCst);
         })));
@@ -1506,7 +1592,7 @@ mod tests {
         })));
         assert!(rx.subscribe("idemp_topic"));
 
-        let mut tx = Liner::new_sqlite("tx_idemp_c", "tx_idemp_t", "127.0.0.1:0", db_str, "");
+        let mut tx = Liner::new_sqlite("tx_idemp_c", "tx_idemp_t", "127.0.0.1:0", db_str);
         assert!(tx.run(Box::new(|_to, _from, _data| {})));
         assert!(tx.send_to("idemp_topic", b"ping", false));
 
@@ -1552,7 +1638,6 @@ mod tests {
                 topic.as_ptr(),
                 addr.as_ptr(),
                 db.as_ptr(),
-                empty.as_ptr(),
             );
             assert!(!client.is_null());
 
@@ -1617,10 +1702,10 @@ mod tests {
     fn r6_null_receive_cb_and_empty_native_args_rejected() {
         use std::ffi::CString;
 
-        assert!(Client::new_sqlite("", "topic", "127.0.0.1:0", ":memory:", "").is_none());
-        assert!(Client::new_sqlite("name", "", "127.0.0.1:0", ":memory:", "").is_none());
-        assert!(Client::new_sqlite("name", "topic", "", ":memory:", "").is_none());
-        assert!(Client::new_sqlite("name", "topic", "127.0.0.1:0", "", "").is_none());
+        assert!(Client::new_sqlite("", "topic", "127.0.0.1:0", ":memory:").is_none());
+        assert!(Client::new_sqlite("name", "", "127.0.0.1:0", ":memory:").is_none());
+        assert!(Client::new_sqlite("name", "topic", "", ":memory:").is_none());
+        assert!(Client::new_sqlite("name", "topic", "127.0.0.1:0", "").is_none());
 
         unsafe {
             let name = CString::new("r6_null_cb").unwrap();
@@ -1632,7 +1717,6 @@ mod tests {
                 topic.as_ptr(),
                 addr.as_ptr(),
                 db.as_ptr(),
-                std::ptr::null(),
             );
             assert!(!c.is_null());
             assert!(!lnr_run(c, None, std::ptr::null_mut()));
@@ -1700,7 +1784,6 @@ mod tests {
                 topic_c.as_ptr(),
                 host_c.as_ptr(),
                 db_c.as_ptr(),
-                std::ptr::null(),
             );
             assert!(!c.is_null());
             assert!(lnr_run(c, Some(noop_recv), std::ptr::null_mut()));
@@ -1852,7 +1935,6 @@ mod tests {
                 t1.as_ptr(),
                 host_c.as_ptr(),
                 db_c.as_ptr(),
-                std::ptr::null(),
             );
             assert!(!c1.is_null());
             assert!(lnr_run(c1, Some(noop_recv), std::ptr::null_mut()));
@@ -1876,14 +1958,12 @@ mod tests {
                 tl.as_ptr(),
                 host_c.as_ptr(),
                 db_c.as_ptr(),
-                std::ptr::null(),
             );
             let snd = lnr_new_client_sqlite(
                 ns.as_ptr(),
                 ts.as_ptr(),
                 host_c.as_ptr(),
                 db_c.as_ptr(),
-                std::ptr::null(),
             );
             assert!(!lis.is_null() && !snd.is_null());
 
@@ -1917,14 +1997,12 @@ mod tests {
                 tl.as_ptr(),
                 host_c.as_ptr(),
                 db_c.as_ptr(),
-                std::ptr::null(),
             );
             let snd = lnr_new_client_sqlite(
                 ns.as_ptr(),
                 ts.as_ptr(),
                 host_c.as_ptr(),
                 db_c.as_ptr(),
-                std::ptr::null(),
             );
             assert!(!lis.is_null() && !snd.is_null());
 
@@ -1977,7 +2055,6 @@ mod tests {
                     t.as_ptr(),
                     host_c.as_ptr(),
                     db_c.as_ptr(),
-                    std::ptr::null(),
                 );
                 assert!(!c.is_null());
                 assert!(lnr_run(c, Some(noop_recv), std::ptr::null_mut()));
@@ -2046,7 +2123,7 @@ mod tests {
         let handle_out = Arc::new(AtomicUsize::new(0));
         let called = Arc::new(AtomicBool::new(false));
 
-        let mut lis = Liner::new_sqlite("wrap_lis", "wrap_t", host, db, "");
+        let mut lis = Liner::new_sqlite("wrap_lis", "wrap_t", host, db);
         {
             let flag = status_dropped.clone();
             assert!(lis.set_status_callback(Some(Box::new(
@@ -2078,7 +2155,7 @@ mod tests {
         }
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(lis);
 
-        let mut snd = Liner::new_sqlite("wrap_snd", "wrap_snd_t", host, db, "");
+        let mut snd = Liner::new_sqlite("wrap_snd", "wrap_snd_t", host, db);
         assert!(snd.run(Box::new(|_: &str, _: &str, _: &[u8]| {})));
         assert!(snd.send_to("wrap_t", b"own-callback", false));
 

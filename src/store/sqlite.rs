@@ -2,19 +2,13 @@
 
 use crate::{message::Message, mempool::Mempool, print_error};
 
-use super::store::{DbError, DbResult, ReceiverSeedEntry, Store};
+use super::store::{DbError, DbResult, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const BUSY_MS: i32 = 5000;
-
-/// First `connection_key` on an **empty** SQLite file (isolated-DB pair model); not passed in `receivers_json`.
-pub(crate) const FIRST_ISOLATED_CONNECTION_KEY: i32 = 1;
-
-/// Wire `topic_key` (`topic_key` table column `k`) for every topic row seeded from `receivers_json`; not in JSON.
-pub(crate) const FIRST_ISOLATED_TOPIC_KEY: i32 = 1;
 
 fn map_sql<T>(r: rusqlite::Result<T>) -> DbResult<T> {
     r.map_err(|e| DbError::new(e.to_string()))
@@ -140,6 +134,12 @@ impl Sqlite {
                 addr TEXT NOT NULL,
                 client_name TEXT NOT NULL,
                 PRIMARY KEY (topic, addr)
+            );
+
+            CREATE TABLE IF NOT EXISTS peer_addr (
+                client_name TEXT NOT NULL,
+                addr TEXT NOT NULL,
+                PRIMARY KEY (client_name, addr)
             );
 
             CREATE TABLE IF NOT EXISTS sender_listener (
@@ -289,91 +289,6 @@ impl Sqlite {
         Ok(())
     }
 
-    /// Keep monotonic `seq` so the next [`next_connection_id`](Self::next_connection_id) does not
-    /// collide with manually inserted `connection_key` values (`conn_key_map`, `conn_sender`).
-    ///
-    /// **Do not** use `MAX(topic_key.k)` here: seeded wire topic keys are often **1** while
-    /// `connection_key` for the first channel must also be **1**; bumping `seq` from topic keys would
-    /// make the first `next_connection_id` return **2** and break the isolated pair contract.
-    fn sync_seq_after_seed(&mut self) -> DbResult<()> {
-        let max_ck: i32 = map_sql(
-            self.conn.query_row(
-                "SELECT COALESCE(MAX(connection_key), 0) FROM conn_key_map",
-                [],
-                |r| r.get(0),
-            ),
-        )?;
-        let max_sender_ck: i32 = map_sql(
-            self.conn.query_row(
-                "SELECT COALESCE(MAX(connection_key), 0) FROM conn_sender",
-                [],
-                |r| r.get(0),
-            ),
-        )?;
-        let cur: i32 = map_sql(
-            self.conn
-                .query_row("SELECT v FROM seq WHERE id = 1", [], |r| r.get(0)),
-        )?;
-        let m = cur.max(max_ck).max(max_sender_ck);
-        if m > cur {
-            map_sql(
-                self.conn
-                    .execute("UPDATE seq SET v = ?1 WHERE id = 1", params![m]),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn seed_receivers_sqlite(&mut self, entries: &[ReceiverSeedEntry]) -> DbResult<()> {
-        if entries.is_empty() {
-            return Ok(());
-        }
-        let tx = map_sql(self.conn.transaction())?;
-        for e in entries {
-            map_sql(tx.execute(
-                "INSERT OR REPLACE INTO topic_addr (topic, addr, client_name) VALUES (?1, ?2, ?3)",
-                params![&e.topic, &e.addr, &e.client_name],
-            ))?;
-            map_sql(tx.execute(
-                "INSERT OR REPLACE INTO topic_key (topic, k) VALUES (?1, ?2)",
-                params![&e.topic, FIRST_ISOLATED_TOPIC_KEY],
-            ))?;
-            // Isolated empty DBs: first wire `connection_key` is 1; `conn_sender` / `conn_key_map` only
-            // for peers (`topic` ≠ `source_topic`). Own `topic_key` is inserted after the loop.
-            if e.topic != self.source_topic {
-                let composite =
-                    connection_composite(&self.unique_name, &self.source_topic, &e.client_name);
-                map_sql(tx.execute(
-                    "INSERT OR REPLACE INTO conn_key_map (composite, connection_key, sender_name, source_topic) VALUES (?1, ?2, ?3, ?4)",
-                    params![composite, FIRST_ISOLATED_CONNECTION_KEY, self.unique_name, self.source_topic],
-                ))?;
-                map_sql(tx.execute(
-                    "INSERT OR REPLACE INTO conn_sender (connection_key, sender_topic) VALUES (?1, ?2)",
-                    params![FIRST_ISOLATED_CONNECTION_KEY, &e.topic],
-                ))?;
-            }
-        }
-        map_sql(tx.execute(
-            "INSERT OR IGNORE INTO topic_key (topic, k) VALUES (?1, ?2)",
-            params![&self.source_topic, FIRST_ISOLATED_TOPIC_KEY],
-        ))?;
-        map_sql(tx.commit())?;
-
-        let mut topic_key_last: HashMap<String, i32> = HashMap::new();
-        for e in entries {
-            topic_key_last.insert(e.topic.clone(), FIRST_ISOLATED_TOPIC_KEY);
-        }
-        topic_key_last.insert(self.source_topic.clone(), FIRST_ISOLATED_TOPIC_KEY);
-        let topics: HashSet<String> = topic_key_last.keys().cloned().collect();
-        for t in topics {
-            self.init_addresses_of_topic(&t)?;
-            if let Some(&k) = topic_key_last.get(&t) {
-                self.topic_key_cache.insert(t, k);
-            }
-        }
-        self.sync_seq_after_seed()?;
-        Ok(())
-    }
 }
 
 impl Store for Sqlite {
@@ -383,6 +298,14 @@ impl Store for Sqlite {
 
     fn set_source_localhost(&mut self, localhost: &str) {
         self.source_localhost = localhost.to_string();
+    }
+
+    fn unique_name(&self) -> &str {
+        &self.unique_name
+    }
+
+    fn source_localhost(&self) -> &str {
+        &self.source_localhost
     }
 
     fn regist_topic(&mut self, topic: &str) -> DbResult<()> {
@@ -668,6 +591,86 @@ impl Store for Sqlite {
         ))
     }
 
+    fn register_sender_hello(
+        &mut self,
+        sender_name: &str,
+        sender_topic: &str,
+        sender_addr: &str,
+    ) -> DbResult<i32> {
+        let composite = connection_composite(sender_name, sender_topic, &self.unique_name);
+        let bound = |conn: &Connection| -> DbResult<Option<i32>> {
+            map_sql(
+                conn.query_row(
+                    "SELECT connection_key FROM conn_key_map WHERE composite = ?1",
+                    params![composite],
+                    |r| r.get(0),
+                )
+                .optional(),
+            )
+        };
+        let key = match bound(&self.conn)? {
+            Some(k) => k,
+            None => {
+                // Fresh ids come from `seq`: a bound key is never issued twice.
+                let id = self.next_connection_id()?;
+                map_sql(self.conn.execute(
+                    "INSERT OR IGNORE INTO conn_key_map (composite, connection_key, sender_name, source_topic)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![composite, id, sender_name, sender_topic],
+                ))?;
+                bound(&self.conn)?.unwrap_or(id)
+            }
+        };
+        map_sql(self.conn.execute(
+            "INSERT OR REPLACE INTO conn_sender (connection_key, sender_topic) VALUES (?1, ?2)",
+            params![key, sender_topic],
+        ))?;
+        if !sender_addr.is_empty() {
+            self.publish_peer_addr(sender_topic, sender_addr, sender_name)?;
+        }
+        Ok(key)
+    }
+
+    fn publish_peer_addr(&mut self, topic: &str, addr: &str, client_name: &str) -> DbResult<()> {
+        map_sql(self.conn.execute(
+            "DELETE FROM topic_addr WHERE topic = ?1 AND client_name = ?2 AND addr != ?3",
+            params![topic, client_name, addr],
+        ))?;
+        map_sql(self.conn.execute(
+            "INSERT OR REPLACE INTO topic_addr (topic, addr, client_name) VALUES (?1, ?2, ?3)",
+            params![topic, addr, client_name],
+        ))?;
+        self.init_addresses_of_topic(topic)?;
+        Ok(())
+    }
+
+    fn save_peer_addr(&mut self, addr: &str) -> DbResult<bool> {
+        let saved = map_sql(self.conn.execute(
+            "INSERT OR IGNORE INTO peer_addr (client_name, addr) VALUES (?1, ?2)",
+            params![self.unique_name(), addr],
+        ))?;
+        Ok(saved > 0)
+    }
+
+    fn get_peer_addrs(&mut self) -> DbResult<Vec<String>> {
+        let mut stmt =
+            map_sql(self.conn.prepare("SELECT addr FROM peer_addr WHERE client_name = ?1 ORDER BY rowid"))?;
+        let rows = map_sql(stmt.query_map(params![self.unique_name()], |r| r.get::<_, String>(0)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(map_sql(row)?);
+        }
+        Ok(out)
+    }
+
+    fn remove_peer_addr(&mut self, addr: &str) -> DbResult<bool> {
+        let removed = map_sql(self.conn.execute(
+            "DELETE FROM peer_addr WHERE client_name = ?1 AND addr = ?2",
+            params![self.unique_name(), addr],
+        ))?;
+        Ok(removed > 0)
+    }
+
     fn get_topic_key(&mut self, topic: &str) -> DbResult<i32> {
         if let Some(k) = self.topic_key_cache.get(topic) {
             return Ok(*k);
@@ -864,69 +867,50 @@ impl Store for Sqlite {
         }
         Ok(out)
     }
-
-    fn seed_receivers(&mut self, entries: &[ReceiverSeedEntry]) -> DbResult<()> {
-        self.seed_receivers_sqlite(entries)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{ReceiverSeedEntry, Store};
 
     #[test]
-    fn sqlite_seed_receivers_empty_noop() {
-        let mut db = Sqlite::new("u", ":memory:").unwrap();
-        db.seed_receivers(&[]).unwrap();
-    }
-
-    #[test]
-    fn sqlite_seed_receivers_populates_catalog() {
+    fn sqlite_register_sender_hello_issues_a_fresh_key_per_channel() {
         let mut db = Sqlite::new("listener", ":memory:").unwrap();
-        db.set_source_topic("me");
-        db.set_source_localhost("127.0.0.1:9");
-        db.seed_receivers(&[ReceiverSeedEntry {
-            topic: "peer_t".into(),
-            addr: "127.0.0.1:4000".into(),
-            client_name: "peer_name".into(),
-        }])
-        .unwrap();
-        let addrs = db.get_addresses_of_topic(true, "peer_t").unwrap();
-        assert_eq!(addrs, vec!["127.0.0.1:4000"]);
-        assert_eq!(
-            db.get_listener_unique_name("peer_t", "127.0.0.1:4000")
-                .unwrap(),
-            "peer_name"
-        );
-        assert_eq!(
-            db.get_topic_key("peer_t").unwrap(),
-            FIRST_ISOLATED_TOPIC_KEY
-        );
-        assert_eq!(
-            db.get_sender_topic_by_connection_key(FIRST_ISOLATED_CONNECTION_KEY)
-                .unwrap(),
-            "peer_t"
-        );
+        let a = db.register_sender_hello("sender_a", "src_t", "").unwrap();
+        let b = db.register_sender_hello("sender_b", "src_t", "").unwrap();
+        assert_eq!((a, b), (1, 2));
+        // A bound channel keeps its key; a new sender with the same topic gets its own.
+        assert_eq!(db.register_sender_hello("sender_a", "src_t", "").unwrap(), a);
+        assert_eq!(db.register_sender_hello("sender_c", "src_t", "").unwrap(), 3);
+        assert_eq!(db.get_sender_topic_by_connection_key(a).unwrap(), "src_t");
     }
 
     #[test]
-    fn sqlite_seed_receivers_peer_row_only_seeds_conn_sender_and_source_topic_key() {
-        let mut db = Sqlite::new("me", ":memory:").unwrap();
-        db.set_source_topic("me");
-        db.set_source_localhost("127.0.0.1:1");
-        db.seed_receivers(&[ReceiverSeedEntry {
-            topic: "peer_t".into(),
-            addr: "127.0.0.1:2".into(),
-            client_name: "p".into(),
-        }])
-        .unwrap();
-        assert_eq!(
-            db.get_sender_topic_by_connection_key(FIRST_ISOLATED_CONNECTION_KEY)
-                .unwrap(),
-            "peer_t"
-        );
-        assert_eq!(db.get_topic_key("me").unwrap(), FIRST_ISOLATED_TOPIC_KEY);
+    fn sqlite_register_sender_hello_keeps_a_sender_allocated_key() {
+        // One store file for both clients: the sender allocated its channel key itself.
+        let path = std::env::temp_dir().join(format!("liner_hello_{}.sqlite", line!()));
+        let own = {
+            let mut sender = Sqlite::new("sender_a", path.to_str().unwrap()).unwrap();
+            sender.set_source_topic("src_t");
+            sender.get_connection_key_for_sender("listener").unwrap()
+        };
+        let mut listener = Sqlite::new("listener", path.to_str().unwrap()).unwrap();
+        assert_eq!(listener.register_sender_hello("sender_a", "src_t", "").unwrap(), own);
+        assert_eq!(listener.get_sender_topic_by_connection_key(own).unwrap(), "src_t");
+        // The listener's own channels never reuse the sender's key.
+        assert!(listener.get_connection_key_for_sender("other").unwrap() > own);
+        drop(listener);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sqlite_register_sender_hello_publishes_the_sender_address() {
+        let mut db = Sqlite::new("listener", ":memory:").unwrap();
+        db.register_sender_hello("sender_a", "src_t", "10.0.0.1:4000").unwrap();
+        assert_eq!(db.get_addresses_of_topic(true, "src_t").unwrap(), vec!["10.0.0.1:4000"]);
+        assert_eq!(db.get_listener_unique_name("src_t", "10.0.0.1:4000").unwrap(), "sender_a");
+        db.register_sender_hello("sender_b", "src_u", "").unwrap();
+        assert!(db.get_addresses_of_topic(true, "src_u").unwrap().is_empty());
     }
 
     #[test]
@@ -935,103 +919,6 @@ mod tests {
         assert_eq!(db.get_sender_topic_by_connection_key(42).unwrap(), "");
         db.conn.execute("DROP TABLE conn_sender", []).unwrap();
         assert!(db.get_sender_topic_by_connection_key(42).is_err());
-    }
-
-    #[test]
-    fn sqlite_seed_receivers_upsert_same_keys() {
-        let mut db = Sqlite::new("u", ":memory:").unwrap();
-        db.set_source_topic("s");
-        db.set_source_localhost("127.0.0.1:1");
-        db.seed_receivers(&[ReceiverSeedEntry {
-            topic: "t".into(),
-            addr: "127.0.0.1:2".into(),
-            client_name: "n1".into(),
-        }])
-        .unwrap();
-        db.seed_receivers(&[ReceiverSeedEntry {
-            topic: "t".into(),
-            addr: "127.0.0.1:2".into(),
-            client_name: "n2".into(),
-        }])
-        .unwrap();
-        assert_eq!(db.get_listener_unique_name("t", "127.0.0.1:2").unwrap(), "n2");
-        assert_eq!(db.get_topic_key("t").unwrap(), FIRST_ISOLATED_TOPIC_KEY);
-        let addrs = db.get_addresses_of_topic(true, "t").unwrap();
-        assert_eq!(addrs.len(), 1);
-    }
-
-    #[test]
-    fn sqlite_two_open_handles_same_file_both_resolve_seeded_conn_key() {
-        let path = std::env::temp_dir().join(format!(
-            "liner_sqlite_two_conn_{}.sqlite",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-        let ps = path.to_str().unwrap();
-        let entries = [ReceiverSeedEntry {
-            topic: "topic_client2".into(),
-            addr: "127.0.0.1:22782".into(),
-            client_name: "client2".into(),
-        }];
-        let mut a = Sqlite::new("client1", ps).unwrap();
-        a.set_source_topic("topic_client1");
-        a.set_source_localhost("127.0.0.1:22771");
-        a.seed_receivers(&entries).unwrap();
-
-        let mut b = Sqlite::new("client1", ps).unwrap();
-        b.set_source_topic("topic_client1");
-        b.set_source_localhost("127.0.0.1:22771");
-
-        assert_eq!(
-            Store::get_connection_key_for_sender(&mut a, "client2").unwrap(),
-            FIRST_ISOLATED_CONNECTION_KEY
-        );
-        assert_eq!(
-            Store::get_connection_key_for_sender(&mut b, "client2").unwrap(),
-            FIRST_ISOLATED_CONNECTION_KEY
-        );
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-    }
-
-    #[test]
-    fn sqlite_connection_key_stays_one_after_seed_clear_and_regist_like_bench() {
-        const A1: &str = "127.0.0.1:22771";
-        const A2: &str = "127.0.0.1:22782";
-        let mut db = Sqlite::new("client1", ":memory:").unwrap();
-        db.set_source_topic("topic_client1");
-        db.set_source_localhost(A1);
-        db.seed_receivers(&[ReceiverSeedEntry {
-            topic: "topic_client2".into(),
-            addr: A2.into(),
-            client_name: "client2".into(),
-        }])
-        .unwrap();
-        db.clear_stored_messages().unwrap();
-        db.clear_addresses_of_topic().unwrap();
-        db.regist_topic("topic_client1").unwrap();
-        assert_eq!(
-            db.get_connection_key_for_sender("client2").unwrap(),
-            FIRST_ISOLATED_CONNECTION_KEY
-        );
-    }
-
-    #[test]
-    fn sqlite_seed_updates_seq_for_new_topic_keys() {
-        let mut db = Sqlite::new("u", ":memory:").unwrap();
-        db.set_source_topic("x");
-        db.set_source_localhost("127.0.0.1:1");
-        db.seed_receivers(&[ReceiverSeedEntry {
-            topic: "seeded".into(),
-            addr: "127.0.0.1:2".into(),
-            client_name: "n".into(),
-        }])
-        .unwrap();
-        let nk = db.get_topic_key("other").unwrap();
-        assert!(nk > FIRST_ISOLATED_TOPIC_KEY, "expected new key above seeded, got {}", nk);
     }
 
     #[test]

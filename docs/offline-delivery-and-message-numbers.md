@@ -26,9 +26,19 @@ So for **at-least-once** traffic, data that never received listener acknowledgem
 
 ## How often the sender retries TCP
 
-Every **`CHECK_AVAILABLE_STREAM_TIMEOUT_MS`** (currently **10 000 ms**), the sender thread decides it should try **`append_streams`** again (unless it was triggered earlier by a **new address** flag). While an address remains unreachable, it stays on the internal retry list; each cycle attempts **`TcpStream::connect`** again.
+A closed connection is reconnected on the next turn of the sender thread (its address goes back to the connect queue together with a **new address** flag), so a listener that is already back is reached without waiting for a periodic round.
 
-So “try again about every 10 seconds” is accurate for **reconnection attempts**, modulo scheduling and the short wait/sleep logic in the same loop.
+An attempt that fails — the listener is still down, or it takes the hello and drops the connection — puts the address in a reconnect backoff. The pause before the next attempt starts at **`SENDER_RECONNECT_BACKOFF_MS`** (currently **100 ms**) and doubles after each further failure in a row: 100, 200, 400 ms, ... up to **`CHECK_AVAILABLE_STREAM_TIMEOUT_MS`** (currently **10 000 ms**). A connection counts as lasting only after it has lived **`CHECK_AVAILABLE_STREAM_TIMEOUT_MS`**: one that closes earlier is a failed attempt, even 150 ms after its hello-ack, so a peer that keeps dropping its connections is tried a few times in the first seconds and then once per periodic round. A connection that lasted starts the schedule over.
+
+How long a connection lived is counted up to the moment the sender notices that it is closed, and an idle connection is not polled: the closure is found by the next message written to it, or by the once-a-second check while it has unacknowledged messages. A peer or a middlebox between the nodes (NAT, proxy, load balancer) that closes idle connections sooner than in **`CHECK_AVAILABLE_STREAM_TIMEOUT_MS`**, with gaps in traffic longer than its idle timeout, therefore turns every connection into a failed attempt, and the pause stays at its maximum. Such a layout is not supported: the idle timeout on the network path between liner nodes has to be **10 000 ms** or more. The liner listener itself does not close idle connections.
+
+Independently of the backoff, every **`CHECK_AVAILABLE_STREAM_TIMEOUT_MS`** the sender thread runs **`append_streams`** once more over the whole retry list. While an address remains unreachable, it stays on that list; each attempt tries **`TcpStream::connect`** again.
+
+So “try again about every 10 seconds” holds only for an address that has stayed unreachable for a long time: the first attempts come within seconds, modulo scheduling and the short wait/sleep logic in the same loop.
+
+A listener whose connect failed leaves the client's topic cache while other listeners of the topic stay. It is still a listener: **`send_all`** keeps queueing its copy for the sender slot of that listener, and the copy goes out with the reconnect.
+
+
 
 ## How the listener avoids duplicate delivery (idempotency)
 
@@ -80,7 +90,7 @@ Together, **`number_mess`** plus the stored **last acknowledged number per `conn
 
 | Topic | Behavior |
 |-------|-----------|
-| Listener offline / TCP down (at-least-once) | Unacknowledged messages can be **saved in Redis/SQLite**; sender **retries TCP ~every 10 s**; on success, **loads queued messages** from the store and sends them. |
+| Listener offline / TCP down (at-least-once) | Unacknowledged messages can be **saved in Redis/SQLite**; sender **retries TCP with a growing pause: 100 ms, then doubling, up to 10 s**; on success, **loads queued messages** from the store and sends them. |
 | Best-effort sends | **No** guarantee of persistence across disconnects. |
 | Duplicate wire deliveries | **Suppressed** on the listener when `number_mess` is not greater than the last accepted value for that `connection_key` (across its TCPs). |
 | Listener accept index | Sticky **`connection_key → ix`** from the first frame header; never recycle `ix` across keys (mempool / ACK state). |

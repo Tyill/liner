@@ -79,6 +79,12 @@ struct ClientState {
     /// ThreadIds of active background workers (`stream_thread`, `receive_thread`, `wdelay_thread`).
     worker_threads: Vec<std::thread::ThreadId>,
     address_topic: HashMap<String, Vec<String>>,
+    /// Per topic: listeners dropped from `address_topic` by a failed connect while other
+    /// listeners of the topic stayed ([`apply_failed_routes`]). `send_all` still queues their
+    /// copy: a failed connect does not unsubscribe the peer.
+    lost_routes: HashMap<String, Vec<String>>,
+    /// Peers known by address only (isolated stores), greeted with a hello at `run()`.
+    bootstrap_addrs: Vec<String>,
     /// Topics this client has sent to, subscribed to, or explicitly refreshed (status filter).
     related_topics: HashSet<String>,
     subscriptions: HashMap<i32, String>,
@@ -132,6 +138,7 @@ impl Drop for StopFinishGuard<'_> {
         let mut state = self.client.lock_state();
         if self.clear_caches {
             state.address_topic.clear();
+            state.lost_routes.clear();
             state.last_send_index.clear();
             self.client
                 .db
@@ -214,6 +221,8 @@ fn client_fields(
                 stopping: false,
                 worker_threads: Vec::new(),
                 address_topic: HashMap::new(),
+                lost_routes: HashMap::new(),
+                bootstrap_addrs: Vec::new(),
                 related_topics: HashSet::new(),
                 subscriptions: HashMap::new(),
                 bound_listen_addr: None,
@@ -280,7 +289,6 @@ impl Client {
         topic: &str,
         localhost: &str,
         sqlite_path: &str,
-        receivers_json: &str,
     ) -> Option<Client> {
         if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || sqlite_path.is_empty() {
             print_error!("Client::new_sqlite: empty argument");
@@ -294,21 +302,6 @@ impl Client {
             let mut db = db.lock().ok()?;
             db.set_source_topic(topic);
             db.set_source_localhost(localhost);
-            let trimmed = receivers_json.trim();
-            if !trimmed.is_empty() {
-                match serde_json::from_str::<Vec<crate::store::ReceiverSeedEntry>>(trimmed) {
-                    Ok(entries) => {
-                        if let Err(err) = db.seed_receivers(&entries) {
-                            print_error!(&format!("seed_receivers: {}", err));
-                            return None;
-                        }
-                    }
-                    Err(err) => {
-                        print_error!(&format!("receivers_json parse error: {}", err));
-                        return None;
-                    }
-                }
-            }
         }
         Some(client_fields(
             unique_name.to_string(),
@@ -559,21 +552,64 @@ impl ClientRepr {
                 state.published_addr = None;
                 return client_fail!(state, ErrorCode::Store, &format!("{}", err));
             }
+            // The internal channel is subscribed before the listener starts: the listener takes
+            // its topic table from `subscriptions`, and that table is what a hello-ack lists.
+            // Subscribed after the start, it left a window in which a peer's hello was answered
+            // without the channel; the peer then refused our internal events until it said hello
+            // again, and missed subscribe and unsubscribe notices in between.
+            if !subscribe_inner(
+                INTERNAL_CHANNEL_TOPIC,
+                &self.source_topic,
+                &mut *db,
+                false,
+                &mut state.listener,
+                &mut state.subscriptions,
+            ) {
+                rollback_run_catalog(&mut *db, &self.source_topic, &registered_extra, &mut state.subscriptions);
+                state.published_addr = None;
+                return client_fail!(
+                    state,
+                    ErrorCode::Store,
+                    "failed to subscribe to internal channel",
+                );
+            }
             for topic in state.subscriptions.values() {
-                if topic.as_str() == INTERNAL_CHANNEL_TOPIC {
-                    continue;
-                }
                 if let Err(err) = db.regist_topic(topic) {
-                    let _ = db.unregist_topic(&self.source_topic);
-                    for prev in &registered_extra {
-                        let _ = db.unregist_topic(prev);
-                    }
+                    rollback_run_catalog(&mut *db, &self.source_topic, &registered_extra, &mut state.subscriptions);
                     state.published_addr = None;
                     return client_fail!(state, ErrorCode::Store, &format!("{}", err));
                 }
                 registered_extra.push(topic.clone());
             }
         }
+        // Peers configured with `add_peer_addr` (in any process) are kept in the store under
+        // this client's `unique_name`: nothing is known about them until they answer a hello.
+        // They are only registered here: hello goes to them on demand, when a send or a
+        // refresh finds no known address for a topic (`Client::greet_unknown_topic`).
+        // A failed read stops the start: without the list the client would run deaf to the
+        // peers it was configured with.
+        // The guard is dropped before the rollback: the branch below takes the lock again.
+        let saved = {
+            let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            db.get_peer_addrs()
+        };
+        let mut peers = match saved {
+            Ok(saved) => saved,
+            Err(err) => {
+                state.published_addr = None;
+                rollback_run_catalog(
+                    &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
+                    &self.source_topic,
+                    &registered_extra,
+                    &mut state.subscriptions,
+                );
+                return client_fail!(
+                    state,
+                    ErrorCode::Store,
+                    &format!("cannot read the saved peer addresses: {}", err),
+                );
+            }
+        };
         {
             let mut cb_guard = self.receive_cb.lock().unwrap_or_else(|e| e.into_inner());
             *cb_guard = (Some(receive_cb), udata);
@@ -590,11 +626,12 @@ impl ClientRepr {
             Ok(l) => l,
             Err(err) => {
                 state.published_addr = None;
-                let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = db.unregist_topic(&self.source_topic);
-                for prev in &registered_extra {
-                    let _ = db.unregist_topic(prev);
-                }
+                rollback_run_catalog(
+                    &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
+                    &self.source_topic,
+                    &registered_extra,
+                    &mut state.subscriptions,
+                );
                 return client_fail!(state, ErrorCode::Startup, &err);
             }
         };
@@ -611,44 +648,17 @@ impl ClientRepr {
         if let Some(sender) = state.sender.as_mut() {
             sender.load_prev_connects(&mut *self.db.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        state.is_run = true;
-        if !subscribe_inner(
-            INTERNAL_CHANNEL_TOPIC,
-            &self.source_topic,
-            &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
-            state.is_run,
-            &mut state.listener,
-            &mut state.subscriptions,
-        ) {
-            // Catalog was registered before listener start; `stop()` is a no-op
-            // when `is_run` is false, so roll back here (same as LNR_ERR_STARTUP).
-            rollback_run_catalog(
-                &self.db,
-                &self.source_topic,
-                true,
-                &mut state.listener,
-                &mut state.subscriptions,
-            );
-            state.is_run = false;
-            state.stopping = true;
-            *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            state.published_addr = None;
-            let listener = state.listener.take();
-            let sender = state.sender.take();
-            client_fail!(state, 
-                ErrorCode::Store,
-                "failed to subscribe to internal channel",
-            );
-            // Join threads outside ClientRepr.state — receive path also locks it.
-            drop(guard);
-            let _finish = StopFinishGuard {
-                client: self,
-                clear_caches: false,
-            };
-            drop(listener);
-            drop(sender);
-            return false;
+        for addr in state.bootstrap_addrs.drain(..) {
+            if !peers.iter().any(|p| *p == addr) {
+                peers.push(addr);
+            }
         }
+        if let Some(sender) = state.sender.as_mut() {
+            for addr in peers {
+                sender.add_pending_peer(&addr);
+            }
+        }
+        state.is_run = true;
         if let (Some(l), Some(s)) = (state.listener.as_ref(), state.sender.as_ref()) {
             *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((l.alive_flag(), s.alive_flag()));
@@ -679,38 +689,31 @@ impl ClientRepr {
                 client_ok!(state);
                 return true;
             }
-            // Drop extra catalog registrations (subscribe topics). Do not call
-            // `remove_listener_routes_for_topic` or emit "unsubscribed" here —
-            // crash/teardown must keep sender_listener so at-least-once offline
-            // delivery still works; only explicit `unsubscribe` clears those routes.
-            let extra: Vec<String> = state
-                .subscriptions
-                .values()
-                .filter(|t| t.as_str() != INTERNAL_CHANNEL_TOPIC)
-                .cloned()
-                .collect();
-            for topic in extra {
-                let _ = unsubscribe_inner(
-                    &topic,
-                    &self.source_topic,
-                    &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
-                    state.is_run,
-                    &mut state.listener,
-                    &mut state.subscriptions,
-                );
+            // Drop the catalog registrations: the subscribe topics, the source topic and the
+            // internal channel. Do not call `remove_listener_routes_for_topic` or emit
+            // "unsubscribed" here — crash/teardown must keep sender_listener so at-least-once
+            // offline delivery still works; only explicit `unsubscribe` clears those routes.
+            // The listener's topic table is left as it is until the listener is dropped:
+            // hellos are answered until then, and an ack that lists none of the topics makes
+            // the peer drop our routes with an error.
+            {
+                let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+                for topic in state.subscriptions.values() {
+                    if topic.as_str() != INTERNAL_CHANNEL_TOPIC {
+                        if let Err(err) = db.unregist_topic(topic) {
+                            print_error!(&format!("{}", err));
+                        }
+                    }
+                }
+                // Unregister before announcing disconnect so peers refresh a catalog without us.
+                if let Err(err) = db.unregist_topic(&self.source_topic) {
+                    print_error!(&format!("{}", err));
+                }
+                if let Err(err) = db.unregist_topic(INTERNAL_CHANNEL_TOPIC) {
+                    print_error!(&format!("{}", err));
+                }
             }
-            // Unregister before announcing disconnect so peers refresh a catalog without us.
-            if let Err(err) = self.db.lock().unwrap_or_else(|e| e.into_inner()).unregist_topic(&self.source_topic) {
-                print_error!(&format!("{}", err));
-            }
-            let _ = unsubscribe_inner(
-                INTERNAL_CHANNEL_TOPIC,
-                &self.source_topic,
-                &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
-                state.is_run,
-                &mut state.listener,
-                &mut state.subscriptions,
-            );
+            state.subscriptions.clear();
             if let Some(self_addr) = state.published_addr.as_deref() {
                 if let Some(addrs) = state.address_topic.get_mut(INTERNAL_CHANNEL_TOPIC) {
                     addrs.retain(|a| a != self_addr);
@@ -780,7 +783,12 @@ impl ClientRepr {
                 ),
             );
         }
-        apply_failed_routes(&mut state.address_topic, state.sender.as_mut());
+        // Greet on demand: a peer added by address may have come up since the previous call.
+        self.greet_unknown_topic(
+            state.address_topic.get(topic).is_some_and(|a| !a.is_empty()),
+            state.sender.as_mut(),
+        );
+        apply_failed_routes(&mut state.address_topic, &mut state.lost_routes, state.sender.as_mut());
         // Resolve routes first so round-robin can borrow the address without cloning.
         if state
             .address_topic
@@ -826,37 +834,114 @@ impl ClientRepr {
         };
         let addr = state.address_topic.get(topic).unwrap()[index].as_str();
         let sender = state.sender.as_mut().unwrap();
-        if sender.needs_store_for_send(addr, topic) {
-            let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
-            if !sender.ensure_send_route(&mut *db, addr, topic) {
+        macro_rules! dispatch_prepared {
+            ($addr:expr) => {
+                match state.sender.as_mut().unwrap().send_to($addr, topic, data, at_least_once_delivery) {
+                    EnqueueResult::Ok => {
+                        client_ok!(state);
+                        true
+                    }
+                    EnqueueResult::Busy => {
+                        let busy_addr = $addr.to_owned();
+                        let res = client_fail!(state, ErrorCode::Busy, "send queue full");
+                        drop(guard);
+                        self.status_emitter.emit_msg(
+                            LNR_SENDER_BUSY,
+                            topic,
+                            &busy_addr,
+                            StatusMsg::SendQueueFull,
+                            &[],
+                        );
+                        res
+                    }
+                    EnqueueResult::TooLarge => client_fail!(
+                        state,
+                        ErrorCode::InvalidArg,
+                        "encoded payload exceeds max_message_size"
+                    ),
+                    EnqueueResult::Fail => client_fail!(state, ErrorCode::Store, "send_to failed"),
+                }
+            };
+        }
+        if !sender.needs_store_for_send(addr, topic) {
+            return dispatch_prepared!(addr);
+        }
+        // Slow path: the route is not warmed, or the peer has not listed the topic in its
+        // hello-ack. Addresses are taken until one serves the topic; one that refused the topic
+        // or left the store catalog is dropped from the route cache.
+        let mut tried: HashSet<String> = HashSet::new();
+        let mut refused_by: Option<String> = None;
+        let mut unreachable: Option<String> = None;
+        let mut picked: Option<String> = None;
+        loop {
+            let Some(addr) = state
+                .address_topic
+                .get(topic)
+                .and_then(|addrs| addrs.iter().find(|a| !tried.contains(*a)))
+                .cloned()
+            else {
+                break;
+            };
+            tried.insert(addr.clone());
+            let sender = state.sender.as_mut().unwrap();
+            let check = if sender.needs_store_for_send(&addr, topic) {
+                ensure_peer_route(sender, &self.db, &mut state.address_topic, topic, &addr)
+            } else {
+                crate::sender::RouteCheck::Ready
+            };
+            if matches!(
+                check,
+                crate::sender::RouteCheck::Refused | crate::sender::RouteCheck::UnknownAddr
+            ) {
+                if let Some(addrs) = state.address_topic.get_mut(topic) {
+                    addrs.retain(|a| *a != addr);
+                    state.last_send_index.remove(topic);
+                }
+            }
+            match check {
+                crate::sender::RouteCheck::Ready => {
+                    picked = Some(addr);
+                    break;
+                }
+                crate::sender::RouteCheck::Refused => refused_by = Some(addr),
+                crate::sender::RouteCheck::UnknownAddr => {}
+                crate::sender::RouteCheck::Unreachable => {
+                    unreachable = Some(addr);
+                    break;
+                }
+                crate::sender::RouteCheck::Error => {
+                    return client_fail!(state, ErrorCode::Store, "ensure_send_route failed");
+                }
+            }
+        }
+        if let Some(addr) = unreachable {
+            return client_fail!(
+                state,
+                ErrorCode::NoAddr,
+                &format!("peer {} did not answer a hello for topic {}", addr, topic),
+            );
+        }
+        let Some(addr) = picked else {
+            if state.address_topic.get(topic).is_some_and(|a| !a.is_empty()) {
                 return client_fail!(state, ErrorCode::Store, "ensure_send_route failed");
             }
-        }
-        match sender.send_to(addr, topic, data, at_least_once_delivery) {
-            EnqueueResult::Ok => {
-                client_ok!(state);
-                true
-            }
-            EnqueueResult::Busy => {
-                let busy_addr = addr.to_owned();
-                let res = client_fail!(state, ErrorCode::Busy, "send queue full");
-                drop(guard);
-                self.status_emitter.emit_msg(
-                    LNR_SENDER_BUSY,
-                    topic,
-                    &busy_addr,
-                    StatusMsg::SendQueueFull,
-                    &[],
-                );
-                res
-            }
-            EnqueueResult::TooLarge => client_fail!(
-                state,
-                ErrorCode::InvalidArg,
-                "encoded payload exceeds max_message_size"
-            ),
-            EnqueueResult::Fail => client_fail!(state, ErrorCode::Store, "send_to failed"),
-        }
+            state.address_topic.remove(topic);
+            state.last_send_index.remove(topic);
+            return match refused_by {
+                Some(peer) => client_fail!(
+                    state,
+                    ErrorCode::NoAddr,
+                    &format!("not found addr for topic {}: peer {} does not accept it", topic, peer),
+                ),
+                None => client_fail!(
+                    state,
+                    ErrorCode::NoAddr,
+                    &format!("not found addr for topic {}", topic),
+                ),
+            };
+        };
+        let addr = addr.as_str();
+        dispatch_prepared!(addr)
     }
 
     pub fn send_all(&self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
@@ -889,7 +974,12 @@ impl ClientRepr {
                 ),
             );
         }
-        apply_failed_routes(&mut state.address_topic, state.sender.as_mut());
+        // Greet on demand: a peer added by address may have come up since the previous call.
+        self.greet_unknown_topic(
+            state.address_topic.get(topic).is_some_and(|a| !a.is_empty()),
+            state.sender.as_mut(),
+        );
+        apply_failed_routes(&mut state.address_topic, &mut state.lost_routes, state.sender.as_mut());
         // Populate cache without retaining a borrow across the sender loop.
         if !state
             .address_topic
@@ -922,36 +1012,81 @@ impl ClientRepr {
             );
         }
         mark_related_topic(&mut state.related_topics, topic);
-        // Disjoint field borrows: addresses from cache, mutable sender — no addr Vec clone.
-        let addrs = state.address_topic.get(topic).unwrap().as_slice();
-        let sender = state.sender.as_mut().unwrap();
-        let warm_ok = if addrs
-            .iter()
-            .any(|addr| sender.needs_store_for_send(addr, topic))
+        // Own list: addresses that refuse the topic or left the catalog are dropped from the cache.
+        let mut addrs: Vec<String> = state.address_topic.get(topic).map(|a| a.as_slice()).unwrap_or(&[]).to_vec();
+        // Listeners dropped from the cache by a failed connect are listeners of the topic still:
+        // their copy goes to the sender slot under its own `connection_key` and waits there for
+        // the reconnect (the peer's next hello-ack decides whether it takes the topic). Only a
+        // slot still bound to that address counts; an address back in the cache is not lost.
+        let mut lost_kept: Vec<String> = Vec::new();
         {
-            let mut flags = vec![true; addr_len];
-            let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
-            for (i, addr) in addrs.iter().enumerate() {
-                if sender.needs_store_for_send(addr, topic)
-                    && !sender.ensure_send_route(&mut *db, addr, topic)
-                {
-                    flags[i] = false;
+            let sender = state.sender.as_mut().unwrap();
+            if let Some(lost) = state.lost_routes.get_mut(topic) {
+                let mut kept = Vec::new();
+                for addr in lost.drain(..) {
+                    if !addrs.contains(&addr) {
+                        if sender.routes_address(&addr) {
+                            lost_kept.push(addr.clone());
+                            addrs.push(addr.clone());
+                        }
+                        kept.push(addr);
+                    }
                 }
+                *lost = kept;
             }
-            Some(flags)
-        } else {
-            None
+        }
+        let mut route_cache_changed = false;
+        // `None`: warm route, no check needed.
+        let checks: Vec<Option<crate::sender::RouteCheck>> = {
+            let sender = state.sender.as_mut().unwrap();
+            addrs
+                .iter()
+                .map(|addr| {
+                    if lost_kept.contains(addr) || !sender.needs_store_for_send(addr, topic) {
+                        return None;
+                    }
+                    let check = ensure_peer_route(sender, &self.db, &mut state.address_topic, topic, addr);
+                    if matches!(
+                        check,
+                        crate::sender::RouteCheck::Refused | crate::sender::RouteCheck::UnknownAddr
+                    ) {
+                        if let Some(list) = state.address_topic.get_mut(topic) {
+                            list.retain(|a| a != addr);
+                        }
+                        route_cache_changed = true;
+                    }
+                    Some(check)
+                })
+                .collect()
         };
+        if route_cache_changed {
+            state.last_send_index.remove(topic);
+        }
         let mut ok = true;
         let mut saw_busy = false;
         let mut busy_addrs: Vec<String> = Vec::new();
         let mut saw_too_large = false;
+        let mut enqueued = 0usize;
+        let mut unreachable = 0usize;
+        let mut unreachable_addrs: Vec<String> = Vec::new();
         for (i, addr) in addrs.iter().enumerate() {
-            if warm_ok.as_ref().is_some_and(|w| !w[i]) {
-                ok = false;
-                continue;
+            match checks[i] {
+                None | Some(crate::sender::RouteCheck::Ready) => {}
+                // The peer does not accept the topic (any more): not a delivery to it.
+                Some(crate::sender::RouteCheck::Refused | crate::sender::RouteCheck::UnknownAddr) => continue,
+                Some(crate::sender::RouteCheck::Unreachable) => {
+                    unreachable += 1;
+                    unreachable_addrs.push(addr.clone());
+                    ok = false;
+                    continue;
+                }
+                Some(crate::sender::RouteCheck::Error) => {
+                    ok = false;
+                    continue;
+                }
             }
-            match sender.send_to(addr, topic, data, at_least_once_delivery) {
+            enqueued += 1;
+            match state.sender.as_mut().unwrap().send_to(addr, topic, data, at_least_once_delivery) {
                 EnqueueResult::Ok => {}
                 EnqueueResult::Busy => {
                     ok = false;
@@ -967,11 +1102,23 @@ impl ClientRepr {
                 }
             }
         }
-        let res = if ok {
+        let res = if ok && enqueued == 0 {
+            client_fail!(
+                state,
+                ErrorCode::NoAddr,
+                &format!("no peer accepts topic {}", topic),
+            )
+        } else if ok {
             client_ok!(state);
             true
         } else if saw_busy {
             client_fail!(state, ErrorCode::Busy, "send queue full")
+        } else if enqueued == 0 && unreachable > 0 {
+            client_fail!(
+                state,
+                ErrorCode::NoAddr,
+                &format!("no peer of topic {} answered a hello", topic),
+            )
         } else if saw_too_large {
             client_fail!(
                 state,
@@ -982,6 +1129,16 @@ impl ClientRepr {
             client_fail!(state, ErrorCode::Store, "send_all failed for one or more peers")
         };
         drop(guard);
+        // A listener of the topic that got nothing is reported, like a full queue.
+        for addr in &unreachable_addrs {
+            self.status_emitter.emit_msg(
+                crate::LNR_SENDER_ROUTE_LOST,
+                topic,
+                addr,
+                StatusMsg::TcpConnectFailed,
+                &["hello not answered", addr],
+            );
+        }
         for addr in &busy_addrs {
             self.status_emitter.emit_msg(
                 LNR_SENDER_BUSY,
@@ -1118,6 +1275,11 @@ impl ClientRepr {
         if topic.is_empty() {
             return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
         }
+        // Greet on demand: topics of a peer added by address are learned from its hello-ack.
+        self.greet_unknown_topic(
+            state.address_topic.get(topic).is_some_and(|a| !a.is_empty()),
+            state.sender.as_mut(),
+        );
         match refresh_address_topic_cache(
             &mut state.address_topic,
             &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
@@ -1176,6 +1338,7 @@ impl ClientRepr {
             return client_fail!(state, ErrorCode::Store, &format!("{}", err));
         }
         state.address_topic.clear();
+        state.lost_routes.clear();
         state.last_send_index.clear();
         self.db
             .lock()
@@ -1186,6 +1349,121 @@ impl ClientRepr {
     }
 
     /// Topic directory from the store: `(addr, unique_name)` pairs (empty vec is success).
+    /// Peer known by address only (isolated stores): the first send to a topic nobody knows
+    /// greets it with a hello and opens routes to every topic it lists. Call before `run`; not needed on a shared
+    /// store, where the catalog already names the peer.
+    /// A topic with no known address: greet the peers that are known by address only and have
+    /// not answered yet. Their hello-ack gives their topics, which then resolve from the store
+    /// as usual. Called with the state lock held; takes the store only to apply the answers.
+    fn greet_unknown_topic(&self, topic_known: bool, sender: Option<&mut crate::sender::Sender>) {
+        let Some(sender) = sender else { return };
+        if topic_known || !sender.has_pending_peers() {
+            return;
+        }
+        let sender = sender;
+        let acks = sender.greet_pending_peers();
+        if acks.is_empty() {
+            return;
+        }
+        let mut db = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        sender.apply_peer_acks(&mut *db, acks);
+    }
+
+    pub fn add_peer_addr(&self, addr: &str) -> bool {
+        let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
+        let state = &mut *guard;
+        if is_stopping_worker {
+            return client_fail!(state,
+                ErrorCode::AlreadyRunning,
+                "you can't add_peer_addr from a worker callback while stopping",
+            );
+        }
+        if state.is_run {
+            return client_fail!(state,
+                ErrorCode::AlreadyRunning,
+                "you can't add_peer_addr because client already is running",
+            );
+        }
+        let peer = addr.trim();
+        if peer.is_empty() || peer.len() > crate::hello::HELLO_ADDR_LEN {
+            return client_fail!(state,
+                ErrorCode::InvalidArg,
+                "peer address must be 1..=64 bytes",
+            );
+        }
+        if let Err(err) = self.db.lock().unwrap_or_else(|e| e.into_inner()).save_peer_addr(peer) {
+            return client_fail!(
+                state,
+                ErrorCode::Store,
+                &format!("add_peer_addr: store failed: {}", err)
+            );
+        }
+        if !state.bootstrap_addrs.iter().any(|a| a == peer) {
+            state.bootstrap_addrs.push(peer.to_string());
+        }
+        true
+    }
+
+    /// Forget a peer address saved by [`Client::add_peer_addr`] for this client's `unique_name`.
+    /// Allowed before `run()` only (`LNR_ERR_ALREADY_RUNNING`); a store failure is `LNR_ERR_STORE`.
+    /// Returns whether the address was saved.
+    pub fn del_peer_addr(&self, addr: &str) -> bool {
+        let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
+        let state = &mut *guard;
+        if is_stopping_worker {
+            return client_fail!(
+                state,
+                ErrorCode::AlreadyRunning,
+                "you can't del_peer_addr from a worker callback while stopping"
+            );
+        }
+        if state.is_run {
+            return client_fail!(
+                state,
+                ErrorCode::AlreadyRunning,
+                "you can't del_peer_addr because client already is running"
+            );
+        }
+        let peer = addr.trim();
+        if peer.is_empty() || peer.len() > crate::hello::HELLO_ADDR_LEN {
+            return client_fail!(
+                state,
+                ErrorCode::InvalidArg,
+                "peer address must be 1..=64 bytes"
+            );
+        }
+        let removed = match self.db.lock().unwrap_or_else(|e| e.into_inner()).remove_peer_addr(peer) {
+            Ok(removed) => removed,
+            Err(err) => {
+                return client_fail!(
+                    state,
+                    ErrorCode::Store,
+                    &format!("del_peer_addr: store failed: {}", err)
+                )
+            }
+        };
+        state.bootstrap_addrs.retain(|a| a != peer);
+        client_ok!(state);
+        removed
+    }
+
+    /// Peer addresses saved for this client's `unique_name` by `add_peer_addr` in any process,
+    /// in a stable order. `None` with `LNR_ERR_STORE` when the store fails.
+    pub fn list_peer_addrs(&self) -> Option<Vec<String>> {
+        let mut guard = self.lock_state();
+        let state = &mut *guard;
+        match self.db.lock().unwrap_or_else(|e| e.into_inner()).get_peer_addrs() {
+            Ok(rows) => {
+                client_ok!(state);
+                Some(rows)
+            }
+            Err(err) => {
+                client_fail!(state, ErrorCode::Store, &format!("{}", err));
+                None
+            }
+        }
+    }
+
     pub fn list_addresses(&self, topic: &str) -> Option<Vec<(String, String)>> {
         let mut guard = self.lock_state();
         let state = &mut *guard;
@@ -1337,57 +1615,52 @@ impl ClientRepr {
     }
 }
 
-/// Unregister source topic and the internal channel after a failed `run`.
+/// Undo the catalog part of a failed `run()`: the source topic and the topics registered
+/// with it (the internal channel among them, see [`Client::run`]) leave the catalog, and
+/// `subscriptions` is left as it was before `run`.
 /// Must run while `source_localhost` on the store still matches the catalog row
 /// (before clearing [`ClientRepr::published_addr`] is fine — store keeps the addr).
 fn rollback_run_catalog(
-    db: &Arc<Mutex<dyn Store>>,
+    db: &mut dyn Store,
     source_topic: &str,
-    listener_up: bool,
-    listener: &mut Option<Listener>,
+    registered: &[String],
     subscriptions: &mut HashMap<i32, String>,
 ) {
-    let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
     let _ = db.unregist_topic(source_topic);
-    for topic in subscriptions.values() {
-        if topic.as_str() != INTERNAL_CHANNEL_TOPIC {
-            let _ = db.unregist_topic(topic);
-        }
+    for topic in registered {
+        let _ = db.unregist_topic(topic);
     }
-    let _ = unsubscribe_inner(
-        INTERNAL_CHANNEL_TOPIC,
-        source_topic,
-        &mut *db,
-        listener_up && listener.is_some(),
-        listener,
-        subscriptions,
-    );
+    subscriptions.retain(|_, topic| topic.as_str() != INTERNAL_CHANNEL_TOPIC);
 }
 
+// Thread-local on purpose: `run` subscribes the internal channel on the thread that calls it,
+// so the flag cannot reach a `run` of another test, with or without the run test lock.
 #[cfg(test)]
-static FORCE_INTERNAL_SUBSCRIBE_ERR: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static FORCE_INTERNAL_SUBSCRIBE_ERR: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 fn test_force_internal_subscribe_error_load() -> bool {
-    FORCE_INTERNAL_SUBSCRIBE_ERR.load(std::sync::atomic::Ordering::SeqCst)
+    FORCE_INTERNAL_SUBSCRIBE_ERR.with(|flag| flag.get())
 }
 
-/// Clears the inject flag on drop (hold [`tests::client_run_test_lock`] while using).
+/// Clears the inject flag on drop.
 #[cfg(test)]
 pub struct ForceInternalSubscribeErrorGuard;
 
 #[cfg(test)]
 impl Drop for ForceInternalSubscribeErrorGuard {
     fn drop(&mut self) {
-        FORCE_INTERNAL_SUBSCRIBE_ERR.store(false, std::sync::atomic::Ordering::SeqCst);
+        FORCE_INTERNAL_SUBSCRIBE_ERR.with(|flag| flag.set(false));
     }
 }
 
 /// Test-only: force internal-channel `subscribe_inner` to fail until the guard is dropped.
 #[cfg(test)]
 pub fn test_force_internal_subscribe_error() -> ForceInternalSubscribeErrorGuard {
-    FORCE_INTERNAL_SUBSCRIBE_ERR.store(true, std::sync::atomic::Ordering::SeqCst);
+    FORCE_INTERNAL_SUBSCRIBE_ERR.with(|flag| flag.set(true));
     ForceInternalSubscribeErrorGuard
 }
 
@@ -1512,7 +1785,7 @@ fn emit_internal_event(
                     continue;
                 }
             }
-            if !sender.ensure_send_route(&mut *db, &addr, INTERNAL_CHANNEL_TOPIC) {
+            if !sender.ensure_send_route(&mut *db, &addr, INTERNAL_CHANNEL_TOPIC).is_ready() {
                 continue;
             }
         }
@@ -1598,6 +1871,11 @@ fn apply_internal_channel_event(client: &ClientRepr, data: &[u8]) {
                 if let Some(sender) = state.sender.as_mut() {
                     sender.forget_routes_of_topic(topic);
                 }
+            } else if event == "subscribed" {
+                // A peer that subscribes again accepts the topic again: ask those that refused it.
+                if let Some(sender) = state.sender.as_mut() {
+                    sender.topic_subscribed(topic);
+                }
             } else if event == "client_connected" && !peer_addr.is_empty() {
                 if let Some(sender) = state.sender.as_mut() {
                     let mut db = client.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -1670,8 +1948,12 @@ enum RefreshResult {
     Store(String),
 }
 
+/// Drop the addresses whose connect just failed ([`Sender::drain_failed_addrs`]) from the
+/// topic cache. A listener that stays in the cache of a topic with other listeners is written
+/// to `lost_routes`: `send_all` keeps queueing its copy.
 fn apply_failed_routes(
     address_topic: &mut HashMap<String, Vec<String>>,
+    lost_routes: &mut HashMap<String, Vec<String>>,
     sender: Option<&mut Sender>,
 ) {
     let Some(sender) = sender else {
@@ -1684,8 +1966,24 @@ fn apply_failed_routes(
     let mut topics_to_refresh = Vec::new();
     for (topic, addrs) in address_topic.iter_mut() {
         let before = addrs.len();
-        addrs.retain(|a| !failed.contains(a));
+        let mut lost = Vec::new();
+        addrs.retain(|a| {
+            if failed.contains(a) {
+                lost.push(a.clone());
+                false
+            } else {
+                true
+            }
+        });
         if addrs.len() != before {
+            if !addrs.is_empty() {
+                let entry = lost_routes.entry(topic.clone()).or_default();
+                for addr in lost {
+                    if !entry.contains(&addr) {
+                        entry.push(addr);
+                    }
+                }
+            }
             topics_to_refresh.push(topic.clone());
         }
     }
@@ -1711,6 +2009,36 @@ fn get_address_topic(
         }
         Err(err) => Err(format!("{}", err)),
     }
+}
+
+/// [`Sender::ensure_send_route`] for one route. An address the store no longer knows under the
+/// topic means the route cache is stale (the peer re-registered under another address, which
+/// replaces its catalog rows): the topic's addresses are re-read into `address_topic` and the
+/// route is checked once more.
+fn ensure_peer_route(
+    sender: &mut Sender,
+    db: &Arc<Mutex<dyn Store>>,
+    address_topic: &mut HashMap<String, Vec<String>>,
+    topic: &str,
+    addr: &str,
+) -> crate::sender::RouteCheck {
+    let check = sender.ensure_send_route(&mut *db.lock().unwrap_or_else(|e| e.into_inner()), addr, topic);
+    if check != crate::sender::RouteCheck::UnknownAddr {
+        return check;
+    }
+    match refresh_address_topic_cache(
+        address_topic,
+        &mut *db.lock().unwrap_or_else(|e| e.into_inner()),
+        topic,
+    ) {
+        RefreshResult::Ok => {}
+        RefreshResult::NoAddr => return crate::sender::RouteCheck::UnknownAddr,
+        RefreshResult::Store(err) => {
+            print_error!(&format!("couldn't read the addresses of topic {}: {}", topic, err));
+            return crate::sender::RouteCheck::Error;
+        }
+    }
+    sender.ensure_send_route(&mut *db.lock().unwrap_or_else(|e| e.into_inner()), addr, topic)
 }
 
 enum ResolveAddrs<'a> {
@@ -1818,7 +2146,9 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
 
-    /// Serializes tests that start listener/sender threads against a shared Redis/Postgres.
+    /// Serializes tests that start listener/sender threads against a shared Redis/Postgres,
+    /// and keeps the process-wide panic and poll-error inject flags inside the test that set
+    /// them: a test that calls `run` on a client holds it for its whole body.
     static CLIENT_RUN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn client_run_test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -1881,7 +2211,7 @@ mod tests {
     #[test]
     fn run_maps_listener_startup_err_to_startup_code() {
         let _run_lock = client_run_test_lock();
-        let c = Client::new_sqlite("u_startup", "t_startup", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_startup", "t_startup", "127.0.0.1:0", ":memory:")
             .expect("sqlite client");
         let _force = crate::listener::test_force_listener_new_error();
         let ok = c.run(recv_noop, UData::null());
@@ -1908,7 +2238,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let topic = "t_int_sub_fail";
         let name = "u_int_sub_fail";
-        let c = Client::new_sqlite(name, topic, "127.0.0.1:0", &path, "")
+        let c = Client::new_sqlite(name, topic, "127.0.0.1:0", &path)
             .expect("sqlite client");
         {
             let _force = test_force_internal_subscribe_error();
@@ -1936,10 +2266,104 @@ mod tests {
         let _ = std::fs::remove_file(format!("{path}-shm"));
     }
 
+    /// The internal channel is in the listener's topic table from the first hello: it is
+    /// subscribed before the listener starts, so with both failures injected the start fails
+    /// on the channel. A failed start keeps the subscriptions made before `run`.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn run_subscribes_internal_channel_before_listener_start() {
+        let _run_lock = client_run_test_lock();
+        let path = format!(
+            "{}/liner_int_sub_first_{}_{}.sqlite",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let _ = std::fs::remove_file(&path);
+        let topic = "t_int_sub_first";
+        let name = "u_int_sub_first";
+        let other = "t_int_sub_other";
+        let c = Client::new_sqlite(name, topic, "127.0.0.1:0", &path)
+            .expect("sqlite client");
+        assert!(c.subscribe(other), "subscribe before run");
+        {
+            let _internal = test_force_internal_subscribe_error();
+            let _listener = crate::listener::test_force_listener_new_error();
+            assert!(!c.run(recv_noop, UData::null()));
+        }
+        assert_eq!(
+            c.last_error(),
+            ErrorCode::Store,
+            "the internal channel is subscribed before the listener starts"
+        );
+        assert!(c.published_addr().is_none());
+        for t in [topic, other] {
+            let rows = c.list_addresses(t).expect("list");
+            assert!(rows.is_empty(), "failed start left a catalog row for {t}: {rows:?}");
+        }
+        assert!(c.stop());
+        assert!(c.run(recv_noop, UData::null()), "start without the injections");
+        let rows = c.list_addresses(other).expect("list other after the start");
+        assert!(
+            rows.iter().any(|(_, n)| n == name),
+            "the subscription made before the failed start is kept, got {rows:?}"
+        );
+        assert!(c.stop());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
+    /// The inject flag is thread-local: it does not reach a `run` on another thread.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn internal_subscribe_injection_stays_on_its_thread() {
+        let _run_lock = client_run_test_lock();
+        let path = format!(
+            "{}/liner_int_sub_thread_{}_{}.sqlite",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let _ = std::fs::remove_file(&path);
+        let c = &Client::new_sqlite("u_int_sub_thread", "t_int_sub_thread", "127.0.0.1:0", &path)
+            .expect("sqlite client");
+        let _force = test_force_internal_subscribe_error();
+        std::thread::scope(|scope| {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let worker = scope.spawn(move || {
+                let started = c.run(recv_noop, UData::null());
+                let _ = held.recv_timeout(std::time::Duration::from_secs(10));
+                c.stop();
+                started
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !c.is_running() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let running = c.is_running();
+            let _ = release.send(());
+            let started = worker.join().expect("the worker thread panicked");
+            assert!(running, "the client of another thread never started");
+            assert!(started, "the injection reached a `run` on another thread");
+        });
+        drop(_force);
+        assert!(!c.is_running());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}-wal"));
+        let _ = std::fs::remove_file(format!("{path}-shm"));
+    }
+
     #[cfg(feature = "sqlite")]
     #[test]
     fn send_to_not_running_sets_last_error() {
-        let c = Client::new_sqlite("u_err", "t", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_err", "t", "127.0.0.1:0", ":memory:")
             .expect("sqlite client");
         assert!(!c.send_to("other", b"x", false));
         assert_eq!(c.last_error(), ErrorCode::NotRunning);
@@ -1952,7 +2376,7 @@ mod tests {
     fn send_rejects_empty_or_oversized_payload() {
         let _run_lock = client_run_test_lock();
         let _limits = crate::settings::test_limits_lock();
-        let c = Client::new_sqlite("u_max", "t_max", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_max", "t_max", "127.0.0.1:0", ":memory:")
             .expect("sqlite client");
         assert!(c.run(recv_noop, UData::null()));
         assert!(!c.send_to("other", b"", false));
@@ -1974,7 +2398,7 @@ mod tests {
     #[test]
     fn advertise_while_running_sets_already_running() {
         let _run_lock = client_run_test_lock();
-        let c = Client::new_sqlite("u_adv", "t_adv", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_adv", "t_adv", "127.0.0.1:0", ":memory:")
             .expect("sqlite client");
         assert!(c.run(recv_noop, UData::null()));
         assert!(!c.set_advertise_addr(Some("127.0.0.1:1")));
@@ -1986,7 +2410,7 @@ mod tests {
     #[test]
     fn run_idempotent_clears_last_error_to_ok() {
         let _run_lock = client_run_test_lock();
-        let c = Client::new_sqlite("u_idemp", "t_idemp", "127.0.0.1:0", ":memory:", "")
+        let c = Client::new_sqlite("u_idemp", "t_idemp", "127.0.0.1:0", ":memory:")
             .expect("sqlite client");
         assert!(c.run(recv_noop, UData::null()));
         let _ = c.send_to("missing", b"x", false);
@@ -2006,7 +2430,7 @@ mod tests {
             std::process::id()
         );
         let _ = std::fs::remove_file(&path);
-        let c = Client::new_sqlite("u_stop", "t_stop", "127.0.0.1:0", &path, "")
+        let c = Client::new_sqlite("u_stop", "t_stop", "127.0.0.1:0", &path)
             .expect("sqlite client");
         assert!(c.set_advertise_addr(Some("127.0.0.1:0")));
         assert!(c.run(recv_noop, UData::null()));
@@ -2040,7 +2464,7 @@ mod tests {
             std::process::id()
         );
         let _ = std::fs::remove_file(&path);
-        let c = Client::new_sqlite("u_adv2", "t_adv2", "0.0.0.0:0", &path, "")
+        let c = Client::new_sqlite("u_adv2", "t_adv2", "0.0.0.0:0", &path)
             .expect("sqlite client");
         assert!(c.set_advertise_addr(Some("127.0.0.1:0")));
         assert!(c.run(recv_noop, UData::null()));
@@ -2054,12 +2478,6 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}-wal"));
         let _ = std::fs::remove_file(format!("{path}-shm"));
-    }
-
-    #[cfg(feature = "sqlite")]
-    #[test]
-    fn new_sqlite_rejects_invalid_receivers_json() {
-        assert!(Client::new_sqlite("u", "t", "127.0.0.1:0", ":memory:", "not-json").is_none());
     }
 
     #[cfg(feature = "postgres")]
@@ -2132,7 +2550,177 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[test]
-    fn isolated_sqlite_two_clients_via_receivers_json_catalog_file() {
+    fn isolated_sqlite_peer_addr_opens_routes_from_hello_ack() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_peer_addr_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_a = dir.join("a.sqlite");
+        let db_b = dir.join("b.sqlite");
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let addr_a = format!("127.0.0.1:{}", free_port());
+        let addr_b = format!("127.0.0.1:{}", free_port());
+        let topic_a = "topic_a_peer_addr";
+
+        // A knows nothing about B; B knows A by address only.
+        let client_a = Client::new_sqlite(
+            "unique_a_peer_addr",
+            topic_a,
+            &addr_a,
+            db_a.to_str().unwrap(),
+        )
+        .expect("client_a");
+        let flag_a = Box::into_raw(Box::new(AtomicBool::new(false)));
+        assert!(client_a.run(
+            recv_ping_flag,
+            UData(flag_a as *mut libc::c_void),
+        ));
+
+        let client_b = Client::new_sqlite(
+            "unique_b_peer_addr",
+            "topic_b_peer_addr",
+            &addr_b,
+            db_b.to_str().unwrap(),
+        )
+        .expect("client_b");
+        assert!(!client_b.add_peer_addr(""), "empty peer address");
+        assert!(client_b.add_peer_addr(&addr_a));
+        assert!(client_b.add_peer_addr(&addr_a), "a repeated address is accepted");
+        let flag_b = Box::into_raw(Box::new(AtomicBool::new(false)));
+        assert!(client_b.run(
+            recv_ping_flag,
+            UData(flag_b as *mut libc::c_void),
+        ));
+        assert!(!client_b.add_peer_addr(&addr_a), "peer address after run");
+
+        let mut sent = false;
+        for _ in 0..400 {
+            // Isolated files: A's acks never reach B's store, so at-most-once only.
+            if client_b.send_to(topic_a, b"ping", false) {
+                sent = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(sent, "route to the peer address was not opened");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !unsafe { &*flag_a }.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ping over the peer address was not delivered"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(unsafe { Box::from_raw(flag_a) });
+
+        // Reverse: A learned B (name, address, topics) from B's hello.
+        let mut sent_back = false;
+        for _ in 0..400 {
+            if client_a.send_to("topic_b_peer_addr", b"ping", false) {
+                sent_back = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(sent_back, "reverse route from the peer's hello was not opened");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !unsafe { &*flag_b }.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reverse ping was not delivered"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(unsafe { Box::from_raw(flag_b) });
+        client_a.stop();
+        client_b.stop();
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    /// The sender starts while its peer is down. Nothing is known about the peer then; the
+    /// first send after the peer comes up greets it itself and goes through.
+    fn isolated_sqlite_peer_up_after_sender_run() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_iso_late_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_s = dir.join("s.sqlite");
+        let db_l = dir.join("l.sqlite");
+        let topic_l = "topic_iso_late";
+        let flag = Box::new(AtomicBool::new(false));
+        let raw_flag = Box::into_raw(flag);
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let addr_s = format!("127.0.0.1:{}", free_port());
+        let addr_l = format!("127.0.0.1:{}", free_port());
+
+        let sender = Client::new_sqlite("unique_s_late", "topic_iso_late_s", &addr_s, db_s.to_str().unwrap())
+            .expect("sender");
+        assert!(sender.add_peer_addr(&addr_l));
+        assert!(sender.run(recv_noop, UData::null()));
+        assert!(
+            !sender.send_to(topic_l, b"ping", false),
+            "the peer is down: its topics are unknown, nothing to send to"
+        );
+
+        let listener = Client::new_sqlite("unique_l_late", topic_l, &addr_l, db_l.to_str().unwrap())
+            .expect("listener");
+        assert!(listener.run(
+            recv_ping_flag,
+            UData(raw_flag as *mut libc::c_void),
+        ));
+
+        let mut sent = false;
+        for _ in 0..400 {
+            // Isolated DB paths: the listener's acks live in its own file; at_least_once is not used.
+            if sender.send_to(topic_l, b"ping", false) {
+                sent = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(sent, "send_to should greet the peer and succeed once it is up");
+
+        for _ in 0..500 {
+            if unsafe { (*raw_flag).load(Ordering::SeqCst) } {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            unsafe { (*raw_flag).load(Ordering::SeqCst) },
+            "the peer should receive"
+        );
+
+        drop(listener);
+        drop(sender);
+        unsafe {
+            drop(Box::from_raw(raw_flag));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn isolated_sqlite_two_clients_via_peer_addr() {
         let _run_lock = client_run_test_lock();
         let dir = std::env::temp_dir().join(format!(
             "liner_iso_{}_{}",
@@ -2142,16 +2730,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let db_a = dir.join("a.sqlite");
         let db_b = dir.join("b.sqlite");
-        let catalog_path = dir.join("catalog.json");
 
         let topic_a = "topic_iso_a";
         let flag = Box::new(AtomicBool::new(false));
         let raw_flag = Box::into_raw(flag);
 
-        // The listener closes a handshake whose connection_key it does not know, so each side
-        // must list the other in `receivers_json`. The catalog is read at construction, before
-        // the peer has a bound address: both addresses are picked up front, as a deployment
-        // configures them.
+        // Separate database files: each side knows only the other's address (`add_peer_addr`
+        // before `run`); names, topics and keys come from the hello-ack. Both addresses are
+        // picked up front, as a deployment configures them.
         let free_port = || {
             std::net::TcpListener::bind("127.0.0.1:0")
                 .unwrap()
@@ -2162,41 +2748,18 @@ mod tests {
         let addr_a = format!("127.0.0.1:{}", free_port());
         let addr_b = format!("127.0.0.1:{}", free_port());
 
-        let catalog_a = serde_json::json!([{
-            "topic": "topic_iso_b",
-            "addr": addr_b,
-            "client_name": "unique_b_iso",
-        }]);
-        let client_a = Client::new_sqlite(
-            "unique_a_iso",
-            topic_a,
-            &addr_a,
-            db_a.to_str().unwrap(),
-            &serde_json::to_string(&catalog_a).unwrap(),
-        )
-        .expect("client_a");
+        let client_a = Client::new_sqlite("unique_a_iso", topic_a, &addr_a, db_a.to_str().unwrap())
+            .expect("client_a");
+        assert!(client_a.add_peer_addr(&addr_b));
 
         assert!(client_a.run(
             recv_ping_flag,
             UData(raw_flag as *mut libc::c_void),
         ));
 
-        let catalog = serde_json::json!([{
-            "topic": topic_a,
-            "addr": addr_a,
-            "client_name": client_a.unique_name(),
-        }]);
-        std::fs::write(&catalog_path, serde_json::to_string(&catalog).unwrap()).unwrap();
-
-        let catalog = std::fs::read_to_string(&catalog_path).unwrap();
-        let client_b = Client::new_sqlite(
-            "unique_b_iso",
-            "topic_iso_b",
-            &addr_b,
-            db_b.to_str().unwrap(),
-            &catalog,
-        )
-        .expect("client_b");
+        let client_b = Client::new_sqlite("unique_b_iso", "topic_iso_b", &addr_b, db_b.to_str().unwrap())
+            .expect("client_b");
+        assert!(client_b.add_peer_addr(&addr_a));
         assert!(client_b.run(recv_noop, UData::null()));
 
         let mut sent = false;
@@ -2226,6 +2789,753 @@ mod tests {
         unsafe {
             drop(Box::from_raw(raw_flag));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer address added with `add_peer_addr` is kept in the store under the client's
+    /// `unique_name`: the next client with the same name and file greets it without a new
+    /// `add_peer_addr`, the list is readable and an address can be forgotten before `run()`.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn saved_peer_addr_survives_the_client_and_is_listed_and_deleted() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_iso_saved_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_a = dir.join("a.sqlite");
+        let db_b = dir.join("b.sqlite");
+        let topic_a = "topic_iso_saved_a";
+
+        let flag = Box::new(AtomicBool::new(false));
+        let raw_flag = Box::into_raw(flag);
+
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let addr_a = format!("127.0.0.1:{}", free_port());
+        let addr_b = format!("127.0.0.1:{}", free_port());
+        let name_b = "unique_b_saved";
+
+        let client_a = Client::new_sqlite("unique_a_saved", topic_a, &addr_a, db_a.to_str().unwrap())
+            .expect("client_a");
+        assert!(client_a.run(recv_ping_flag, UData(raw_flag as *mut libc::c_void)));
+
+        // The first process configures the peer once.
+        {
+            let client_b =
+                Client::new_sqlite(name_b, "topic_iso_saved_b", &addr_b, db_b.to_str().unwrap())
+                    .expect("client_b");
+            assert_eq!(client_b.list_peer_addrs(), Some(Vec::<String>::new()));
+            assert!(!client_b.del_peer_addr(""), "empty peer address");
+            assert!(client_b.add_peer_addr(&addr_a));
+            assert!(client_b.add_peer_addr(&addr_a), "a repeated address is accepted");
+            assert_eq!(client_b.list_peer_addrs(), Some(vec![addr_a.clone()]));
+            assert!(client_b.del_peer_addr(&addr_a));
+            assert!(!client_b.del_peer_addr(&addr_a), "it is not saved any more");
+            assert_eq!(client_b.list_peer_addrs(), Some(Vec::<String>::new()));
+            assert!(client_b.add_peer_addr(&addr_a));
+        }
+
+        // The next process: the same name and file, no `add_peer_addr`.
+        let client_b = Client::new_sqlite(name_b, "topic_iso_saved_b", &addr_b, db_b.to_str().unwrap())
+            .expect("client_b again");
+        assert_eq!(client_b.list_peer_addrs(), Some(vec![addr_a.clone()]));
+        assert!(client_b.run(recv_noop, UData::null()));
+        assert!(!client_b.del_peer_addr(&addr_a), "del_peer_addr after run");
+        assert_eq!(client_b.last_error(), ErrorCode::AlreadyRunning);
+        assert_eq!(client_b.list_peer_addrs(), Some(vec![addr_a.clone()]), "listed while running");
+
+        let mut sent = false;
+        for _ in 0..400 {
+            if client_b.send_to(topic_a, b"ping", false) {
+                sent = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(sent, "the saved peer is greeted on demand");
+        for _ in 0..500 {
+            if unsafe { (*raw_flag).load(Ordering::SeqCst) } {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(unsafe { (*raw_flag).load(Ordering::SeqCst) }, "peer A should receive");
+
+        // The list belongs to the client's `unique_name`, not to the file.
+        drop(client_b);
+        let client_c = Client::new_sqlite(
+            "unique_c_saved",
+            "topic_iso_saved_c",
+            &format!("127.0.0.1:{}", free_port()),
+            db_b.to_str().unwrap(),
+        )
+        .expect("client_c");
+        assert_eq!(client_c.list_peer_addrs(), Some(Vec::<String>::new()));
+
+        drop(client_c);
+        drop(client_a);
+        unsafe {
+            drop(Box::from_raw(raw_flag));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn isolated_sqlite_listener_restart_without_subscription_refuses_the_topic() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_iso_restart_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_s = dir.join("s.sqlite");
+        let db_l = dir.join("l.sqlite");
+        let topic_s = "topic_iso_rs_s";
+        let topic_l = "topic_iso_rs_l";
+        let t_a = "iso_rs_a";
+        let t_b = "iso_rs_b";
+        let delivered = Box::new(Mutex::new(Vec::<String>::new()));
+        let delivered_ptr = Box::into_raw(delivered);
+        let delivered = || unsafe { (*delivered_ptr).lock().unwrap().clone() };
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let addr_s = format!("127.0.0.1:{}", free_port());
+        let addr_l = format!("127.0.0.1:{}", free_port());
+
+        let listener = Client::new_sqlite("unique_l_rs", topic_l, &addr_l, db_l.to_str().unwrap())
+            .expect("listener");
+        assert!(listener.subscribe(t_a));
+        assert!(listener.subscribe(t_b));
+        assert!(listener.run(collect_msgs_cb, UData(delivered_ptr as *mut libc::c_void)));
+        let sender = Client::new_sqlite("unique_s_rs", topic_s, &addr_s, db_s.to_str().unwrap())
+            .expect("sender");
+        assert!(sender.add_peer_addr(&addr_l));
+        assert!(sender.run(recv_noop, UData::null()));
+        let send_until = |client: &Client, topic: &str, payload: &[u8]| {
+            (0..400).any(|_| {
+                if client.send_to(topic, payload, false) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                false
+            })
+        };
+        assert!(send_until(&sender, t_a, b"a1"));
+        assert!(send_until(&sender, t_b, b"b1"));
+        assert!(wait_for_cond(Duration::from_secs(5), || {
+            let got = delivered();
+            got.iter().any(|m| m == "a1") && got.iter().any(|m| m == "b1")
+        }));
+
+        // The listener restarts without `t_b`; the sender keeps running.
+        drop(listener);
+        let listener = Client::new_sqlite("unique_l_rs", topic_l, &addr_l, db_l.to_str().unwrap())
+            .expect("listener again");
+        assert!(listener.subscribe(t_a));
+        assert!(listener.run(collect_msgs_cb, UData(delivered_ptr as *mut libc::c_void)));
+
+        // At most once: a send that raced the old connection's close is lost with it, so the
+        // send is repeated until the reconnected route serves it.
+        let served = (0..400).any(|_| {
+            let _ = sender.send_to(t_a, b"a2", false);
+            if delivered().iter().any(|m| m == "a2") {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            false
+        });
+        assert!(served, "the topic kept by the listener is served again");
+
+        // A send that raced the reconnect may be accepted and then dropped by the writer; the
+        // route is refused for good once the new hello-ack is in.
+        let refused = (0..400).any(|_| {
+            if !sender.send_to(t_b, b"b2", false) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            false
+        });
+        assert!(refused, "send_to must refuse the topic the listener no longer lists");
+        assert_eq!(sender.last_error(), ErrorCode::NoAddr);
+        std::thread::sleep(Duration::from_millis(300));
+        let got = delivered();
+        assert!(!got.iter().any(|m| m == "b2"), "nothing may reach the peer under another topic: {:?}", got);
+
+        drop(sender);
+        drop(listener);
+        unsafe {
+            drop(Box::from_raw(delivered_ptr));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A listener of a topic shared with another one goes away. The reconnect that follows the
+    /// closed connection is refused, and the listener leaves the topic cache. `send_all` still
+    /// queues a copy for it under its own `connection_key`, and the listener gets it soon after
+    /// it is back: the attempts follow the growing pause, not the 10 s round.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn isolated_sqlite_send_all_keeps_the_listener_whose_reconnect_was_refused() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_send_all_lost_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_s = dir.join("s.sqlite");
+        let db_l1 = dir.join("l1.sqlite");
+        let db_l2 = dir.join("l2.sqlite");
+        let topic_s = "topic_sal_s";
+        let topic_l1 = "topic_sal_l1";
+        let topic_l2 = "topic_sal_l2";
+        let t = "sal_topic";
+        let got1 = Box::new(Mutex::new(Vec::<String>::new()));
+        let got2 = Box::new(Mutex::new(Vec::<String>::new()));
+        let got1_ptr = Box::into_raw(got1);
+        let got2_ptr = Box::into_raw(got2);
+        let got1 = || unsafe { (*got1_ptr).lock().unwrap().clone() };
+        let got2 = || unsafe { (*got2_ptr).lock().unwrap().clone() };
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let addr_s = format!("127.0.0.1:{}", free_port());
+        // Fixed ports: the first listener comes back under the address it left.
+        let addr_l1 = format!("127.0.0.1:{}", free_port());
+        let addr_l2 = format!("127.0.0.1:{}", free_port());
+        let start_l1 = || {
+            let l1 = Client::new_sqlite("unique_sal_l1", topic_l1, &addr_l1, db_l1.to_str().unwrap())
+                .expect("l1");
+            assert!(l1.subscribe(t));
+            assert!(l1.run(collect_msgs_cb, UData(got1_ptr as *mut libc::c_void)));
+            l1
+        };
+
+        let l2 = Client::new_sqlite("unique_sal_l2", topic_l2, &addr_l2, db_l2.to_str().unwrap())
+            .expect("l2");
+        assert!(l2.subscribe(t));
+        assert!(l2.run(collect_msgs_cb, UData(got2_ptr as *mut libc::c_void)));
+        let l1 = start_l1();
+        let sender = Client::new_sqlite("unique_sal_s", topic_s, &addr_s, db_s.to_str().unwrap())
+            .expect("sender");
+        assert!(sender.add_peer_addr(&addr_l1));
+        assert!(sender.add_peer_addr(&addr_l2));
+        assert!(sender.run(recv_noop, UData::null()));
+        assert!(sender.send_all(t, b"warm", true));
+        assert!(wait_for_cond(Duration::from_secs(5), || {
+            got1().iter().any(|m| m == "warm") && got2().iter().any(|m| m == "warm")
+        }));
+
+        // The write to the closed connection is what notices the restart; the reconnect that
+        // follows it finds no listener and drops l1 from the cache of the topic (l2 stays).
+        drop(l1);
+        assert!(sender.send_all(t, b"first", true));
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(sender.send_all(t, b"second", true));
+
+        let l1 = start_l1();
+        let restarted = std::time::Instant::now();
+        assert!(
+            wait_for_cond(Duration::from_secs(10), || {
+                let got = got1();
+                got.iter().any(|m| m == "first") && got.iter().any(|m| m == "second")
+            }),
+            "both copies reach the restarted listener, got {:?}",
+            got1()
+        );
+        assert!(
+            restarted.elapsed() < Duration::from_secs(6),
+            "delivered by the backoff retries, not by the 10 s round: took {:?}",
+            restarted.elapsed()
+        );
+        assert!(wait_for_cond(Duration::from_secs(5), || {
+            let got = got2();
+            got.iter().any(|m| m == "first") && got.iter().any(|m| m == "second")
+        }));
+
+        drop(sender);
+        drop(l1);
+        drop(l2);
+        unsafe {
+            drop(Box::from_raw(got1_ptr));
+            drop(Box::from_raw(got2_ptr));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer that answers the hello and drops the connection a little later — later than the
+    /// first pause, so that each of its connections used to start the schedule over — is
+    /// reconnected by the growing pause: a few times in the first seconds, then once per
+    /// periodic round; not several times a second for as long as it goes on.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sender_backs_off_from_a_peer_that_drops_its_connection_shortly_after_hello() {
+        use std::io::{Read, Write};
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_flap_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_s = dir.join("s.sqlite");
+        let addr_s = format!(
+            "127.0.0.1:{}",
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        );
+        // The peer: a hello-ack with `t_flap`, then the socket is closed after a short life.
+        const LIFE: Duration = Duration::from_millis(150);
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap().to_string();
+        let accepted = Arc::new(Mutex::new(Vec::<std::time::Instant>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let peer_thread = {
+            let (stop, accepted, peer_addr) = (stop.clone(), accepted.clone(), peer_addr.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let Ok((mut tcp, _)) = peer.accept() else {
+                        continue;
+                    };
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    accepted
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(std::time::Instant::now());
+                    tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                    let mut hello = vec![0u8; crate::hello::HELLO_FRAME_LEN];
+                    if tcp.read_exact(&mut hello).is_err() {
+                        continue;
+                    }
+                    let mut ack = crate::hello::HelloAck::ok(7, "peer", &peer_addr).unwrap();
+                    assert!(ack.push_topic(70, "t_flap"));
+                    let mut wire = Vec::new();
+                    ack.encode(&mut wire);
+                    if tcp.write_all(&wire).is_err() {
+                        continue;
+                    }
+                    std::thread::sleep(LIFE);
+                    drop(tcp);
+                }
+            })
+        };
+        let sender = Client::new_sqlite("unique_flap_s", "topic_flap_s", &addr_s, db_s.to_str().unwrap())
+            .expect("sender");
+        assert!(sender.add_peer_addr(&peer_addr));
+        assert!(sender.run(recv_noop, UData::null()));
+        // An at-least-once message that waits for its ack: it is what makes the sender notice
+        // the closed connection and reconnect, again after every reconnect.
+        let taken = (0..40).any(|_| {
+            if sender.send_to("t_flap", b"alo", true) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+            false
+        });
+        assert!(taken, "the peer takes the route");
+        let t0 = accepted.lock().unwrap_or_else(|e| e.into_inner())[0];
+        const WINDOW: Duration = Duration::from_secs(3);
+        // Traffic while the peer flaps: a close is noticed by the next write (an idle connection
+        // is looked at once a second only), so every close of the peer is handled at once.
+        while std::time::Instant::now() < t0 + WINDOW {
+            let _ = sender.send_to("t_flap", b"m", false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let times: Vec<std::time::Instant> = {
+            let times = accepted.lock().unwrap_or_else(|e| e.into_inner());
+            times
+                .iter()
+                .copied()
+                .take_while(|t| *t - t0 < WINDOW)
+                .collect()
+        };
+
+        // The first entry is the hello on demand; the connection of the stream follows it (the
+        // peer serves one connection at a time). Then the closes of the peer, 150 ms apart, get
+        // 100, 200, 400 ms, ... between the close and the reconnect: about 0.4, 0.75, 1.3, 2.1 s
+        // on this peer, the next one behind the window. Without the pause across these
+        // connections: every 150 ms, about 18.
+        assert!(
+            times.len() <= 7,
+            "{} connections in {:?}, at {:?} from the first one",
+            times.len(),
+            WINDOW,
+            times.iter().map(|t| (*t - t0).as_millis()).collect::<Vec<_>>()
+        );
+        let first = Duration::from_millis(crate::settings::SENDER_RECONNECT_BACKOFF_MS);
+        for (i, gap) in times.windows(2).map(|w| w[1] - w[0]).skip(1).take(5).enumerate() {
+            let pause = first * (1u32 << i).min(16);
+            assert!(
+                gap >= LIFE + pause,
+                "connection {} came {:?} after the one before: its life {:?} and pause {:?}",
+                i + 3,
+                gap,
+                LIFE,
+                pause
+            );
+        }
+
+        drop(sender);
+        stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(&peer_addr);
+        peer_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Messages taken while the peer is away reach its new session only under the topics it
+    /// lists now: the others are dropped with one status each, under the topic of the message,
+    /// and nothing of them stays in the queue.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn messages_taken_while_the_peer_is_away_are_dropped_under_their_own_topic() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_iso_drop_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_s = dir.join("s.sqlite");
+        let db_l = dir.join("l.sqlite");
+        let topic_s = "topic_iso_drop_s";
+        let topic_l = "topic_iso_drop_l";
+        let t_a = "iso_drop_a";
+        let t_b = "iso_drop_b";
+        let delivered = Box::new(Mutex::new(Vec::<String>::new()));
+        let delivered_ptr = Box::into_raw(delivered);
+        let delivered = || unsafe { (*delivered_ptr).lock().unwrap().clone() };
+        let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
+        let statuses_ptr = Box::into_raw(statuses);
+        let statuses = || unsafe { (*statuses_ptr).lock().unwrap().clone() };
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let addr_s = format!("127.0.0.1:{}", free_port());
+        let addr_l = format!("127.0.0.1:{}", free_port());
+
+        let listener = Client::new_sqlite("unique_l_drop", topic_l, &addr_l, db_l.to_str().unwrap())
+            .expect("listener");
+        assert!(listener.subscribe(t_a));
+        assert!(listener.subscribe(t_b));
+        assert!(listener.run(collect_msgs_cb, UData(delivered_ptr as *mut libc::c_void)));
+        let sender = Client::new_sqlite("unique_s_drop", topic_s, &addr_s, db_s.to_str().unwrap())
+            .expect("sender");
+        assert!(sender.add_peer_addr(&addr_l));
+        sender.set_status_cb(Some(collect_status_cb), UData(statuses_ptr as *mut libc::c_void));
+        assert!(sender.run(recv_noop, UData::null()));
+        let send_until = |client: &Client, topic: &str, payload: &[u8]| {
+            (0..400).any(|_| {
+                if client.send_to(topic, payload, false) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                false
+            })
+        };
+        assert!(send_until(&sender, t_a, b"a1"));
+        assert!(send_until(&sender, t_b, b"b1"));
+        assert!(wait_for_cond(Duration::from_secs(5), || {
+            let got = delivered();
+            got.iter().any(|m| m == "a1") && got.iter().any(|m| m == "b1")
+        }));
+
+        // The listener is gone from its address. An idle connection is not polled: the sender
+        // notices the loss on its next write, closes the stream and fails to reconnect. Until a
+        // hello-ack decides, the route takes messages again.
+        drop(listener);
+        let route_lost =
+            || statuses().iter().filter(|s| s.0 == crate::status::LNR_SENDER_ROUTE_LOST).count();
+        let before = route_lost();
+        assert!(send_until(&sender, t_b, b"probe"), "the dead stream still takes a message");
+        assert!(
+            wait_for_cond(Duration::from_secs(5), || route_lost() > before),
+            "the closed connection is reported: {:?}",
+            statuses()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        const QUEUED: usize = 20;
+        for i in 0..QUEUED {
+            assert!(
+                sender.send_to(t_b, format!("drop{}", i).as_bytes(), false),
+                "taken while the peer is away"
+            );
+        }
+        assert!(
+            sender.send_to(t_b, b"drop_once", true),
+            "an at-least-once message is taken as well"
+        );
+
+        // The listener is back without `t_b`: every queued message is dropped under its own topic.
+        let listener = Client::new_sqlite("unique_l_drop", topic_l, &addr_l, db_l.to_str().unwrap())
+            .expect("listener again");
+        assert!(listener.subscribe(t_a));
+        assert!(listener.run(collect_msgs_cb, UData(delivered_ptr as *mut libc::c_void)));
+        let drops = || -> Vec<(String, String)> {
+            statuses()
+                .into_iter()
+                .filter(|s| s.0 == crate::status::LNR_SENDER_SEND_ERROR)
+                .map(|s| (s.1.clone(), s.2.clone()))
+                .collect()
+        };
+        assert!(
+            wait_for_cond(Duration::from_secs(15), || drops().len() >= QUEUED + 1),
+            "one status per dropped message: {:?}",
+            statuses()
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let taken = drops();
+        assert_eq!(taken.len(), QUEUED + 1, "{:?}", taken);
+        assert!(
+            taken.iter().all(|(topic, _)| topic == t_b),
+            "every status is under the topic of its message: {:?}",
+            taken
+        );
+        // A status names its message by number: the queued messages form one unbroken run.
+        let mut numbers: Vec<u64> = taken
+            .iter()
+            .map(|(_, msg)| {
+                msg.strip_prefix("message #")
+                    .and_then(|rest| rest.split(' ').next())
+                    .and_then(|n| n.parse().ok())
+                    .unwrap_or_else(|| panic!("unexpected status text: {:?}", msg))
+            })
+            .collect();
+        numbers.sort_unstable();
+        assert_eq!(
+            numbers.iter().collect::<std::collections::HashSet<_>>().len(),
+            QUEUED + 1,
+            "one status per message: {:?}",
+            taken
+        );
+        assert!(
+            numbers.windows(2).all(|w| w[1] == w[0] + 1),
+            "the queued messages in a row: {:?}",
+            numbers
+        );
+        assert!(
+            !delivered().iter().any(|m| m.starts_with("drop")),
+            "nothing reaches the peer: {:?}",
+            delivered()
+        );
+
+        // `t_b` is accepted again: a new message goes through, the dropped ones are not resent.
+        assert!(listener.subscribe(t_b));
+        assert!(send_until(&sender, t_b, b"after"));
+        assert!(wait_for_cond(Duration::from_secs(5), || delivered().iter().any(|m| m == "after")));
+        std::thread::sleep(Duration::from_millis(300));
+        let got = delivered();
+        assert!(
+            !got.iter().any(|m| m.starts_with("drop")),
+            "the queue kept nothing of the dropped messages: {:?}",
+            got
+        );
+        assert_eq!(drops().len(), taken.len(), "no message is dropped twice");
+
+        drop(sender);
+        drop(listener);
+        unsafe {
+            drop(Box::from_raw(delivered_ptr));
+            drop(Box::from_raw(statuses_ptr));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `run()` does not start while the saved peer addresses cannot be read: the client would
+    /// run without the peers it was configured with. The catalog entry is released, and the
+    /// same client starts once the store is repaired.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn run_does_not_start_while_saved_peer_addresses_cannot_be_read() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_run_peers_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("c.sqlite");
+        let topic = "topic_run_peers";
+        let client = Client::new_sqlite("unique_run_peers", topic, "127.0.0.1:0", db.to_str().unwrap())
+            .expect("client");
+        assert!(client.add_peer_addr("127.0.0.1:1"));
+        // A neighbour on the same file sees the catalog of the client under test.
+        let probe = Client::new_sqlite("unique_run_probe", "topic_run_probe", "127.0.0.1:0", db.to_str().unwrap())
+            .expect("probe");
+        assert!(probe.run(recv_noop, UData::null()));
+        assert!(!probe.refresh_address_topic(topic), "not registered before `run`");
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch("DROP TABLE peer_addr").unwrap();
+        drop(conn);
+        assert!(!client.run(recv_noop, UData::null()));
+        assert_eq!(client.last_error(), ErrorCode::Store);
+        assert!(
+            client.last_error_message().contains("saved peer addresses"),
+            "{}",
+            client.last_error_message()
+        );
+        assert!(!client.is_running());
+        assert_eq!(client.published_addr(), None);
+        assert!(
+            !probe.refresh_address_topic(topic),
+            "a start that did not happen leaves the client out of the catalog"
+        );
+
+        // The store is repaired: the same client starts.
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE peer_addr (client_name TEXT NOT NULL, addr TEXT NOT NULL, \
+             PRIMARY KEY (client_name, addr))",
+        )
+        .unwrap();
+        drop(conn);
+        assert!(client.add_peer_addr("127.0.0.1:1"));
+        assert!(client.run(recv_noop, UData::null()), "{}", client.last_error_message());
+        assert!(client.is_running());
+        assert!(client.published_addr().is_some());
+        assert!(probe.refresh_address_topic(topic), "registered once running");
+
+        drop(client);
+        drop(probe);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// More topics than the old fixed hello-ack could carry, and one subscribed after the
+    /// sender first learned the peer: a sender that starts later routes to all of them.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn isolated_sqlite_sender_sees_topic_subscribed_after_its_first_hello() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_iso_fly_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_s = dir.join("s.sqlite");
+        let db_l = dir.join("l.sqlite");
+        let topic_s = "topic_iso_fly_s";
+        let topic_l = "topic_iso_fly_l";
+        let topics: Vec<String> = (0..20).map(|i| format!("iso_fly_{}", i)).collect();
+        let delivered = Box::new(Mutex::new(Vec::<String>::new()));
+        let delivered_ptr = Box::into_raw(delivered);
+        let delivered = || unsafe { (*delivered_ptr).lock().unwrap().clone() };
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
+        let addr_s = format!("127.0.0.1:{}", free_port());
+        let addr_l = format!("127.0.0.1:{}", free_port());
+
+        let listener = Client::new_sqlite("unique_l_fly", topic_l, &addr_l, db_l.to_str().unwrap())
+            .expect("listener");
+        for topic in &topics[..19] {
+            assert!(listener.subscribe(topic));
+        }
+        assert!(listener.run(collect_msgs_cb, UData(delivered_ptr as *mut libc::c_void)));
+        // `t19` is subscribed on the fly, after the peer is up.
+        assert!(listener.subscribe(&topics[19]));
+
+        let sender = Client::new_sqlite("unique_s_fly", topic_s, &addr_s, db_s.to_str().unwrap())
+            .expect("sender");
+        assert!(sender.add_peer_addr(&addr_l));
+        assert!(sender.run(recv_noop, UData::null()));
+        for (i, topic) in topics.iter().enumerate() {
+            let sent = (0..400).any(|_| {
+                if sender.send_to(topic, format!("m{}", i).as_bytes(), false) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                false
+            });
+            assert!(sent, "topic {} must be routable", topic);
+        }
+        let expected = topics.len();
+        assert!(
+            wait_for_cond(Duration::from_secs(10), || delivered().len() >= expected),
+            "expected {} messages, got {:?}",
+            expected,
+            delivered()
+        );
+        for i in 0..expected {
+            assert!(delivered().iter().any(|m| *m == format!("m{}", i)), "m{} is missing", i);
+        }
+
+        drop(sender);
+        drop(listener);
+        unsafe {
+            drop(Box::from_raw(delivered_ptr));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A peer that takes the connection but never answers costs its hello timeouts once;
+    /// the next ask for an unknown topic does not wait for them again.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn hello_to_a_peer_that_never_answers_is_throttled() {
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_iso_slow_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_s = dir.join("s.sqlite");
+        // Accepted by the backlog, never read: no hello-ack.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr_s = {
+            let bound = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("127.0.0.1:{}", bound.local_addr().unwrap().port())
+        };
+        let sender = Client::new_sqlite("unique_s_slow", "topic_slow_s", &addr_s, db_s.to_str().unwrap())
+            .expect("sender");
+        assert!(sender.add_peer_addr(&silent.local_addr().unwrap().to_string()));
+        assert!(sender.run(recv_noop, UData::null()));
+
+        let started = std::time::Instant::now();
+        assert!(!sender.send_to("topic_nobody_lists", b"x", false));
+        let first = started.elapsed();
+        let started = std::time::Instant::now();
+        assert!(!sender.send_to("topic_nobody_lists", b"x", false));
+        let second = started.elapsed();
+        assert_eq!(sender.last_error(), ErrorCode::NoAddr);
+        assert!(first >= Duration::from_millis(500), "the first ask waits the hello timeouts: {:?}", first);
+        assert!(second < Duration::from_millis(500), "the second ask does not: {:?}", second);
+
+        drop(sender);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2267,7 +3577,6 @@ mod tests {
             &format!("topic_l_{}", std::process::id()),
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("listener");
         assert!(listener.run(recv_noop, UData::null()));
@@ -2278,7 +3587,6 @@ mod tests {
             &format!("topic_s_{}", std::process::id()),
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("sender");
         assert!(sender.run(recv_noop, UData::null()));
@@ -2323,13 +3631,12 @@ mod tests {
             &format!("topic_l_off_{pid}"),
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("listener");
         assert!(listener.run(recv_noop, UData::null()));
         assert!(listener.subscribe(&sub_topic));
 
-        let sender = Client::new_sqlite(&sender_name, &sender_topic, "127.0.0.1:0", db, "")
+        let sender = Client::new_sqlite(&sender_name, &sender_topic, "127.0.0.1:0", db)
             .expect("sender");
         assert!(sender.run(recv_noop, UData::null()));
         assert!(sender.refresh_address_topic(&sub_topic));
@@ -2375,7 +3682,7 @@ mod tests {
         let flag = Box::new(AtomicBool::new(false));
         let raw_flag = Box::into_raw(flag);
 
-        let listener = Client::new_sqlite(&name_l, &listener_topic, "127.0.0.1:0", db, "")
+        let listener = Client::new_sqlite(&name_l, &listener_topic, "127.0.0.1:0", db)
             .expect("listener");
         assert!(listener.run(
             recv_ping_flag,
@@ -2387,7 +3694,6 @@ mod tests {
             &sender_topic,
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("sender");
         assert!(sender.run(recv_noop, UData::null()));
@@ -2409,7 +3715,7 @@ mod tests {
             (*raw_flag).store(false, Ordering::SeqCst);
         }
 
-        let listener = Client::new_sqlite(&name_l, &listener_topic, "127.0.0.1:0", db, "")
+        let listener = Client::new_sqlite(&name_l, &listener_topic, "127.0.0.1:0", db)
             .expect("listener restart");
         assert!(listener.run(
             recv_ping_flag,
@@ -2455,7 +3761,6 @@ mod tests {
             &topic,
             "127.0.0.1:0",
             ":memory:",
-            "",
         )
         .expect("client");
         assert!(client.run(recv_noop, UData::null()));
@@ -2475,7 +3780,6 @@ mod tests {
             &topic,
             "127.0.0.1:0",
             ":memory:",
-            "",
         )
         .expect("client");
         assert!(client.run(recv_noop, UData::null()));
@@ -2746,7 +4050,6 @@ mod tests {
             &topic,
             "127.0.0.1:0",
             ":memory:",
-            "",
         )
         .expect("client");
         let capture = Box::new(StatusCapture {
@@ -2784,7 +4087,6 @@ mod tests {
             &topic,
             "127.0.0.1:0",
             ":memory:",
-            "",
         )
         .expect("client");
         let capture = Box::new(StatusCapture {
@@ -2838,7 +4140,6 @@ mod tests {
             &listener_topic,
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("listener");
         assert!(listener.run(recv_noop, UData::null()));
@@ -2849,7 +4150,6 @@ mod tests {
             &sender_topic,
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("sender");
         let capture = Box::new(StatusCapture {
@@ -2924,7 +4224,7 @@ mod tests {
         let topic_b = format!("list_b_{pid}");
         let name_a = format!("list_peer_a_{pid}");
 
-        let a = Client::new_sqlite(&name_a, &topic_a, "127.0.0.1:0", db, "").expect("a");
+        let a = Client::new_sqlite(&name_a, &topic_a, "127.0.0.1:0", db).expect("a");
         assert!(a.run(recv_noop, UData::null()));
 
         let b = Client::new_sqlite(
@@ -2932,7 +4232,6 @@ mod tests {
             &topic_b,
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("b");
         assert!(b.run(recv_noop, UData::null()));
@@ -2973,7 +4272,6 @@ mod tests {
             &listener_topic,
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("listener");
         assert!(listener.run(recv_noop, UData::null()));
@@ -2984,7 +4282,6 @@ mod tests {
             &sender_topic,
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("sender");
         assert!(sender.run(recv_noop, UData::null()));
@@ -3040,13 +4337,13 @@ mod tests {
         let listener_topic = format!("route_l_{pid}");
 
         let listener =
-            Client::new_sqlite(&format!("route_listener_{pid}"), &listener_topic, "127.0.0.1:0", db, "")
+            Client::new_sqlite(&format!("route_listener_{pid}"), &listener_topic, "127.0.0.1:0", db)
                 .expect("listener");
         assert!(listener.run(recv_noop, UData::null()));
         let peer_addr = listener.bound_listen_addr().unwrap().to_string();
 
         let sender =
-            Client::new_sqlite(&format!("route_sender_{pid}"), &format!("route_s_{pid}"), "127.0.0.1:0", db, "")
+            Client::new_sqlite(&format!("route_sender_{pid}"), &format!("route_s_{pid}"), "127.0.0.1:0", db)
                 .expect("sender");
         assert!(sender.run(recv_noop, UData::null()));
         let routes = sender.db.lock().unwrap().get_listeners_of_sender().unwrap();
@@ -3100,7 +4397,6 @@ mod tests {
             &topic_a,
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("a");
         assert!(a.run(recv_noop, UData::null()));
@@ -3114,7 +4410,6 @@ mod tests {
             &topic_b,
             "127.0.0.1:0",
             db,
-            "",
         )
         .expect("b");
         assert!(b.run(recv_noop, UData::null()));
@@ -3155,16 +4450,16 @@ mod tests {
         let topic_b = format!("busy_b_{pid}");
         let topic_s = format!("busy_s_{pid}");
 
-        let a = Client::new_sqlite(&format!("busy_a_{pid}"), &topic_a, "127.0.0.1:0", db, "")
+        let a = Client::new_sqlite(&format!("busy_a_{pid}"), &topic_a, "127.0.0.1:0", db)
             .expect("a");
-        let b = Client::new_sqlite(&format!("busy_b_{pid}"), &topic_b, "127.0.0.1:0", db, "")
+        let b = Client::new_sqlite(&format!("busy_b_{pid}"), &topic_b, "127.0.0.1:0", db)
             .expect("b");
 
         assert!(a.run(recv_noop, UData::null()));
         assert!(b.run(recv_noop, UData::null()));
         let addr_a = a.bound_listen_addr().unwrap().to_string();
         let addr_b = b.bound_listen_addr().unwrap().to_string();
-        let s = Client::new_sqlite(&format!("busy_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+        let s = Client::new_sqlite(&format!("busy_s_{pid}"), &topic_s, "127.0.0.1:0", db)
             .expect("s");
         assert!(s.run(recv_noop, UData::null()));
         assert!(s.refresh_address_topic(&topic_a));
@@ -3216,7 +4511,7 @@ mod tests {
         let db = dir.join("g.sqlite");
         let db = db.to_str().unwrap();
         let topic = format!("g_topic_{}", std::process::id());
-        let c = Client::new_sqlite("g_client", &topic, "127.0.0.1:0", db, "").expect("c");
+        let c = Client::new_sqlite("g_client", &topic, "127.0.0.1:0", db).expect("c");
         assert_eq!(c.topic(), topic.as_str());
         assert_eq!(c.bind_addr(), "127.0.0.1:0");
         assert!(c.advertise_addr().is_none());
@@ -3316,10 +4611,10 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite("p_wd_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite("p_wd_rx_c", rx_topic, "127.0.0.1:0", db).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite("p_wd_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite("p_wd_tx_c", tx_topic, "127.0.0.1:0", db).expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
@@ -3357,9 +4652,9 @@ mod tests {
         drop(rx);
 
         // Second pair on the same SQLite store must deliver every accepted message.
-        let rx2 = Client::new_sqlite("p_wd_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite("p_wd_rx_c", rx_topic, "127.0.0.1:0", db).expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
-        let tx2 = Client::new_sqlite("p_wd_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx2");
+        let tx2 = Client::new_sqlite("p_wd_tx_c", tx_topic, "127.0.0.1:0", db).expect("tx2");
         assert!(tx2.run(recv_noop, UData::null()));
         assert!(tx2.refresh_address_topic(rx_topic));
 
@@ -3397,10 +4692,10 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db).expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(&rx_topic));
@@ -3438,7 +4733,8 @@ mod tests {
             "isolated write task panic must keep sender client running"
         );
 
-        // Wait for natural reconnect (CHECK_AVAILABLE_STREAM_TIMEOUT_MS = 10s) in the SAME
+        // Wait for the reconnect (the first retry comes after the backoff pause of
+        // `SENDER_RECONNECT_BACKOFF_MS`, then 10 s rounds) in the SAME
         // client life: exercises append_streams loading from store and write_stream draining
         // the queue even when stream/messages mutexes are poisoned.
         assert!(
@@ -3513,11 +4809,11 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db).expect("rx");
         rx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db).expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(&rx_topic));
         assert!(tx.send_to(&rx_topic, b"warmup", true));
@@ -3554,9 +4850,9 @@ mod tests {
         drop(tx);
         drop(rx);
 
-        let rx2 = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(&rx_name, &rx_topic, "127.0.0.1:0", db).expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
-        let tx2 = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db, "").expect("tx2");
+        let tx2 = Client::new_sqlite(&tx_name, &tx_topic, "127.0.0.1:0", db).expect("tx2");
         assert!(tx2.run(recv_noop, UData::null()));
         assert!(tx2.refresh_address_topic(&rx_topic));
 
@@ -3604,11 +4900,11 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx");
         rx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db).expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
         assert!(tx.send_to(rx_topic, b"warmup", true));
@@ -3641,9 +4937,9 @@ mod tests {
         drop(tx);
         drop(rx);
 
-        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
-        let tx2 = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx2");
+        let tx2 = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db).expect("tx2");
         assert!(tx2.run(recv_noop, UData::null()));
         assert!(tx2.refresh_address_topic(rx_topic));
 
@@ -3679,10 +4975,10 @@ mod tests {
         let statuses = Box::new(Mutex::new(Vec::<(i32, String, String)>::new()));
         let statuses_ptr = (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db).expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
@@ -3727,9 +5023,9 @@ mod tests {
         );
         drop(st);
 
-        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
-        let tx2 = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx2");
+        let tx2 = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db).expect("tx2");
         assert!(tx2.run(recv_noop, UData::null()));
         assert!(tx2.refresh_address_topic(rx_topic));
 
@@ -3766,10 +5062,10 @@ mod tests {
         let statuses_ptr =
             (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db).expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
@@ -3793,7 +5089,7 @@ mod tests {
         rx.stop();
         drop(rx);
 
-        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
 
         // Internal channel event must be accepted by start_session and processed by
@@ -3882,7 +5178,7 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
         // Poison receiver's db before any sender connects.
@@ -3896,7 +5192,7 @@ mod tests {
         assert!(rx.db.is_poisoned());
 
         // Fresh sender establishes a brand-new session to receiver with poisoned db.
-        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db).expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
 
@@ -3936,10 +5232,10 @@ mod tests {
         let statuses_ptr =
             (&*statuses as *const Mutex<Vec<(i32, String, String)>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db).expect("tx");
         tx.set_status_cb(Some(collect_status_cb), UData(statuses_ptr));
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
@@ -3964,7 +5260,7 @@ mod tests {
         rx.stop();
         drop(rx);
 
-        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
 
         assert!(
@@ -3999,10 +5295,10 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite(tx_name, tx_topic, "127.0.0.1:0", db).expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
         assert!(tx.send_to(rx_topic, b"before", true));
@@ -4024,7 +5320,7 @@ mod tests {
         assert!(!rx.is_running());
         drop(rx);
 
-        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db, "").expect("rx2");
+        let rx2 = Client::new_sqlite(rx_name, rx_topic, "127.0.0.1:0", db).expect("rx2");
         assert!(rx2.run(collect_msgs_cb, UData(delivered_ptr)));
         assert!(tx.refresh_address_topic(rx_topic));
         assert!(tx.send_to(rx_topic, b"after_recreate", true));
@@ -4054,10 +5350,10 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite("p_rerun_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite("p_rerun_rx_c", rx_topic, "127.0.0.1:0", db).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite("p_rerun_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite("p_rerun_tx_c", tx_topic, "127.0.0.1:0", db).expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
         assert!(tx.send_to(rx_topic, b"before", true));
@@ -4111,10 +5407,10 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite("p_mtx_stop_rx_c", rx_topic, "127.0.0.1:0", db, "").expect("rx");
+        let rx = Client::new_sqlite("p_mtx_stop_rx_c", rx_topic, "127.0.0.1:0", db).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
 
-        let tx = Client::new_sqlite("p_mtx_stop_tx_c", tx_topic, "127.0.0.1:0", db, "").expect("tx");
+        let tx = Client::new_sqlite("p_mtx_stop_tx_c", tx_topic, "127.0.0.1:0", db).expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.refresh_address_topic(rx_topic));
 
@@ -4162,11 +5458,11 @@ mod tests {
         let delivered = Box::new(Mutex::new(Vec::<String>::new()));
         let delivered_ptr = (&*delivered as *const Mutex<Vec<String>>) as *mut libc::c_void;
 
-        let rx = Client::new_sqlite("rx_unsub_c", "rx_unsub_t", "127.0.0.1:0", db_str, "").expect("rx");
+        let rx = Client::new_sqlite("rx_unsub_c", "rx_unsub_t", "127.0.0.1:0", db_str).expect("rx");
         assert!(rx.run(collect_msgs_cb, UData(delivered_ptr)));
         assert!(rx.subscribe(sub_topic));
 
-        let tx = Client::new_sqlite("tx_unsub_c", "tx_unsub_t", "127.0.0.1:0", db_str, "").expect("tx");
+        let tx = Client::new_sqlite("tx_unsub_c", "tx_unsub_t", "127.0.0.1:0", db_str).expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
         assert!(tx.send_to(sub_topic, b"before_unsub", true));
         assert!(
@@ -4215,10 +5511,10 @@ mod tests {
         let db = dir.join("shared.sqlite");
         let db_str = db.to_str().unwrap();
 
-        let rx = Client::new_sqlite("rx_race_c", "rx_race_t", "127.0.0.1:0", db_str, "").expect("rx");
+        let rx = Client::new_sqlite("rx_race_c", "rx_race_t", "127.0.0.1:0", db_str).expect("rx");
         assert!(rx.run(recv_noop, UData::null()));
 
-        let tx = Client::new_sqlite("tx_race_c", "tx_race_t", "127.0.0.1:0", db_str, "").expect("tx");
+        let tx = Client::new_sqlite("tx_race_c", "tx_race_t", "127.0.0.1:0", db_str).expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
 
         for round in 0..200 {
@@ -4264,7 +5560,7 @@ mod tests {
         let db = dir.join("shared.sqlite");
         let db_str = db.to_str().unwrap();
 
-        let rx = Client::new_sqlite("rx_sync_c", "rx_sync_t", "127.0.0.1:0", db_str, "").expect("rx");
+        let rx = Client::new_sqlite("rx_sync_c", "rx_sync_t", "127.0.0.1:0", db_str).expect("rx");
         let received = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         extern "C" fn count_cb(
             _to: *const i8,
@@ -4279,7 +5575,7 @@ mod tests {
         let cnt_ptr = Arc::as_ptr(&received) as *mut libc::c_void;
         assert!(rx.run(count_cb, UData(cnt_ptr)));
 
-        let tx = Client::new_sqlite("tx_sync_c", "tx_sync_t", "127.0.0.1:0", db_str, "").expect("tx");
+        let tx = Client::new_sqlite("tx_sync_c", "tx_sync_t", "127.0.0.1:0", db_str).expect("tx");
         assert!(tx.run(recv_noop, UData::null()));
 
         // Exercise shared &Client across multiple threads concurrently.
@@ -4322,6 +5618,7 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn status_callback_can_call_client_getters_without_deadlock() {
+        let _run_lock = client_run_test_lock();
         struct Ctx {
             client: *const ClientRepr,
             hits: std::sync::atomic::AtomicUsize,
@@ -4364,8 +5661,8 @@ mod tests {
         let db = dir.join("test.sqlite");
         let db_str = db.to_str().unwrap();
 
-        let rx = Client::new_sqlite("st_rx_c", "st_rx_t", "127.0.0.1:0", db_str, "").expect("rx");
-        let tx = Client::new_sqlite("st_tx_c", "st_tx_t", "127.0.0.1:0", db_str, "").expect("tx");
+        let rx = Client::new_sqlite("st_rx_c", "st_rx_t", "127.0.0.1:0", db_str).expect("rx");
+        let tx = Client::new_sqlite("st_tx_c", "st_tx_t", "127.0.0.1:0", db_str).expect("tx");
         let ctx = Box::new(Ctx {
             client: &*tx as *const ClientRepr,
             hits: std::sync::atomic::AtomicUsize::new(0),
@@ -4415,6 +5712,7 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn is_running_does_not_block_while_state_lock_is_held() {
+        let _run_lock = client_run_test_lock();
         let dir = std::env::temp_dir().join(format!(
             "liner_is_running_nonblock_{}_{}",
             std::process::id(),
@@ -4437,7 +5735,7 @@ mod tests {
         }
 
         let client =
-            Client::new_sqlite("nonblock_c", "nonblock_t", "127.0.0.1:0", db_str, "").expect("c");
+            Client::new_sqlite("nonblock_c", "nonblock_t", "127.0.0.1:0", db_str).expect("c");
         assert!(!client.is_running());
         assert!(client.run(noop_cb, UData::null()));
         assert!(client.is_running());
@@ -4516,12 +5814,12 @@ mod tests {
         let topic_a = format!("pbusy_a_{pid}_{nanos}");
         let topic_s = format!("pbusy_s_{pid}_{nanos}");
 
-        let a = Client::new_sqlite(&format!("pbusy_a_{pid}"), &topic_a, "127.0.0.1:0", db, "")
+        let a = Client::new_sqlite(&format!("pbusy_a_{pid}"), &topic_a, "127.0.0.1:0", db)
             .expect("a");
         assert!(a.run(recv_noop, UData::null()));
         let addr_a = a.bound_listen_addr().unwrap();
 
-        let s = Client::new_sqlite(&format!("pbusy_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+        let s = Client::new_sqlite(&format!("pbusy_s_{pid}"), &topic_s, "127.0.0.1:0", db)
             .expect("s");
         let ctx = Box::new(Ctx {
             client: &*s as *const ClientRepr,
@@ -4631,9 +5929,9 @@ mod tests {
             release: (Mutex::new(false), Condvar::new()),
             exited: AtomicBool::new(false),
         });
-        let recv = Client::new_sqlite(&format!("cstop_r_{pid}"), &topic_r, "127.0.0.1:0", db, "")
+        let recv = Client::new_sqlite(&format!("cstop_r_{pid}"), &topic_r, "127.0.0.1:0", db)
             .expect("recv");
-        let send = Client::new_sqlite(&format!("cstop_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+        let send = Client::new_sqlite(&format!("cstop_s_{pid}"), &topic_s, "127.0.0.1:0", db)
             .expect("send");
         assert!(recv.run(slow_cb, UData((&*ctx as *const Ctx) as *mut libc::c_void)));
         assert!(send.run(recv_ping_flag, UData::null()));
@@ -4739,9 +6037,9 @@ mod tests {
         let topic_r = format!("rstop_r_{pid}_{nanos}");
         let topic_s = format!("rstop_s_{pid}_{nanos}");
 
-        let recv = Client::new_sqlite(&format!("rstop_r_{pid}"), &topic_r, "127.0.0.1:0", db, "")
+        let recv = Client::new_sqlite(&format!("rstop_r_{pid}"), &topic_r, "127.0.0.1:0", db)
             .expect("recv");
-        let send = Client::new_sqlite(&format!("rstop_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+        let send = Client::new_sqlite(&format!("rstop_s_{pid}"), &topic_s, "127.0.0.1:0", db)
             .expect("send");
         let ctx = Box::new(Ctx {
             client: std::ptr::from_ref(&*recv),
@@ -4835,9 +6133,9 @@ mod tests {
         let topic_r = format!("sser_r_{pid}_{nanos}");
         let topic_s = format!("sser_s_{pid}_{nanos}");
 
-        let recv = Client::new_sqlite(&format!("sser_r_{pid}"), &topic_r, "127.0.0.1:0", db, "")
+        let recv = Client::new_sqlite(&format!("sser_r_{pid}"), &topic_r, "127.0.0.1:0", db)
             .expect("recv");
-        let send = Client::new_sqlite(&format!("sser_s_{pid}"), &topic_s, "127.0.0.1:0", db, "")
+        let send = Client::new_sqlite(&format!("sser_s_{pid}"), &topic_s, "127.0.0.1:0", db)
             .expect("send");
         assert!(send.run(recv_ping_flag, UData::null()));
 
@@ -4950,7 +6248,6 @@ mod tests {
         let c_topic = CString::new(format!("tlserr_t_{pid}_{nanos}")).unwrap();
         let c_host = CString::new("127.0.0.1:0").unwrap();
         let c_db = CString::new(db).unwrap();
-        let c_empty = CString::new("").unwrap();
         let c_adv = CString::new("127.0.0.1:23456").unwrap();
         let c_other = CString::new("other").unwrap();
 
@@ -4960,7 +6257,6 @@ mod tests {
                 c_topic.as_ptr(),
                 c_host.as_ptr(),
                 c_db.as_ptr(),
-                c_empty.as_ptr(),
             )
         };
         assert!(!client_ptr.is_null());
@@ -5020,6 +6316,7 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn worker_cb_during_external_stop_rejects_run_clear_and_set_advertise() {
+        let _run_lock = client_run_test_lock();
         let dir = std::env::temp_dir().join(format!(
             "liner_worker_stop_guards_{}_{}",
             std::process::id(),
@@ -5030,10 +6327,10 @@ mod tests {
         let db_str = db_path.to_str().unwrap().to_string();
 
         let srv = Arc::new(
-            Client::new_sqlite("srv_guards", "t_guard", "127.0.0.1:0", &db_str, "").unwrap(),
+            Client::new_sqlite("srv_guards", "t_guard", "127.0.0.1:0", &db_str).unwrap(),
         );
         let cli =
-            Client::new_sqlite("cli_guards", "t_cli", "127.0.0.1:0", &db_str, "").unwrap();
+            Client::new_sqlite("cli_guards", "t_cli", "127.0.0.1:0", &db_str).unwrap();
 
         struct GuardCtx {
             srv: Arc<Client>,
@@ -5203,7 +6500,7 @@ mod tests {
         }
 
         // Case A: 127.0.0.1:0 — subscribe before run must not publish :0, then publish bound addr on run.
-        let lis = Client::new_sqlite("lis_1_1", "lis_1_1_t", "127.0.0.1:0", db_str, "").unwrap();
+        let lis = Client::new_sqlite("lis_1_1", "lis_1_1_t", "127.0.0.1:0", db_str).unwrap();
         assert!(lis.subscribe("pre_t"));
         assert!(
             lis.list_addresses("pre_t").unwrap_or_default().is_empty(),
@@ -5225,7 +6522,7 @@ mod tests {
             "placeholder :0 leaked into pre_t: {addrs_a:?}"
         );
 
-        let snd = Client::new_sqlite("snd_1_1", "snd_1_1_t", "127.0.0.1:0", db_str, "").unwrap();
+        let snd = Client::new_sqlite("snd_1_1", "snd_1_1_t", "127.0.0.1:0", db_str).unwrap();
         assert!(snd.run(noop_cb, UData::null()));
         assert!(snd.send_to("pre_t", b"hello_pre", false));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -5240,7 +6537,7 @@ mod tests {
         }
 
         // Case B: 0.0.0.0:0 + set_advertise_addr + subscribe before run.
-        let lis_adv = Client::new_sqlite("lis_adv", "lis_adv_t", "0.0.0.0:0", db_str, "").unwrap();
+        let lis_adv = Client::new_sqlite("lis_adv", "lis_adv_t", "0.0.0.0:0", db_str).unwrap();
         assert!(lis_adv.set_advertise_addr(Some("127.0.0.1:45678")));
         assert!(lis_adv.subscribe("adv_t"));
         assert!(lis_adv.run(noop_cb, UData::null()));
@@ -5307,7 +6604,7 @@ mod tests {
         let db_path = dir.join("shared.sqlite");
         let db_str = db_path.to_str().unwrap();
 
-        let c = Client::new_sqlite("empty_t_c", "main_t", "127.0.0.1:0", db_str, "").unwrap();
+        let c = Client::new_sqlite("empty_t_c", "main_t", "127.0.0.1:0", db_str).unwrap();
         assert!(!c.subscribe(""));
         assert_eq!(c.last_error(), ErrorCode::InvalidArg);
         assert!(!c.unsubscribe(""));
@@ -5362,8 +6659,8 @@ mod tests {
             }
         }
 
-        let lis = Client::new_sqlite("lis_2_2", "topic_2_2", "127.0.0.1:0", db_str, "").unwrap();
-        let snd = Client::new_sqlite("snd_2_2", "snd_2_2_t", "127.0.0.1:0", db_str, "").unwrap();
+        let lis = Client::new_sqlite("lis_2_2", "topic_2_2", "127.0.0.1:0", db_str).unwrap();
+        let snd = Client::new_sqlite("snd_2_2", "snd_2_2_t", "127.0.0.1:0", db_str).unwrap();
         assert!(lis.run(
             collect_cb,
             UData(Arc::as_ptr(&received) as *mut libc::c_void)
@@ -5507,8 +6804,8 @@ mod tests {
             }
         }
 
-        let lis = Client::new_sqlite("lis_2_3", "topic_2_3", "127.0.0.1:0", db_str, "").unwrap();
-        let snd = Client::new_sqlite("snd_2_3", "snd_2_3_t", "127.0.0.1:0", db_str, "").unwrap();
+        let lis = Client::new_sqlite("lis_2_3", "topic_2_3", "127.0.0.1:0", db_str).unwrap();
+        let snd = Client::new_sqlite("snd_2_3", "snd_2_3_t", "127.0.0.1:0", db_str).unwrap();
         assert!(lis.run(
             collect_cb,
             UData(Arc::as_ptr(&received) as *mut libc::c_void)
