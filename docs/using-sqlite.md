@@ -120,7 +120,7 @@ BOOL ok = lnr_run(c, my_receive_cb, my_udata);
 
 The repository includes end-to-end tests that use **two different SQLite files** and **`send_to`**: each side knows the other **only by its address** (`add_peer_addr` before `run`), while names, topics and keys come from the hello-ack. Use them as the canonical recipe.
 
-- **Location:** [`src/client.rs`](../src/client.rs), tests **`isolated_sqlite_two_clients_via_peer_addr`** and **`isolated_sqlite_peer_up_after_sender_run`**.
+- **Location:** [`src/client/tests.rs`](../src/client/tests.rs), tests **`isolated_sqlite_two_clients_via_peer_addr`** and **`isolated_sqlite_peer_up_after_sender_run`**.
 - **Run:** `cargo test isolated_sqlite_` (selects both tests).
 
 **Steps (mirror of `isolated_sqlite_two_clients_via_peer_addr`):**

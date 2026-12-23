@@ -141,7 +141,7 @@ Integration tests that inspect the DB use **`LINER_TEST_POSTGRES_URL`** and **`p
 5. **B**: `refresh_address_topic("topic_a")`, then `send_to("topic_a", payload, true)` (or `false` per your delivery policy).
 6. **A** receives on its callback; reply with `send_to` on B’s topic after `refresh_address_topic("topic_b")` if needed.
 
-Reference: integration test **`shared_postgres_two_clients_send_to`** in [`src/client.rs`](../src/client.rs); Python mirror under **`test/postgres/`**.
+Reference: integration test **`shared_postgres_two_clients_send_to`** in [`src/client/tests.rs`](../src/client/tests.rs); Python mirror under **`test/postgres/`**.
 
 ---
 

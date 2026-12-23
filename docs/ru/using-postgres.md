@@ -111,7 +111,7 @@ c = liner.Client.new_postgres(
 4. B: тот же URL, `run` на `topic_b`.  
 5. B: `refresh_address_topic("topic_a")`, `send_to(...)`.
 
-Тест **`shared_postgres_two_clients_send_to`** в [`src/client.rs`](../../src/client.rs); Python — **`test/postgres/`**.
+Тест **`shared_postgres_two_clients_send_to`** в [`src/client/tests.rs`](../../src/client/tests.rs); Python — **`test/postgres/`**.
 
 ---
 

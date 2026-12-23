@@ -10,7 +10,7 @@ If **`at_least_once_delivery` is false**, the stack does not treat those message
 
 ## What happens when a peer (listener) is down or TCP fails
 
-**Sender side** (background thread in `sender.rs`):
+**Sender side** (background thread in `src/sender/mod.rs`):
 
 1. **TCP connect fails** (`TcpStream::connect` in `append_streams`): queued messages for that logical connection are passed to `save_messages_from_sender` in the store **only** for messages that satisfy `at_least_once_delivery` **and** have a **`number_mess` strictly greater** than the last **listener-acknowledged** number read from the store (`get_last_mess_number_for_sender`). Other messages are freed in memory.
 
@@ -65,7 +65,7 @@ Not detected: a clear before this listener saved any ack for the slot, and **iso
 
 ## Listener accept slots (index affinity)
 
-On the **listener**, each accepted peer is represented by an `Arc<PeerSlot>` stored in `PeerList` and indexed by `connection_key` in `Slots::entries` (`HashMap<i32, SlotEntry>`) in `src/listener.rs`:
+On the **listener**, each accepted peer is represented by an `Arc<PeerSlot>` stored in `PeerList` and indexed by `connection_key` in `Slots::entries` (`HashMap<i32, SlotEntry>`) in `src/listener/mod.rs`:
 
 - `PeerSlot::connection_key` — sticky peer key  
 - `PeerSlot::mempool` — that peer’s mempool  

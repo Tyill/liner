@@ -120,7 +120,7 @@ BOOL ok = lnr_run(c, my_receive_cb, my_udata);
 
 В репозитории есть сквозные тесты с **двумя разными файлами SQLite** и **`send_to`**: каждая сторона знает о другой **только по адресу** (`add_peer_addr` до `run`), а имена, топики и ключи приходят в hello-ack. Используйте их как канонический рецепт.
 
-- **Место:** [`src/client.rs`](../../src/client.rs), тесты **`isolated_sqlite_two_clients_via_peer_addr`** и **`isolated_sqlite_peer_up_after_sender_run`**.
+- **Место:** [`src/client/tests.rs`](../../src/client/tests.rs), тесты **`isolated_sqlite_two_clients_via_peer_addr`** и **`isolated_sqlite_peer_up_after_sender_run`**.
 - **Запуск:** `cargo test isolated_sqlite_` (выбирает оба теста).
 
 **Шаги (как в `isolated_sqlite_two_clients_via_peer_addr`):**

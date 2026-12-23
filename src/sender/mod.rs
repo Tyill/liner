@@ -634,7 +634,9 @@ fn test_write_stream_paused(_addr: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+// Test hooks for other modules' tests; without the `sqlite` feature some stay unused.
 #[cfg(test)]
+#[cfg_attr(not(feature = "sqlite"), allow(unused_imports))]
 pub(crate) use tests::{
     SenderPanicInjectGuard, test_inject_wdelay_panic, test_inject_write_lock_panic,
     test_inject_write_messages_panic, test_inject_write_task_panic, test_pause_write_stream_addrs,

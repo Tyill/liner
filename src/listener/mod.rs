@@ -516,7 +516,9 @@ fn receive_thread_notify(receive_thread_cvar: &Arc<(Mutex<bool>, Condvar)>){
 
 #[cfg(test)]
 mod tests;
+// Test hooks for other modules' tests; without the `sqlite` feature some stay unused.
 #[cfg(test)]
+#[cfg_attr(not(feature = "sqlite"), allow(unused_imports))]
 pub(crate) use tests::{
     test_force_listener_new_error, test_inject_listener_poll_err, test_inject_listener_recv_panic,
     test_inject_listener_stream_panic,

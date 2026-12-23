@@ -10,7 +10,7 @@
 
 ## Что происходит, когда пир (listener) недоступен или TCP падает
 
-**Со стороны sender** (фоновый поток в `sender.rs`):
+**Со стороны sender** (фоновый поток в `src/sender/mod.rs`):
 
 1. **Неудача TCP connect** (`TcpStream::connect` в `append_streams`): сообщения в очереди для этого логического соединения передаются в `save_messages_from_sender` в хранилище **только** для сообщений с **`at_least_once_delivery`** и с **`number_mess` строго больше**, чем последний **подтверждённый listener’ом** номер из хранилища (`get_last_mess_number_for_sender`). Остальные сообщения освобождаются в памяти.
 
@@ -65,7 +65,7 @@ Listener, подключение к которому не удалось, про
 
 ## Слоты accept на listener (привязка индекса)
 
-На **listener** каждый принятый пир представлен объектом `Arc<PeerSlot>` в `PeerList` и индексирован по `connection_key` в `Slots::entries` (`HashMap<i32, SlotEntry>`) в `src/listener.rs`:
+На **listener** каждый принятый пир представлен объектом `Arc<PeerSlot>` в `PeerList` и индексирован по `connection_key` в `Slots::entries` (`HashMap<i32, SlotEntry>`) в `src/listener/mod.rs`:
 
 - `PeerSlot::connection_key` — постоянный ключ пира  
 - `PeerSlot::mempool` — mempool этого пира  
