@@ -1,0 +1,477 @@
+use crate::store::Store;
+use crate::{UCbackIntern, UData};
+use crate::error::ErrorCode;
+use crate::listener::Listener;
+use crate::message;
+use crate::sender::{EnqueueResult, Sender};
+use crate::print_error;
+use crate::settings::INTERNAL_CHANNEL_TOPIC;
+use crate::status::{
+    StatusCbackIntern, StatusEmitter, StatusMsg, LNR_PEER_CONNECTED, LNR_PEER_DISCONNECTED,
+    LNR_PEER_SUBSCRIBED, LNR_PEER_UNSUBSCRIBED, LNR_SENDER_BUSY,
+};
+
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::ffi::CStr;
+use mio::net::TcpListener;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::collections::{HashMap, HashSet};
+
+#[macro_use]
+mod macros;
+
+mod internal_channel;
+mod lifecycle;
+mod peers;
+mod send;
+
+use self::internal_channel::*;
+use self::peers::*;
+use self::send::*;
+
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+static LIVE_CLIENTS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+
+fn live_clients() -> &'static Mutex<HashSet<u64>> {
+    LIVE_CLIENTS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+const TLS_LAST_ERROR_CAP: usize = 64;
+
+thread_local! {
+    static TLS_LAST_ERROR: std::cell::RefCell<HashMap<u64, (ErrorCode, String)>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+fn tls_set_last_error(client_id: u64, code: ErrorCode, msg: &str) {
+    TLS_LAST_ERROR.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(&client_id) && map.len() >= TLS_LAST_ERROR_CAP {
+            let live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|id, _| live.contains(id));
+        }
+        match map.get_mut(&client_id) {
+            Some(entry) => {
+                entry.0 = code;
+                entry.1.clear();
+                entry.1.push_str(msg);
+            }
+            None => {
+                map.insert(client_id, (code, msg.to_string()));
+            }
+        }
+    });
+}
+
+fn tls_get_last_error_code(client_id: u64) -> Option<ErrorCode> {
+    TLS_LAST_ERROR.with(|cell| cell.borrow().get(&client_id).map(|(code, _)| *code))
+}
+
+fn tls_get_last_error_msg(client_id: u64) -> Option<String> {
+    TLS_LAST_ERROR.with(|cell| cell.borrow().get(&client_id).map(|(_, msg)| msg.clone()))
+}
+
+fn tls_remove_last_error(client_id: u64) {
+    TLS_LAST_ERROR.with(|cell| {
+        cell.borrow_mut().remove(&client_id);
+    });
+}
+
+struct ClientState {
+    client_id: u64,
+    /// Optional address published to the store catalog (see [`Client::set_advertise_addr`]).
+    advertise: Option<String>,
+    listener: Option<Listener>,
+    sender: Option<Sender>,
+    last_send_index: HashMap<String, usize>,
+    is_run: bool,
+    /// True while `stop()` or `run()`-rollback is joining background workers outside `state`.
+    stopping: bool,
+    /// ThreadIds of active background workers (`stream_thread`, `receive_thread`, `wdelay_thread`).
+    worker_threads: Vec<std::thread::ThreadId>,
+    address_topic: HashMap<String, Vec<String>>,
+    /// Per topic: listeners dropped from `address_topic` by a failed connect while other
+    /// listeners of the topic stayed ([`apply_failed_routes`]). `send_all` still queues their
+    /// copy: a failed connect does not unsubscribe the peer.
+    lost_routes: HashMap<String, Vec<String>>,
+    /// Peers known by address only (isolated stores), greeted with a hello at `run()`.
+    bootstrap_addrs: Vec<String>,
+    /// Topics this client has sent to, subscribed to, or explicitly refreshed (status filter).
+    related_topics: HashSet<String>,
+    subscriptions: HashMap<i32, String>,
+    /// Actual `SocketAddr` after `run` binds `localhost` (e.g. when port is `0`). Kept after `stop`.
+    bound_listen_addr: Option<String>,
+    /// Address written to the store while registered; cleared on `stop`.
+    published_addr: Option<String>,
+}
+
+impl ClientState {
+    fn workers_alive(&self) -> bool {
+        self.listener.as_ref().is_some_and(|l| l.is_alive())
+            && self.sender.as_ref().is_some_and(|s| s.is_alive())
+    }
+
+    fn is_running(&self) -> bool {
+        self.is_run && self.workers_alive()
+    }
+}
+
+/// Heap-stable state. `Client` is a thin `Box` wrapper so moving the handle
+/// after `run` does not invalidate references held by background threads or FFI.
+/// All mutable fields live behind interior mutability (`Mutex`) so FFI and
+/// background threads only ever form shared `&ClientRepr` references.
+#[doc(hidden)]
+pub struct ClientRepr {
+    client_id: u64,
+    unique_name: String,
+    source_topic: String,
+    /// TCP bind string from the constructor (not overwritten by advertise / ephemeral port).
+    localhost: String,
+    db: Arc<Mutex<dyn Store>>,
+    state: Mutex<ClientState>,
+    lifecycle_cvar: Condvar,
+    /// Lock-independent liveness snapshot updated only at `run()` / `stop()` boundaries
+    /// (never held across store I/O or worker join), so `is_running()` never blocks on slow store calls.
+    liveness: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>)>>,
+    receive_cb: Mutex<(Option<UCbackIntern>, UData)>,
+    status_emitter: StatusEmitter,
+    /// FFI calls currently in flight on this handle; `lnr_delete_client` refuses while non-zero.
+    active_calls: AtomicUsize,
+}
+
+struct StopFinishGuard<'a> {
+    client: &'a ClientRepr,
+    clear_caches: bool,
+}
+
+impl Drop for StopFinishGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.client.lock_state();
+        if self.clear_caches {
+            state.address_topic.clear();
+            state.lost_routes.clear();
+            state.last_send_index.clear();
+            self.client
+                .db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear_topic_cache(None);
+        }
+        state.worker_threads.clear();
+        state.stopping = false;
+        self.client.lifecycle_cvar.notify_all();
+    }
+}
+
+/// Public client handle. A thin owner of a heap-allocated `ClientRepr`, which keeps
+/// a stable address for background threads and FFI; moving this handle does not
+/// move that state.
+pub struct Client {
+    inner: Box<ClientRepr>,
+}
+
+impl Client {
+    /// Hands the handle to FFI: the returned pointer owns this `Client`.
+    pub(crate) fn into_raw(self) -> *mut Client {
+        Box::into_raw(Box::new(self))
+    }
+
+    /// Takes the ownership back from a handle.
+    ///
+    /// # Safety
+    /// `ptr` must come from [`Self::into_raw`], and the `Client` behind it must not be freed
+    /// or taken a second time before the returned box is dropped.
+    pub(crate) unsafe fn from_raw(ptr: *mut Client) -> Box<Client> {
+        // SAFETY: the caller guarantees `ptr` is a live, not yet taken handle.
+        unsafe { Box::from_raw(ptr) }
+    }
+
+    /// Borrows the heap-stable [`ClientRepr`] behind a handle.
+    ///
+    /// # Safety
+    /// `ptr` must come from [`Self::into_raw`], and the `Client` behind it must stay alive
+    /// and be left untouched by `from_raw` for the lifetime `'a`.
+    pub(crate) unsafe fn repr<'a>(ptr: *const Client) -> &'a ClientRepr {
+        // SAFETY: the caller guarantees the pointee is alive; only a shared reference is formed.
+        unsafe { &*ptr }
+    }
+}
+
+impl std::ops::Deref for Client {
+    type Target = ClientRepr;
+    fn deref(&self) -> &ClientRepr {
+        &self.inner
+    }
+}
+
+fn client_fields(
+    unique_name: String,
+    source_topic: String,
+    localhost: String,
+    db: Arc<Mutex<dyn Store>>,
+) -> Client {
+    let client_id = NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+    live_clients()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(client_id);
+    Client {
+        inner: Box::new(ClientRepr {
+            client_id,
+            unique_name,
+            source_topic,
+            localhost,
+            db,
+            state: Mutex::new(ClientState {
+                client_id,
+                advertise: None,
+                listener: None,
+                sender: None,
+                last_send_index: HashMap::new(),
+                is_run: false,
+                stopping: false,
+                worker_threads: Vec::new(),
+                address_topic: HashMap::new(),
+                lost_routes: HashMap::new(),
+                bootstrap_addrs: Vec::new(),
+                related_topics: HashSet::new(),
+                subscriptions: HashMap::new(),
+                bound_listen_addr: None,
+                published_addr: None,
+            }),
+            lifecycle_cvar: Condvar::new(),
+            liveness: Mutex::new(None),
+            receive_cb: Mutex::new((None, UData::null())),
+            status_emitter: StatusEmitter::new(),
+            active_calls: AtomicUsize::new(0),
+        }),
+    }
+}
+
+fn set_ok(client_id: u64) {
+    tls_set_last_error(client_id, ErrorCode::Ok, "");
+}
+
+fn set_fail(client_id: u64, code: ErrorCode, msg: &str) -> bool {
+    tls_set_last_error(client_id, code, msg);
+    print_error!(msg);
+    false
+}
+
+impl Client {
+    #[cfg(feature = "redis")]
+    pub fn new_redis(unique_name: &str, topic: &str, localhost: &str, redis_url: &str) -> Option<Client> {
+        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || redis_url.is_empty() {
+            print_error!("Client::new_redis: empty argument");
+            return None;
+        }
+        let store_backend = crate::store::StoreBackend::Redis {
+            url: redis_url.to_string(),
+        };
+        let db = crate::store::open_store_mutex(unique_name, store_backend).ok()?;
+        {
+            let mut db = db.lock().ok()?;
+            db.set_source_topic(topic);
+            db.set_source_localhost(localhost);
+        }
+        Some(client_fields(
+            unique_name.to_string(),
+            topic.to_string(),
+            localhost.to_string(),
+            db,
+        ))
+    }
+
+    #[cfg(feature = "sqlite")]
+    pub fn new_sqlite(
+        unique_name: &str,
+        topic: &str,
+        localhost: &str,
+        sqlite_path: &str,
+    ) -> Option<Client> {
+        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || sqlite_path.is_empty() {
+            print_error!("Client::new_sqlite: empty argument");
+            return None;
+        }
+        let store_backend = crate::store::StoreBackend::Sqlite {
+            path: sqlite_path.to_string(),
+        };
+        let db = crate::store::open_store_mutex(unique_name, store_backend).ok()?;
+        {
+            let mut db = db.lock().ok()?;
+            db.set_source_topic(topic);
+            db.set_source_localhost(localhost);
+        }
+        Some(client_fields(
+            unique_name.to_string(),
+            topic.to_string(),
+            localhost.to_string(),
+            db,
+        ))
+    }
+
+    /// PostgreSQL-backed client (requires Cargo feature **`postgres`**).
+    ///
+    /// `postgres_url` is a libpq connection string (e.g. `postgresql://user:pass@127.0.0.1/liner`).
+    /// Peers share one database; the catalog comes from the store (like Redis), not JSON seeding.
+    #[cfg(feature = "postgres")]
+    pub fn new_postgres(
+        unique_name: &str,
+        topic: &str,
+        localhost: &str,
+        postgres_url: &str,
+    ) -> Option<Client> {
+        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || postgres_url.is_empty() {
+            print_error!("Client::new_postgres: empty argument");
+            return None;
+        }
+        let store_backend = crate::store::StoreBackend::Postgres {
+            url: postgres_url.to_string(),
+        };
+        let db = crate::store::open_store_mutex(unique_name, store_backend).ok()?;
+        {
+            let mut db = db.lock().ok()?;
+            db.set_source_topic(topic);
+            db.set_source_localhost(localhost);
+        }
+        Some(client_fields(
+            unique_name.to_string(),
+            topic.to_string(),
+            localhost.to_string(),
+            db,
+        ))
+    }
+
+    #[cfg(feature = "redis")]
+    pub fn new(unique_name: &str, topic: &str, localhost: &str, redis_path: &str) -> Option<Client> {
+        Client::new_redis(unique_name, topic, localhost, redis_path)
+    }
+}
+
+impl ClientRepr {
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, ClientState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Wait until any in-flight `stop()` / `run()`-rollback finishes.
+    /// Returns `(guard, true)` if the caller is one of the stopping worker threads
+    /// (must not wait on `lifecycle_cvar` to avoid deadlocking with `join()`).
+    fn lock_state_wait_stopping(&self) -> (std::sync::MutexGuard<'_, ClientState>, bool) {
+        let mut guard = self.lock_state();
+        let me = std::thread::current().id();
+        while guard.stopping {
+            if guard.worker_threads.contains(&me) {
+                return (guard, true);
+            }
+            guard = self
+                .lifecycle_cvar
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        (guard, false)
+    }
+
+    pub fn last_error(&self) -> ErrorCode {
+        tls_get_last_error_code(self.client_id).unwrap_or(ErrorCode::Ok)
+    }
+
+    /// Bare detail string for the last sync failure (empty when OK).
+    pub fn last_error_message(&self) -> String {
+        tls_get_last_error_msg(self.client_id).unwrap_or_default()
+    }
+
+    /// Record an internal error caught at the FFI boundary without re-logging.
+    pub(crate) fn set_panic_error(&self, msg: &str) {
+        tls_set_last_error(self.client_id, ErrorCode::Internal, msg);
+    }
+
+    /// Record an invalid-argument error at the C FFI boundary before entering `ClientRepr`.
+    pub(crate) fn set_ffi_invalid_arg(&self, msg: &str) {
+        tls_set_last_error(self.client_id, ErrorCode::InvalidArg, msg);
+        print_error!(msg);
+    }
+
+    /// Records a `Busy` refusal at the C FFI boundary: a call on this handle is still in flight.
+    /// Not logged: `Busy` is the caller's signal to retry and is reported through the return
+    /// value and the last error — a retrying caller would get a log line per attempt.
+    pub(crate) fn set_ffi_busy(&self, msg: &str) {
+        tls_set_last_error(self.client_id, ErrorCode::Busy, msg);
+    }
+
+    /// Registers an FFI call in flight. Called with the live-client registry locked, so
+    /// `lnr_delete_client` either sees this call or no longer finds the handle.
+    pub(crate) fn enter_ffi_call(&self) {
+        self.active_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Number of FFI calls in flight on this handle.
+    pub(crate) fn in_flight_calls(&self) -> usize {
+        self.active_calls.load(Ordering::SeqCst)
+    }
+
+    /// Unregisters a call registered by [`Self::enter_ffi_call`].
+    pub(crate) fn leave_ffi_call(&self) {
+        self.active_calls.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub fn unique_name(&self) -> &str {
+        &self.unique_name
+    }
+
+    /// Source topic from the constructor (registration / self-topic).
+    pub fn topic(&self) -> &str {
+        &self.source_topic
+    }
+
+    /// Constructor TCP bind string (`localhost` argument). Not rewritten by ephemeral bind.
+    pub fn bind_addr(&self) -> &str {
+        &self.localhost
+    }
+
+    /// Configured advertise string, if any (`None` when cleared / never set).
+    pub fn advertise_addr(&self) -> Option<String> {
+        self.lock_state().advertise.clone()
+    }
+
+    /// After [`Client::run`], the resolved bind address if `localhost` used port `0`. Kept after [`Client::stop`].
+    pub fn bound_listen_addr(&self) -> Option<String> {
+        self.lock_state().bound_listen_addr.clone()
+    }
+
+    /// Catalog address while registered; `None` after [`Client::stop`] or before the first successful `run`.
+    pub fn published_addr(&self) -> Option<String> {
+        self.lock_state().published_addr.clone()
+    }
+
+    pub fn is_running(&self) -> bool {
+        let guard = self.liveness.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().is_some_and(|(l, s)| {
+            l.load(std::sync::atomic::Ordering::Acquire)
+                && s.load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
+    /// Set or clear the status / background-error callback. Pass `None` to clear.
+    pub fn set_status_cb(&self, cb: Option<StatusCbackIntern>, udata: UData) {
+        self.status_emitter.set_callback(cb, udata);
+    }
+
+}
+
+// Thread-local on purpose: `run` subscribes the internal channel on the thread that calls it,
+// so the flag cannot reach a `run` of another test, with or without the run test lock.
+#[cfg(test)]
+thread_local! {
+    static FORCE_INTERNAL_SUBSCRIBE_ERR: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn test_force_internal_subscribe_error_load() -> bool {
+    FORCE_INTERNAL_SUBSCRIBE_ERR.with(|flag| flag.get())
+}
+
+
+#[cfg(test)]
+mod tests;
