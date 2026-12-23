@@ -1,3 +1,4 @@
+use crate::hello;
 use crate::{print_error, settings};
 use crate::mempool::Mempool;
 
@@ -25,12 +26,18 @@ pub struct FrameReadState {
     skip_remaining: usize,
     skip_num_buf: [u8; 8],
     skip_num_got: u8,
+    /// The body of a frame of the ping length is being read ([`Self::feed_ping`]).
+    in_ping: bool,
+    ping_buf: [u8; hello::PING_BODY_LEN],
+    ping_got: u8,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FeedOutcome {
     NeedMore,
     Frame { mem_pos: usize, mem_len: usize },
+    /// A ping frame ([`hello::PING_FRAME`]) was consumed. Nothing was allocated in `mempool`.
+    Ping,
     /// Wire frame length exceeded `max_message_size`; its body was drained without
     /// allocation and `number_mess` was read from the start of the body so the listener
     /// can drop/advance cursor and report via `status_cb` without closing the stream.
@@ -55,6 +62,9 @@ impl FrameReadState {
             skip_remaining: 0,
             skip_num_buf: [0; 8],
             skip_num_got: 0,
+            in_ping: false,
+            ping_buf: [0; hello::PING_BODY_LEN],
+            ping_got: 0,
         }
     }
 
@@ -98,6 +108,34 @@ impl FrameReadState {
         (consumed, FeedOutcome::NeedMore)
     }
 
+    /// Body of a frame of the ping length. By its magic it is a ping, or no message at all: a
+    /// data frame is never that short, so the other body goes out as a frame and the reader
+    /// closes the connection when it cannot decode it, as it did before the ping existed.
+    fn feed_ping(&mut self, data: &[u8], mempool: &Arc<Mutex<Mempool>>) -> (usize, FeedOutcome) {
+        if data.is_empty() {
+            return (0, FeedOutcome::NeedMore);
+        }
+        let take = (hello::PING_BODY_LEN - self.ping_got as usize).min(data.len());
+        let start = self.ping_got as usize;
+        self.ping_buf[start..start + take].copy_from_slice(&data[..take]);
+        self.ping_got += take as u8;
+        if (self.ping_got as usize) < hello::PING_BODY_LEN {
+            return (take, FeedOutcome::NeedMore);
+        }
+        let body = self.ping_buf;
+        *self = Self::new();
+        if hello::is_ping_body(&body) {
+            return (take, FeedOutcome::Ping);
+        }
+        let Ok(mut mp) = mempool.lock() else {
+            print_error!("FrameReadState: mempool lock poisoned");
+            return (take, FeedOutcome::Shutdown);
+        };
+        let (mem_pos, mem_len) = mp.alloc(hello::PING_BODY_LEN);
+        mp.write_data(mem_pos, &body);
+        (take, FeedOutcome::Frame { mem_pos, mem_len })
+    }
+
     /// Consume a prefix of `data`. Returns bytes used and whether a frame finished,
     /// more input is needed, or the stream should be closed.
     pub fn feed(&mut self, data: &[u8], mempool: &Arc<Mutex<Mempool>>) -> (usize, FeedOutcome) {
@@ -108,6 +146,10 @@ impl FrameReadState {
 
         if self.skip_remaining > 0 {
             return self.feed_skip(data);
+        }
+
+        if self.in_ping {
+            return self.feed_ping(data, mempool);
         }
 
         if self.msize == 0 {
@@ -147,6 +189,12 @@ impl FrameReadState {
                 }
                 *self = Self::new();
                 return (consumed, FeedOutcome::Shutdown);
+            }
+            if msg_len == hello::PING_BODY_LEN {
+                self.in_ping = true;
+                self.ping_got = 0;
+                let (used, outcome) = self.feed_ping(&data[consumed..], mempool);
+                return (consumed + used, outcome);
             }
             let Ok(mut mp) = mempool.lock() else {
                 print_error!("FrameReadState: mempool lock poisoned");
@@ -707,6 +755,52 @@ mod tests {
             other => panic!("{:?}", other),
         }
         assert_eq!(n1 + n2, msg.len());
+    }
+
+    #[test]
+    fn feed_recognizes_a_ping_however_it_is_cut() {
+        let mp = mp();
+        let ping = crate::hello::PING_FRAME;
+        assert_eq!(crate::hello::PING_BODY_LEN, 4);
+        let mut wire = wire_frame(b"before");
+        wire.extend_from_slice(&ping);
+        wire.extend_from_slice(&wire_frame(b"after"));
+        let mut st = FrameReadState::new();
+        let mut frames = 0;
+        let mut pings = 0;
+        // One byte per feed: every frame is cut at every possible place.
+        for byte in wire {
+            let (used, outcome) = st.feed(&[byte], &mp);
+            assert_eq!(used, 1);
+            match outcome {
+                FeedOutcome::NeedMore => {}
+                FeedOutcome::Ping => {
+                    pings += 1;
+                    assert!(!st.has_in_progress_alloc());
+                }
+                FeedOutcome::Frame { .. } => frames += 1,
+                other => panic!("{:?}", other),
+            }
+        }
+        assert_eq!((frames, pings), (2, 1));
+    }
+
+    #[test]
+    fn feed_gives_the_ping_length_away_by_its_magic() {
+        let mp = mp();
+        let mut wire = (crate::hello::PING_BODY_LEN as u32).to_be_bytes().to_vec();
+        wire.extend_from_slice(b"XXXX");
+        let mut st = FrameReadState::new();
+        let (n, outcome) = st.feed(&wire, &mp);
+        assert_eq!(n, wire.len());
+        let FeedOutcome::Frame { mem_pos, mem_len } = outcome else {
+            panic!("{:?}", outcome);
+        };
+        assert_eq!(mem_len, 4);
+        assert_eq!(read_from_mp(&mp, mem_pos, mem_len), b"XXXX".to_vec());
+        // Not a message either: the reader closes the connection, as before the ping existed.
+        assert!(crate::message::Message::from_alloc(&mp, mem_pos, mem_len).is_none());
+        assert!(!st.has_in_progress_alloc());
     }
 
     #[test]

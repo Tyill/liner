@@ -128,6 +128,7 @@ Process-global tunables:
 - Size setters reject **`0`** (`FALSE`), except **`max_send_queue`** where **`0` means unlimited**.
 - Prefer setting values **before** `run`. Changing later is allowed, but only **new** frames / enqueues see the new values.
 - When `max_send_queue > 0` and a peer’s in-memory queue (**unsent** messages plus **at-least-once** messages written to TCP and awaiting the peer ACK) reaches the limit, `send_to` / `send_all` return **`FALSE`** + **`LNR_ERR_BUSY`** (and may emit **`LNR_SENDER_BUSY`**). Other peers are unaffected.
+- Connection keep-alive is fixed: the sender pings a data connection after **1 s** of silence and closes it when a ping stays without a pong for **3 s** (`SENDER_PING_INTERVAL_MS` / `SENDER_PONG_TIMEOUT_MS`, crate constants, not public tunables) — see *Keep-alive: ping / pong* in [behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md).
 - Stream-check / would-block waits stay at **10 s** (crate constants, not public tunables).
 - Details: [capacity-and-limits.md](capacity-and-limits.md).
 
@@ -223,7 +224,7 @@ All string pointers are valid **only during the call**.
 | `LNR_PEER_DISCONNECTED` (2) | Peer teardown / `client_disconnected` |
 | `LNR_PEER_SUBSCRIBED` (3) | Peer `subscribe` |
 | `LNR_PEER_UNSUBSCRIBED` (4) | Peer `unsubscribe` |
-| `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** TCP connect fail or stream close |
+| `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** TCP connect fail or stream close, including a connection closed because its ping got no pong for **3 s** (keep-alive: [behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md)) |
 | `LNR_SENDER_STORE_ERROR` (6) | **Sender:** background store error (reconnect / persist) |
 | `LNR_SENDER_SEND_ERROR` (7) | **Sender:** write/flush failure after an accepted send, or sender worker panic |
 | `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** background store error (ack / lookup), `poll.poll` failure, dropped frame (oversized / decode error), or listener worker panic |
@@ -257,3 +258,5 @@ The hook is **not** per-client. A later `set` replaces the previous callback. Se
 4. If you bind on `0.0.0.0` or port `0`, set **`advertise`** to a reachable host (and optionally port `0` for rewrite) so peers dial the right address.
 5. For SQLite on a shared file, expect **`SQLITE_BUSY`** under contention; tune workload or timeout at the SQLite/OS level if needed ([backends.md](backends.md)).
 6. Lower **`lnr_set_max_message_size`** before `run` if the default 1 GiB framed-message cap is too high for your threat model.
+7. Run the same liner build on both ends of a connection: a sender with keep-alive cannot work with a listener built before it ([behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md), *Keep-alive: ping / pong*).
+8. Do not add your own heartbeat for idle connections: the sender already pings every second, and a peer that stops answering costs its connection after **3 s**.

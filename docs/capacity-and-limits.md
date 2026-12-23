@@ -112,6 +112,7 @@ These affect syscall batching, not the logical max message size.
 ### Send queue and timeouts
 
 - **`max_send_queue`** (default **`0` = unlimited**): max in-memory **unsent + unacked** messages **per peer slot** (includes at-least-once messages already written to TCP and awaiting the peer ACK). Full queue → `LNR_ERR_BUSY` / `LNR_SENDER_BUSY`.
+- Connection keep-alive: the sender pings a data connection after **1 s** of silence and closes it when a ping stays without a pong for **3 s** (crate constants; not runtime-tunable on the public API). That is two 8-byte frames per second per open data connection — see *Keep-alive: ping / pong* in [behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md).
 - Stream-check / would-block timeouts default to 10 s (crate constants; not runtime-tunable on the public API).
 
 ---

@@ -815,7 +815,8 @@ fn hello_ack(key: i32, ctx: &ReadCtx) -> HelloAck {
     ack
 }
 
-/// Write `wire[sent..]` of a hello-ack to the non-blocking `tcp` (mio leaves it so).
+/// Write `wire[sent..]` to the non-blocking `tcp` (mio leaves it so): a hello-ack, or a pong
+/// written whole in one call.
 /// `Ok(true)`: the whole frame is out. `Ok(false)`: the socket is full, the rest goes out on
 /// writability ([`Conn::WritingAck`]). `Err(())`: the peer is gone.
 fn push_hello_ack(tcp: &mut TcpStream, wire: &[u8], sent: &mut usize) -> Result<bool, ()> {
@@ -1194,6 +1195,13 @@ fn read_conn(tcp: &mut TcpStream,
             off += used;
             match outcome {
                 FeedOutcome::NeedMore => break,
+                FeedOutcome::Ping => {
+                    // The sender keeps the connection from idling; the same frame back proves the
+                    // listener is there. A pong that does not fit the socket is lost: the next
+                    // ping gets its own.
+                    let mut sent = 0;
+                    let _ = push_hello_ack(tcp, hello::ping_frame(), &mut sent);
+                }
                 FeedOutcome::Shutdown => {
                     is_shutdown = true;
                     break;
@@ -1756,6 +1764,7 @@ mod tests {
                     FeedOutcome::Frame { .. } => panic!("complete frame from header fragment"),
                     FeedOutcome::Shutdown => panic!("shutdown on header fragment"),
                     FeedOutcome::TooLarge { .. } => panic!("too large on header fragment"),
+                    FeedOutcome::Ping => panic!("ping from a header fragment"),
                 },
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {
                     if got_partial {
@@ -1798,6 +1807,7 @@ mod tests {
                         FeedOutcome::NeedMore => {}
                         FeedOutcome::Shutdown => panic!("shutdown finishing split frame"),
                         FeedOutcome::TooLarge { .. } => panic!("too large finishing split frame"),
+                        FeedOutcome::Ping => panic!("ping while finishing a split frame"),
                     }
                     if decoded.is_some() {
                         break;
@@ -2627,13 +2637,16 @@ mod tests {
 
         let total = 260usize;
         let mut clients: Vec<std::net::TcpStream> = Vec::with_capacity(total);
-        for _ in 0..total {
+        for i in 0..total {
             let s = std::net::TcpStream::connect(h.addr()).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
             clients.push(s);
+            // The listener is pumped by hand here, so take each connection in as it comes:
+            // once the kernel's listen queue is full it drops new connects, and they time out
+            // (CI runners) instead of waiting in the queue.
+            let accepted = i + 1;
+            h.pump_until(|h| h.conns.seq >= accepted);
         }
-
-        h.pump_until(|h| h.conns.seq >= total);
         assert_eq!(h.conns.map.len(), 256, "awaiting-key connections must be capped at 256");
         assert_eq!(h.conns.awaiting_count, 256);
 
@@ -2863,6 +2876,37 @@ mod tests {
         peer.write_all(&make_frame(10, 1, 50, false)).unwrap();
         peer.write_all(&make_frame(10, 1, 101, false)).unwrap();
         h.pump_until(|h| h.received(10) == vec![101]);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ping_between_data_frames_is_answered_with_the_same_frame() {
+        use std::io::{Read, Write};
+        let mut h = Harness::with_senders(&[10]);
+        let mut peer = std::net::TcpStream::connect(h.addr()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.write_all(&hello_frame(10)).unwrap();
+        // The harness pumps the poll loop by hand: nothing answers the hello until it runs.
+        h.pump_until(|h| h.slots.entries.contains_key(&10));
+        read_hello_ack(&mut peer);
+        let ping = crate::hello::ping_frame().to_vec();
+
+        // Cut in the middle, as a TCP may deliver it, between two data frames.
+        peer.write_all(&wire_frame(10, 1)).unwrap();
+        peer.write_all(&ping[..1]).unwrap();
+        h.pump_until(|h| h.received(10) == vec![1]);
+        peer.write_all(&ping[1..]).unwrap();
+        peer.write_all(&wire_frame(10, 2)).unwrap();
+        h.pump_until(|h| h.received(10) == vec![1, 2]);
+
+        let mut pong = vec![0u8; ping.len()];
+        peer.read_exact(&mut pong)
+            .expect("the pong follows the ping");
+        assert_eq!(pong, ping);
+        assert_eq!(
+            h.slots.entries[&10].cursor, 2,
+            "a ping is no message: the replay cursor belongs to the data frames alone"
+        );
     }
 
     #[cfg(feature = "sqlite")]

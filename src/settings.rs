@@ -38,6 +38,10 @@ pub const SENDER_HELLO_TIMEOUT_MS: u64 = 5 * 1000; // 5s
 /// not answer), the next hello to that address waits this long; a refused connection is retried
 /// on the next call.
 pub const SENDER_HELLO_RETRY_THROTTLE_MS: u64 = 5 * 1000; // 5s
+/// Silence on a data connection after which the sender writes a ping; the listener answers with a pong.
+pub const SENDER_PING_INTERVAL_MS: u64 = 1 * 1000; // 1s
+/// How long the oldest ping without a pong may stay unanswered before the connection is redone.
+pub const SENDER_PONG_TIMEOUT_MS: u64 = 3 * 1000; // 3s
 
 /// How long a peer has to drain a hello-ack that did not fit the socket buffers (a topic table
 /// of many hundred entries), counted from its hello; then the connection is closed. The poll

@@ -170,6 +170,12 @@ struct WriteStream{
     /// the longest pause ([`settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS`]) counts as the next of them.
     backoff: ReconnectBackoff,
     opened_at: Instant,
+    /// Last write through the socket, data or ping: a connection silent for
+    /// [`settings::SENDER_PING_INTERVAL_MS`] is pinged (`ping_idle_streams`).
+    last_write: Instant,
+    /// When the oldest ping without a pong was written; `None` while no ping is unanswered. One
+    /// unanswered for [`settings::SENDER_PONG_TIMEOUT_MS`] costs the connection.
+    pong_wait_since: Option<Instant>,
 }
 impl WriteStream {
     pub fn new() -> WriteStream {
@@ -187,6 +193,8 @@ impl WriteStream {
             is_closed: true,
             backoff: ReconnectBackoff::default(),
             opened_at: Instant::now(),
+            last_write: Instant::now(),
+            pong_wait_since: None,
             wire: None,
             unacked: VecDeque::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -379,9 +387,13 @@ impl Sender {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut prev_time: [u64; 2] = [common::current_time_ms(); 2];
                 let mut ppl_wait = false;
-        // Earliest retry of an address in reconnect backoff (see [`ReconnectBackoff`]).
-        let mut retry_at: Option<Instant> = None;
-                while !is_close_.load(Ordering::Acquire){ // write delay cycle
+                // Earliest retry of an address in reconnect backoff (see [`ReconnectBackoff`]).
+                let mut retry_at: Option<Instant> = None;
+                // The ping step runs at most once per maintenance period: under load every send wakes
+                // this loop, and the step costs a read on every open connection.
+                let mut ping_turn_at = Instant::now();
+                while !is_close_.load(Ordering::Acquire) {
+                    // write delay cycle
                     let (lock, cvar) = &*delay_write_cvar_;
                     let mut can_write;
                     {
@@ -461,6 +473,12 @@ impl Sender {
                         &status_emitter_thread,
                         &is_new_addr_,
                     );
+                    if ping_turn_at.elapsed()
+                        >= Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS)
+                    {
+                        ping_turn_at = Instant::now();
+                        ping_idle_streams(&streams, ping_turn_at);
+                    }
                 }
             })) {
                 is_alive_thread.store(false, Ordering::Release);
@@ -1388,14 +1406,17 @@ fn update_last_mess_number(streams: &mut WriteStreamList,
                            mempools: &Arc<Mutex<MempoolList>>,
                            status_emitter: &StatusEmitter){
     // A peer that closed after its write, or between the check before the write and the write
-    // itself, is noticed here: nothing else reads a data socket. Checked for streams that wait
-    // for an ack and only while nobody writes through the socket.
+    // itself, is noticed here. Checked for streams that wait for an ack and only while nobody
+    // writes through the socket. A pong read here is taken off the socket, so it clears the
+    // ping wait here as well.
     for stream_lock in streams.iter() {
         if let Ok(mut stream) = stream_lock.lock() {
             if !stream.is_active && !stream.is_closed && !stream.has_close_request && !stream.unacked.is_empty() {
                 if let Some(tcp) = stream.stream.as_ref() {
-                    if peer_closed(tcp) {
-                        stream.has_close_request = true;
+                    match read_pongs(tcp) {
+                        SocketRead::Closed => stream.has_close_request = true,
+                        SocketRead::Pong => stream.pong_wait_since = None,
+                        SocketRead::Silent => {}
                     }
                 }
             }
@@ -1668,20 +1689,26 @@ fn append_streams(streams: &mut WriteStreamList,
                 }
                 let wire = Arc::new(Mutex::new(PeerWire::new(&ack, topic_keys.clone())));
                 peers.connected(addr.ix, &addr.address, &ack, &wire);
-                let wstream = WriteStream{ix: addr.ix,
-                                                       connection_key: addr.connection_key,
-                                                       address: addr.address.clone(),
-                                                       topic: addr.topic.clone(),
-                                                       listener_name: addr.listener_name.clone(),
-                                                       stream: Arc::new(Some(stream)),
-                                                       last_send_mess_number: last_ack_mess_number,
-                                                       last_mess_number: last_ack_mess_number,
-                                                       is_active: false, has_close_request: false, is_closed: false,
-                                                       unacked: VecDeque::new(),
-                                                       unacked_count: addr.unacked_count.clone(),
-                                                       backoff: addr.backoff.connected(),
-                                                       opened_at: Instant::now(),
-                                                       wire: Some(wire)};
+                let wstream = WriteStream {
+                    ix: addr.ix,
+                    connection_key: addr.connection_key,
+                    address: addr.address.clone(),
+                    topic: addr.topic.clone(),
+                    listener_name: addr.listener_name.clone(),
+                    stream: Arc::new(Some(stream)),
+                    last_send_mess_number: last_ack_mess_number,
+                    last_mess_number: last_ack_mess_number,
+                    is_active: false,
+                    has_close_request: false,
+                    is_closed: false,
+                    unacked: VecDeque::new(),
+                    unacked_count: addr.unacked_count.clone(),
+                    backoff: addr.backoff.connected(),
+                    opened_at: Instant::now(),
+                    wire: Some(wire),
+                    last_write: Instant::now(),
+                    pong_wait_since: None,
+                };
                 while addr.ix >= streams.len() {
                     streams.push(Arc::new(Mutex::new(WriteStream::new())));
                 }
@@ -1823,6 +1850,7 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
         let status_on_panic = status_emitter.clone();
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let mut is_shutdown = false;
+            let mut got_pong = false;
             let (ix, mut last_send_mess_number, arc_stream, wire) = match stream.lock() {
                 Ok(s) => (s.ix, s.last_send_mess_number, s.stream.clone(), s.wire.clone()),
                 Err(_) => {
@@ -1845,12 +1873,15 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
                         return;
                     }
                 };
-                // The peer may have closed while this stream was idle. Nothing reads this
-                // socket, so that is seen only when a write fails, and the first write after
-                // the peer's close succeeds: one at-least-once message would wait for its ack
-                // on a dead socket until the next one is sent.
-                if peer_closed(tcp_stream) {
-                    is_shutdown = true;
+                // The peer may have closed while this stream was idle. Without a read that is
+                // seen only when a write fails, and the first write after the peer's close
+                // succeeds: one at-least-once message would wait for its ack on a dead socket
+                // until the next one is sent. The pongs sent meanwhile are read off first, or
+                // they would hide the close.
+                match read_pongs(tcp_stream) {
+                    SocketRead::Closed => is_shutdown = true,
+                    SocketRead::Pong => got_pong = true,
+                    SocketRead::Silent => {}
                 }
                 // Holds every message drained from the slot so an unwind returns them in order.
                 let mut guard = WriteBatchGuard {
@@ -2003,7 +2034,11 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
             if let Ok(mut stream) = stream.lock(){
                 stream.last_send_mess_number = last_send_mess_number;
                 stream.is_active = false;
-                if is_shutdown{ 
+                stream.last_write = Instant::now();
+                if got_pong {
+                    stream.pong_wait_since = None;
+                }
+                if is_shutdown {
                     stream.has_close_request = true;
                 }
             }
@@ -2029,28 +2064,120 @@ fn write_stream(stream: &Arc<Mutex<WriteStream>>,
     });
 }
 
-/// Whether the peer has closed its end of the stream. Nothing reads a data socket, so the
-/// peer's FIN is otherwise noticed only by a failed write. `peek` leaves pending bytes in
-/// place; "nothing to read" means the peer is still there.
-fn peer_closed(tcp_stream: &TcpStream) -> bool {
-    let _ = tcp_stream.set_nonblocking(true);
-    let closed = peek_error_means_closed(&tcp_stream.peek(&mut [0u8; 1]));
-    let _ = tcp_stream.set_nonblocking(false);
-    closed
+/// What reading a data socket finds. After the hello-ack the listener writes pongs only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketRead {
+    /// Nothing to read, and the peer has not closed.
+    Silent,
+    /// Bytes from the listener: a pong.
+    Pong,
+    /// EOF, a reset or another hard error: the peer is gone.
+    Closed,
 }
 
-/// What a `peek` on a data socket says about its peer: EOF, a reset or another hard error mean
-/// the peer is gone; "nothing to read yet" (`WouldBlock`, `TimedOut`) and an interrupted call
-/// leave it open.
-fn peek_error_means_closed(peeked: &std::io::Result<usize>) -> bool {
-    match peeked {
-        Ok(0) => true,
-        Ok(_) => false,
-        Err(err) => !matches!(
-            err.kind(),
-            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
-        ),
+/// Reads the pongs off a data socket without blocking and leaves it blocking again. Every byte
+/// is taken, so the peer's close behind a pong is seen in the same call.
+fn read_pongs(mut tcp_stream: &TcpStream) -> SocketRead {
+    let _ = tcp_stream.set_nonblocking(true);
+    let mut buf = [0u8; 256];
+    let mut read = SocketRead::Silent;
+    loop {
+        match tcp_stream.read(&mut buf) {
+            Ok(0) => {
+                read = SocketRead::Closed;
+                break;
+            }
+            Ok(_) => read = SocketRead::Pong,
+            Err(err) => {
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) {
+                    read = SocketRead::Closed;
+                }
+                break;
+            }
+        }
     }
+    let _ = tcp_stream.set_nonblocking(false);
+    read
+}
+
+/// Keeps every idle data connection alive and tells a silent peer from a gone one:
+/// a connection silent for [`settings::SENDER_PING_INTERVAL_MS`] gets a ping, the listener answers
+/// with a pong, and the oldest ping left unanswered for [`settings::SENDER_PONG_TIMEOUT_MS`]
+/// costs the connection (`has_close_request`, then the usual close path). Called while no write
+/// task is on the stream, so the socket is not shared. `now` is the loop's clock.
+fn ping_idle_streams(streams: &WriteStreamList, now: Instant) {
+    let interval = Duration::from_millis(settings::SENDER_PING_INTERVAL_MS);
+    let timeout = Duration::from_millis(settings::SENDER_PONG_TIMEOUT_MS);
+    for stream_lock in streams.iter() {
+        let mut stream = stream_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if stream.is_active || stream.has_close_request || stream.is_closed {
+            continue;
+        }
+        // The socket on its own handle: the stream is written to below while it is used.
+        let handle = stream.stream.clone();
+        let Some(tcp) = handle.as_ref() else {
+            continue;
+        };
+        match read_pongs(tcp) {
+            SocketRead::Closed => {
+                stream.has_close_request = true;
+                continue;
+            }
+            SocketRead::Pong => stream.pong_wait_since = None,
+            SocketRead::Silent => {}
+        }
+        if stream
+            .pong_wait_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= timeout)
+        {
+            stream.has_close_request = true;
+            continue;
+        }
+        if now.saturating_duration_since(stream.last_write) < interval {
+            continue;
+        }
+        // `WouldBlock` is the peer not reading: nothing was written, the next turn tries again.
+        match write_ping(tcp) {
+            Ok(true) => {
+                stream.last_write = now;
+                stream.pong_wait_since.get_or_insert(now);
+            }
+            Ok(false) => {}
+            Err(_) => stream.has_close_request = true,
+        }
+    }
+}
+
+/// Writes one ping without blocking: `Ok(false)` when the socket had no room and nothing was
+/// written. The socket is blocking again when this returns.
+fn write_ping(mut tcp_stream: &TcpStream) -> std::io::Result<bool> {
+    let _ = tcp_stream.set_nonblocking(true);
+    let frame = hello::ping_frame();
+    let mut written = 0;
+    let sent = loop {
+        match tcp_stream.write(&frame[written..]) {
+            // Not with this socket, but a partial ping would be worse than a closed connection.
+            Ok(0) => break Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "ping")),
+            Ok(len) => {
+                written += len;
+                if written == frame.len() {
+                    break Ok(true);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                break if written == 0 { Ok(false) } else { Err(err) };
+            }
+            Err(err) => break Err(err),
+        }
+    };
+    let _ = tcp_stream.set_nonblocking(false);
+    sent
 }
 
 fn write_stream_route_labels(stream: &Arc<Mutex<WriteStream>>) -> (String, String) {
@@ -2482,6 +2609,8 @@ mod tests {
             last_mess_number: 0,
             is_active: false,
             has_close_request: false,
+            last_write: Instant::now(),
+            pong_wait_since: None,
             is_closed: false,
             unacked: VecDeque::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2552,6 +2681,8 @@ mod tests {
             last_mess_number: 0,
             is_active: false,
             has_close_request: false,
+            last_write: Instant::now(),
+            pong_wait_since: None,
             is_closed: false,
             unacked: VecDeque::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2620,6 +2751,8 @@ mod tests {
             last_mess_number: 0,
             is_active: false,
             has_close_request: false,
+            last_write: Instant::now(),
+            pong_wait_since: None,
             is_closed: false,
             unacked: VecDeque::new(),
             unacked_count: unacked_count.clone(),
@@ -2691,6 +2824,8 @@ mod tests {
             last_mess_number: 0,
             is_active: false,
             has_close_request: false,
+            last_write: Instant::now(),
+            pong_wait_since: None,
             is_closed: false,
             unacked: VecDeque::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2770,6 +2905,8 @@ mod tests {
             last_mess_number: 0,
             is_active: false,
             has_close_request: false,
+            last_write: Instant::now(),
+            pong_wait_since: None,
             is_closed: false,
             unacked: VecDeque::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -2796,22 +2933,445 @@ mod tests {
         assert_eq!(slot, vec![1, 2], "unacked go back ahead of unsent for check_streams_close");
     }
 
+    /// Both ends of an open TCP connection: `0` the sender's socket, `1` the listener's.
+    fn connected_sockets() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    /// An open data connection in a stream list, as `append_streams` leaves it: idle, just written to.
+    fn idle_streams(socket: TcpStream) -> WriteStreamList {
+        let mut ws = WriteStream::new();
+        ws.connection_key = 7;
+        ws.stream = Arc::new(Some(socket));
+        ws.has_close_request = false;
+        ws.is_closed = false;
+        vec![Arc::new(Mutex::new(ws))]
+    }
+
+    /// Everything the peer can read right now.
+    fn read_all(socket: &mut TcpStream) -> Vec<u8> {
+        let _ = socket.set_nonblocking(true);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        while let Ok(len) = std::io::Read::read(socket, &mut buf) {
+            if len == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..len]);
+        }
+        let _ = socket.set_nonblocking(false);
+        out
+    }
+
+    fn close_requested(streams: &WriteStreamList) -> bool {
+        streams.iter().any(|s| s.lock().unwrap().has_close_request)
+    }
+
+    /// A connection is pinged once it has been silent for the interval, not sooner; the ping is
+    /// a write, and the wait for its pong starts with it.
     #[test]
-    fn peek_result_closed_only_for_eof_or_hard_error() {
-        use std::io::ErrorKind;
-        assert!(peek_error_means_closed(&Ok(0)), "EOF: the peer closed");
-        assert!(!peek_error_means_closed(&Ok(1)), "pending bytes: the peer is there");
-        for kind in [ErrorKind::WouldBlock, ErrorKind::TimedOut, ErrorKind::Interrupted] {
-            assert!(!peek_error_means_closed(&Err(std::io::Error::new(kind, "again"))), "{:?}", kind);
+    fn ping_is_written_once_the_connection_has_been_silent_for_the_interval() {
+        let interval = Duration::from_millis(settings::SENDER_PING_INTERVAL_MS);
+        let (socket, mut peer) = connected_sockets();
+        let streams = idle_streams(socket);
+        let now = Instant::now();
+        ping_idle_streams(&streams, now);
+        assert!(
+            read_all(&mut peer).is_empty(),
+            "a connection just written to is not pinged"
+        );
+
+        streams[0].lock().unwrap().last_write = now - (interval - Duration::from_millis(1));
+        ping_idle_streams(&streams, now);
+        assert!(
+            read_all(&mut peer).is_empty(),
+            "1 ms short of the interval: no ping"
+        );
+
+        streams[0].lock().unwrap().last_write = now - interval;
+        ping_idle_streams(&streams, now);
+        assert_eq!(read_all(&mut peer), hello::ping_frame(), "one ping frame");
+        let stream = streams[0].lock().unwrap();
+        assert_eq!(
+            stream.last_write, now,
+            "the silence starts over with the ping"
+        );
+        assert_eq!(stream.pong_wait_since, Some(now));
+        assert!(!stream.has_close_request);
+    }
+
+    /// A pong ends the wait for it; the oldest ping left unanswered for the pong timeout costs
+    /// the connection.
+    #[test]
+    fn pong_clears_the_wait_and_a_missing_one_closes_the_connection() {
+        let timeout = Duration::from_millis(settings::SENDER_PONG_TIMEOUT_MS);
+        let (socket, mut peer) = connected_sockets();
+        let streams = idle_streams(socket);
+        let now = Instant::now();
+        {
+            let mut stream = streams[0].lock().unwrap();
+            stream.last_write = now;
+            stream.pong_wait_since = Some(now - (timeout - Duration::from_millis(1)));
         }
-        for kind in [
-            ErrorKind::ConnectionReset,
-            ErrorKind::ConnectionAborted,
-            ErrorKind::BrokenPipe,
-            ErrorKind::Other,
-        ] {
-            assert!(peek_error_means_closed(&Err(std::io::Error::new(kind, "gone"))), "{:?}", kind);
+        ping_idle_streams(&streams, now);
+        assert!(
+            !close_requested(&streams),
+            "1 ms short of the timeout: the peer may still answer"
+        );
+
+        std::io::Write::write_all(&mut peer, hello::ping_frame()).unwrap();
+        ping_idle_streams(&streams, now);
+        assert_eq!(
+            streams[0].lock().unwrap().pong_wait_since,
+            None,
+            "the pong ends the wait"
+        );
+        assert!(
+            read_all(&mut peer).is_empty(),
+            "no ping: the silence is under the interval"
+        );
+
+        streams[0].lock().unwrap().pong_wait_since = Some(now - timeout);
+        ping_idle_streams(&streams, now);
+        assert!(
+            close_requested(&streams),
+            "no pong for the pong timeout: the connection is redone"
+        );
+    }
+
+    /// A ping sent while an older one is still unanswered does not start a new wait: the pong
+    /// timeout counts from the oldest ping without an answer.
+    #[test]
+    fn second_ping_keeps_the_wait_of_the_first_unanswered_one() {
+        let interval = Duration::from_millis(settings::SENDER_PING_INTERVAL_MS);
+        let timeout = Duration::from_millis(settings::SENDER_PONG_TIMEOUT_MS);
+        let (socket, mut peer) = connected_sockets();
+        let streams = idle_streams(socket);
+        let now = Instant::now();
+        let first_ping = now - Duration::from_secs(2);
+        {
+            let mut stream = streams[0].lock().unwrap();
+            stream.last_write = now - interval;
+            stream.pong_wait_since = Some(first_ping);
         }
+        ping_idle_streams(&streams, now);
+        assert_eq!(
+            read_all(&mut peer),
+            hello::ping_frame(),
+            "the interval passed since the last write: a ping goes out"
+        );
+        assert_eq!(
+            streams[0].lock().unwrap().pong_wait_since,
+            Some(first_ping),
+            "the wait stays dated by the first ping that is still unanswered"
+        );
+        assert!(
+            !close_requested(&streams),
+            "2 s without a pong is under the pong timeout"
+        );
+
+        ping_idle_streams(&streams, first_ping + timeout);
+        assert!(
+            close_requested(&streams),
+            "the pong timeout counts from the first unanswered ping, not from the last one"
+        );
+    }
+
+    /// A data connection in the state the update reads sockets in: the stream (`0` of the list)
+    /// has an unacked message and waits for a pong. The peer's end of the socket comes first.
+    #[cfg(feature = "sqlite")]
+    fn unacked_stream_waiting_for_a_pong() -> (
+        TcpStream,
+        WriteStreamList,
+        Arc<Mutex<dyn Store>>,
+        Arc<Mutex<MessList>>,
+        Arc<Mutex<MempoolList>>,
+    ) {
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_client = TcpStream::connect(live.local_addr().unwrap()).unwrap();
+        let (live_server, _) = live.accept().unwrap();
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_pong_update_test", ":memory:").unwrap(),
+        ));
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let mut ws_live = WriteStream::new();
+        ws_live.ix = 0;
+        ws_live.connection_key = 33;
+        ws_live.stream = Arc::new(Some(live_server));
+        ws_live.is_closed = false;
+        ws_live.has_close_request = false;
+        ws_live
+            .unacked
+            .push_back(Message::new(mempool.clone(), 33, 1, 5, b"sent", true).unwrap());
+        ws_live.sync_unacked_count();
+        ws_live.pong_wait_since = Some(Instant::now());
+        let streams: WriteStreamList = vec![Arc::new(Mutex::new(ws_live))];
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool]));
+        (live_client, streams, db, messages, mempools)
+    }
+
+    /// The update reads idle sockets of streams with unacked messages and takes a pong off
+    /// there. It ends the ping wait as well: after a slow loop turn the update runs before
+    /// the ping step, which would time out a healthy connection on a pong it never saw.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn update_last_mess_number_ends_the_ping_wait_with_the_pong_it_reads() {
+        let (mut live_client, mut streams, db, messages, mempools) =
+            unacked_stream_waiting_for_a_pong();
+
+        std::io::Write::write_all(&mut live_client, hello::ping_frame()).unwrap();
+        update_last_mess_number(
+            &mut streams,
+            &db,
+            &messages,
+            &mempools,
+            &StatusEmitter::new(),
+        );
+        let stream = streams[0].lock().unwrap();
+        assert_eq!(
+            stream.pong_wait_since, None,
+            "the pong is consumed here, so the wait ends here"
+        );
+        assert!(
+            !stream.has_close_request,
+            "the peer is alive and has answered"
+        );
+    }
+
+    /// The twin of the test above without the pong: a silent socket ends nothing. A wait cleared
+    /// here on every turn could never time out, and a peer that stopped answering but keeps its
+    /// connection open would hold it for good.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn update_last_mess_number_keeps_the_ping_wait_while_the_socket_is_silent() {
+        let (silent_peer, mut streams, db, messages, mempools) =
+            unacked_stream_waiting_for_a_pong();
+        let since = streams[0]
+            .lock()
+            .unwrap()
+            .pong_wait_since
+            .expect("the stream waits for a pong");
+        update_last_mess_number(
+            &mut streams,
+            &db,
+            &messages,
+            &mempools,
+            &StatusEmitter::new(),
+        );
+        let stream = streams[0].lock().unwrap();
+        assert_eq!(
+            stream.pong_wait_since,
+            Some(since),
+            "nothing was read off the socket, so the wait goes on"
+        );
+        assert!(
+            !stream.has_close_request,
+            "the peer closed nothing: its end of the connection is open"
+        );
+        assert_eq!(
+            stream.unacked.len(),
+            1,
+            "the message is still unacknowledged"
+        );
+        drop(silent_peer);
+    }
+
+    /// After the pong timeout the connection takes the usual close path: the route is reported
+    /// lost and the address is back in the connect queue for an immediate reconnect.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn missing_pong_loses_the_route_and_queues_a_reconnect() {
+        use crate::UData;
+        use std::ffi::CStr;
+
+        #[derive(Default)]
+        struct StatusLog(Mutex<Vec<(i32, String)>>);
+
+        extern "C" fn status_log_cb(
+            kind: i32,
+            _topic: *const i8,
+            _peer: *const i8,
+            message: *const i8,
+            udata: *mut libc::c_void,
+        ) {
+            if udata.is_null() {
+                return;
+            }
+            let message = if message.is_null() {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(message).to_string_lossy().into_owned() }
+            };
+            let log = unsafe { &*udata.cast::<StatusLog>() };
+            log.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((kind, message));
+        }
+
+        let timeout = Duration::from_millis(settings::SENDER_PONG_TIMEOUT_MS);
+        let (socket, peer) = connected_sockets();
+        let addr = peer.local_addr().unwrap().to_string();
+        let mut streams = idle_streams(socket);
+        streams[0].lock().unwrap().address = addr.clone();
+        streams[0].lock().unwrap().pong_wait_since = Some(Instant::now() - timeout);
+        ping_idle_streams(&streams, Instant::now());
+        assert!(close_requested(&streams), "no pong for the pong timeout");
+
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool]));
+        let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_ping_pong_test", ":memory:").unwrap(),
+        ));
+        let log = StatusLog::default();
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(
+            Some(status_log_cb),
+            UData((&log as *const StatusLog) as *mut libc::c_void),
+        );
+        let addrs_new: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
+        let is_new_addr = Arc::new(AtomicBool::new(false));
+
+        check_streams_close(
+            &mut streams,
+            &addrs_new,
+            &db,
+            &messages,
+            &mempools,
+            &emitter,
+            &is_new_addr,
+        );
+
+        assert!(streams[0].lock().unwrap().is_closed);
+        assert!(
+            is_new_addr.load(Ordering::Relaxed),
+            "the reconnect is not left to the 10 s round"
+        );
+        let queued = addrs_new.lock().unwrap();
+        assert_eq!(queued.len(), 1, "the address is back in the connect queue");
+        assert_eq!(queued[0].address, addr);
+        drop(queued);
+        let log = log.0.lock().unwrap();
+        assert_eq!(log.len(), 1, "one status: {:?}", *log);
+        assert_eq!(log[0].0, LNR_SENDER_ROUTE_LOST);
+        assert!(
+            log[0].1.contains(&addr),
+            "the status names the address: {}",
+            log[0].1
+        );
+    }
+
+    /// A stream a write task is on is left alone: the socket is the task's, whatever became of
+    /// the peer and of the wait for a pong.
+    #[test]
+    fn ping_leaves_a_stream_that_is_being_written_alone() {
+        let (socket, peer) = connected_sockets();
+        let streams = idle_streams(socket);
+        {
+            let mut stream = streams[0].lock().unwrap();
+            stream.is_active = true;
+            stream.last_write -= Duration::from_secs(10);
+            stream.pong_wait_since = Some(Instant::now() - Duration::from_secs(10));
+        }
+        drop(peer);
+        ping_idle_streams(&streams, Instant::now());
+        let stream = streams[0].lock().unwrap();
+        assert!(
+            !stream.has_close_request,
+            "no verdict while the write task holds the stream"
+        );
+        assert!(stream.pong_wait_since.is_some());
+    }
+
+    /// An idle connection sees its peer close without any write: after nothing, and right behind
+    /// the pong the peer sent last.
+    #[cfg(unix)]
+    #[test]
+    fn idle_connection_sees_the_peer_gone() {
+        let (socket, peer) = connected_sockets();
+        let streams = idle_streams(socket);
+        drop(peer);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                ping_idle_streams(&streams, Instant::now());
+                close_requested(&streams)
+            }),
+            "the peer's close is seen without a write"
+        );
+
+        let (socket, mut peer) = connected_sockets();
+        let streams = idle_streams(socket);
+        std::io::Write::write_all(&mut peer, hello::ping_frame()).unwrap();
+        drop(peer);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                ping_idle_streams(&streams, Instant::now());
+                close_requested(&streams)
+            }),
+            "the close behind the last pong is seen: the pong is read off first"
+        );
+    }
+
+    /// A write task dates the connection from its write and takes the pong the peer sent before it.
+    #[test]
+    fn write_task_renews_the_silence_timer_and_takes_the_pong() {
+        let (socket, mut peer) = connected_sockets();
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
+        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
+        let mess = Message::new(mempool.clone(), 777, 42, 1, b"hello", false).unwrap();
+        messages.lock().unwrap()[0] = Some(vec![mess]);
+        let streams = idle_streams(socket);
+        let old_write = {
+            let mut stream = streams[0].lock().unwrap();
+            stream.last_write -= Duration::from_secs(10);
+            stream.pong_wait_since = Some(Instant::now());
+            stream.last_write
+        };
+        std::io::Write::write_all(&mut peer, hello::ping_frame()).unwrap();
+
+        let cvar: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+        write_stream(
+            &streams[0],
+            &messages,
+            &mempools,
+            cvar,
+            StatusEmitter::new(),
+        );
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                let stream = streams[0].lock().unwrap();
+                stream.last_send_mess_number >= 1 && !stream.is_active
+            }),
+            "write_stream didn't finish in time"
+        );
+        {
+            let stream = streams[0].lock().unwrap();
+            assert!(
+                stream.last_write > old_write,
+                "the write is the start of the silence"
+            );
+            assert_eq!(
+                stream.pong_wait_since, None,
+                "the pong is taken by the write task"
+            );
+            assert!(!stream.has_close_request);
+        }
+        let recv_mempool = Arc::new(Mutex::new(Mempool::new()));
+        let mut shutdown = false;
+        let received =
+            Message::from_stream(&recv_mempool, &mut peer.try_clone().unwrap(), &mut shutdown)
+                .expect("the message");
+        assert_eq!(received.number_mess, 1);
+        assert!(
+            read_all(&mut peer).is_empty(),
+            "and no ping after it: the connection was just written to"
+        );
     }
 
     /// The peer sets `SO_LINGER 0` and closes: its RST, not a FIN, is what the socket reports.
@@ -2835,7 +3395,8 @@ mod tests {
         assert_eq!(rc, 0, "SO_LINGER 0");
         drop(client);
         assert!(
-            wait_until(Duration::from_secs(2), || peer_closed(&server)),
+            wait_until(Duration::from_secs(2), || read_pongs(&server)
+                == SocketRead::Closed),
             "an RST from the peer is seen as a closed connection"
         );
     }
@@ -2850,7 +3411,8 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (server, _) = listener.accept().unwrap();
         drop(client);
-        assert!(wait_until(Duration::from_secs(2), || peer_closed(&server)));
+        assert!(wait_until(Duration::from_secs(2), || read_pongs(&server)
+            == SocketRead::Closed));
         let idle = server.try_clone().unwrap();
         let writing = server.try_clone().unwrap();
 
@@ -2903,7 +3465,8 @@ mod tests {
         // The peer closed after the write: no write fails, only its FIN tells.
         drop(closed_client);
         assert!(
-            wait_until(Duration::from_secs(2), || peer_closed(&closed_server)),
+            wait_until(Duration::from_secs(2), || read_pongs(&closed_server)
+                == SocketRead::Closed),
             "the peer's FIN should be seen"
         );
 
@@ -2951,7 +3514,8 @@ mod tests {
         // The peer closes while the stream is idle: only its FIN tells, no write fails yet.
         drop(client);
         assert!(
-            wait_until(Duration::from_secs(2), || peer_closed(&server)),
+            wait_until(Duration::from_secs(2), || read_pongs(&server)
+                == SocketRead::Closed),
             "the peer's FIN should be seen"
         );
 
@@ -2973,6 +3537,8 @@ mod tests {
             last_mess_number: 0,
             is_active: false,
             has_close_request: false,
+            last_write: Instant::now(),
+            pong_wait_since: None,
             is_closed: false,
             unacked: VecDeque::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -3069,6 +3635,8 @@ mod tests {
             last_mess_number: 0,
             is_active: false,
             has_close_request: false,
+            last_write: Instant::now(),
+            pong_wait_since: None,
             is_closed: false,
             unacked: VecDeque::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),

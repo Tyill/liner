@@ -12,6 +12,11 @@
 //! The hello-ack carries the listener's whole topic table, so its length depends on the
 //! table: the reader takes the entry count from the fixed part and checks the length
 //! against it ([`ack_topics_count`]).
+//!
+//! A ping/pong frame is the same frame in both directions: the sender writes it on an idle
+//! connection, the listener answers with it. Its body is a magic only, 4 bytes ([`PING_BODY_LEN`]),
+//! a length no data frame has (the shortest message body is 21 bytes), so the reader tells it by
+//! the length prefix alone.
 
 use std::fmt;
 
@@ -28,6 +33,7 @@ pub const HELLO_VERSION: u16 = 1;
 
 const MAGIC_HELLO: u32 = 0x4C4E_5248; // "LNRH"
 const MAGIC_ACK: u32 = 0x4C4E_5241; // "LNRA"
+const MAGIC_PING: u32 = 0x4C4E_5250; // "LNRP"
 const LEN_PREFIX: usize = std::mem::size_of::<u32>();
 const ACK_ENTRY_LEN: usize = std::mem::size_of::<i32>() + HELLO_TOPIC_LEN;
 const ACK_FIXED_LEN: usize = 4 + 2 + 1 + 1 + 4 + HELLO_NAME_LEN + HELLO_ADDR_LEN + 2;
@@ -48,6 +54,30 @@ pub const fn ack_body_len(topics: usize) -> usize {
 /// Frame length (length prefix included) of a hello-ack with `topics` table entries.
 pub const fn ack_frame_len(topics: usize) -> usize {
     LEN_PREFIX + ack_body_len(topics)
+}
+
+/// Body length of a ping/pong frame: the magic, nothing else.
+pub const PING_BODY_LEN: usize = LEN_PREFIX;
+
+const fn ping_frame_bytes() -> [u8; LEN_PREFIX + PING_BODY_LEN] {
+    let len = (PING_BODY_LEN as u32).to_be_bytes();
+    let magic = MAGIC_PING.to_be_bytes();
+    [
+        len[0], len[1], len[2], len[3], magic[0], magic[1], magic[2], magic[3],
+    ]
+}
+
+/// A whole ping/pong frame: `[u32 length = 4]["LNRP"]`.
+pub const PING_FRAME: [u8; LEN_PREFIX + PING_BODY_LEN] = ping_frame_bytes();
+
+/// The whole ping/pong frame, to write as it is.
+pub fn ping_frame() -> &'static [u8] {
+    &PING_FRAME
+}
+
+/// Whether the body of a frame of [`PING_BODY_LEN`] is the ping magic.
+pub fn is_ping_body(body: &[u8]) -> bool {
+    body == MAGIC_PING.to_be_bytes()
 }
 
 /// Number of table entries of a hello-ack with body length `body_len`; `None` when no valid

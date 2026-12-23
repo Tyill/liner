@@ -128,6 +128,7 @@
 
 - Значение **`0`** отвергается (`FALSE` / `false`), кроме **`max_send_queue`**, где **`0` = без лимита**.
 - Лучше задавать **до** `run`. Менять позже можно, но новые значения видят только **новые** кадры / enqueue.
+- Keep-alive соединения не настраивается: sender пингует соединение данных после **1 с** тишины и закрывает его, если ping остаётся без pong **3 с** (`SENDER_PING_INTERVAL_MS` / `SENDER_PONG_TIMEOUT_MS`, константы крейта, не публичные tunables) — см. *Keep-alive: ping / pong* в [behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md).
 - Таймауты stream-check / would-block остаются **10 с** (константы крейта, не публичные tunables).
 - Подробности и заметки по DoS: [capacity-and-limits.md](capacity-and-limits.md).
 
@@ -223,7 +224,7 @@ void (*)(int kind, const char* topic, const char* peer, const char* message, lnr
 | `LNR_PEER_DISCONNECTED` (2) | Teardown пира / `client_disconnected` |
 | `LNR_PEER_SUBSCRIBED` (3) | Peer `subscribe` |
 | `LNR_PEER_UNSUBSCRIBED` (4) | Peer `unsubscribe` |
-| `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** сбой TCP connect или закрытие потока |
+| `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** сбой TCP connect или закрытие потока, в том числе закрытие из-за ping, оставшегося без pong **3 с** (keep-alive: [behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md)) |
 | `LNR_SENDER_STORE_ERROR` (6) | **Sender:** фоновая ошибка хранилища (reconnect / persist) |
 | `LNR_SENDER_SEND_ERROR` (7) | **Sender:** сбой write/flush после принятого send или паника рабочего потока sender |
 | `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** фоновая ошибка хранилища (ack / lookup), сбой `poll.poll`, отброшенный кадр (превышен лимит размера / ошибка декодирования) или паника рабочего потока listener |
@@ -257,3 +258,5 @@ Hook **не** привязан к клиенту. Повторный `set` за�
 4. Если bind на `0.0.0.0` или порт `0`, задайте **advertise** на достижимый host (и при желании порт `0` для подстановки), чтобы пиры звонили по правильному адресу.
 5. Для SQLite на **общем** файле ожидайте **`SQLITE_BUSY`** при конкуренции; настройте нагрузку или таймаут на уровне SQLite/ОС при необходимости ([backends.md](backends.md)).
 6. Снизьте **`lnr_set_max_message_size`** до `run`, если потолок 1 ГиБ на кадр слишком высок для вашей модели угроз.
+7. Держите на обоих концах соединения одну сборку liner: sender с keep-alive не работает с листенером, собранным до него ([behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md), *Keep-alive: ping / pong*).
+8. Не добавляйте свой heartbeat для простаивающих соединений: sender уже пингует каждую секунду, а пир, который перестал отвечать, теряет соединение через **3 с**.

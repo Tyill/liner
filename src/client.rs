@@ -6184,18 +6184,35 @@ mod tests {
             entered: (Mutex::new(false), Condvar::new()),
             release: (Mutex::new(false), Condvar::new()),
         });
+        // The new session listens on a new port. Until the sender has switched the peer's slot
+        // from the connection the stopped session closed to the new one, a best-effort message
+        // queued for that peer is lost with the old connection, as on any connection that dies
+        // under a send: written into the closed socket, or freed with the old connection's queue
+        // when the sender gets to closing it. That takes the sender up to about 100 ms, whether
+        // it notices the closed socket itself or learns the new address from the listener's
+        // `client_connected`. So the message is sent again until the new session gets it; a copy
+        // that arrives late finds the gate open.
         assert!(recv.run(gate_cb, UData((&*ctx2 as *const Ctx) as *mut libc::c_void)));
-        assert!(send.refresh_address_topic(&topic_r));
-        assert!(send.send_to(&topic_r, b"p2", false));
-        {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut delivered = false;
+        while !delivered && std::time::Instant::now() < deadline {
+            assert!(send.refresh_address_topic(&topic_r));
+            assert!(send.send_to(&topic_r, b"p2", false));
             let (lock, cv) = &ctx2.entered;
             let mut g = lock.lock().unwrap();
-            while !*g {
-                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+            while !*g && std::time::Instant::now() < deadline {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_millis(300)).unwrap();
                 g = ng;
-                assert!(!res.timed_out());
+                if res.timed_out() {
+                    break;
+                }
             }
+            delivered = *g;
         }
+        assert!(
+            delivered,
+            "the new session got no copy of the best-effort message in 5 s"
+        );
         let (run_tx, run_rx) = std::sync::mpsc::channel();
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -6229,6 +6246,160 @@ mod tests {
         drop(send);
         drop(recv);
         drop(ctx2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sender's loop keeps its idle data connections alive. A peer that holds its connection
+    /// and says nothing gets a ping once the interval of silence has passed, then one after every
+    /// next interval. Nothing else makes the loop look at this connection (it carries no message
+    /// that waits for an ack): without the ping step in the loop the peer would see no ping.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn sender_pings_an_idle_data_connection_from_its_loop() {
+        use std::io::{Read, Write};
+        let _run_lock = client_run_test_lock();
+        let dir = std::env::temp_dir().join(format!(
+            "liner_ping_{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_s = dir.join("s.sqlite");
+        let addr_s = format!(
+            "127.0.0.1:{}",
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        );
+        // The peer: a hello-ack with `t_ping` on every connection, then only reading. Each ping
+        // is recorded with the time the connection it came on was accepted.
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap().to_string();
+        peer.set_nonblocking(true).unwrap();
+        let pings = Arc::new(Mutex::new(
+            Vec::<(std::time::Instant, std::time::Instant)>::new(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let peer_thread = {
+            let (stop, pings, peer_addr) = (stop.clone(), pings.clone(), peer_addr.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    let Ok((mut tcp, _)) = peer.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    // Blocking with a limit: a sender that went away is not waited for.
+                    tcp.set_read_timeout(Some(Duration::from_millis(500)))
+                        .unwrap();
+                    let mut hello = vec![0u8; crate::hello::HELLO_FRAME_LEN];
+                    if tcp.read_exact(&mut hello).is_err() {
+                        continue;
+                    }
+                    let mut ack = crate::hello::HelloAck::ok(7, "peer", &peer_addr).unwrap();
+                    assert!(ack.push_topic(70, "t_ping"));
+                    let mut wire = Vec::new();
+                    ack.encode(&mut wire);
+                    if tcp.write_all(&wire).is_err() {
+                        continue;
+                    }
+                    let connected_at = std::time::Instant::now();
+                    let _ = tcp.set_nonblocking(true);
+                    let mut buf = Vec::new();
+                    loop {
+                        if buf.len() >= 4 {
+                            let len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+                            if buf.len() >= 4 + len {
+                                let is_ping = buf[..4 + len] == *crate::hello::ping_frame();
+                                buf.drain(..4 + len);
+                                if is_ping {
+                                    pings
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .push((connected_at, std::time::Instant::now()));
+                                }
+                                continue;
+                            }
+                        }
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let mut chunk = [0u8; 4096];
+                        match tcp.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(len) => buf.extend_from_slice(&chunk[..len]),
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            })
+        };
+        let sender = Client::new_sqlite(
+            "unique_ping_s",
+            "topic_ping_s",
+            &addr_s,
+            db_s.to_str().unwrap(),
+        )
+        .expect("sender");
+        assert!(sender.add_peer_addr(&peer_addr));
+        assert!(sender.run(recv_noop, UData::null()));
+        // One best-effort message opens the data connection; nothing on it waits for an ack.
+        let taken = (0..200).any(|_| {
+            if sender.send_to("t_ping", b"alo", false) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            false
+        });
+        assert!(taken, "the peer takes the route");
+
+        fn wait_for(limit: Duration, mut done: impl FnMut() -> bool) -> bool {
+            let deadline = std::time::Instant::now() + limit;
+            while !done() {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        }
+        let interval = Duration::from_millis(crate::settings::SENDER_PING_INTERVAL_MS);
+        let first_by = interval + Duration::from_secs(2);
+        assert!(
+            wait_for(first_by, || {
+                !pings.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+            }),
+            "no ping in {:?} after the message: an idle connection is not pinged",
+            first_by
+        );
+        let (connected_at, first) = pings.lock().unwrap_or_else(|e| e.into_inner())[0];
+        assert!(
+            first - connected_at >= interval,
+            "the ping came {:?} after the connection opened: before the interval of silence",
+            first - connected_at
+        );
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                pings.lock().unwrap_or_else(|e| e.into_inner()).len() >= 2
+            }),
+            "one ping, then none: the ping is not repeated on a connection that stays idle"
+        );
+        let (_, second) = pings.lock().unwrap_or_else(|e| e.into_inner())[1];
+        let gap = second - first;
+        assert!(
+            gap >= interval && gap < 2 * interval,
+            "the pings are {:?} apart: about one interval each",
+            gap
+        );
+
+        drop(sender);
+        stop.store(true, Ordering::SeqCst);
+        peer_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
