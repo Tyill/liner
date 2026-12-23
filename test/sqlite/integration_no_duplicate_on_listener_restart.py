@@ -14,7 +14,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from python import liner  # noqa: E402
 
-from _support import ensure_release_lib, free_port, log, peer_catalog_json, temp_shared_db, wait_until  # noqa: E402
+from _support import ensure_release_lib, free_port, log, add_peer_addrs, temp_shared_db, wait_until  # noqa: E402
 
 
 def main() -> int:
@@ -32,8 +32,8 @@ def main() -> int:
             sender_topic,
             sender_addr,
             db_path,
-            peer_catalog_json([(listener_topic, listener_addr, listener_name)]),
         )
+        add_peer_addrs(s, [(listener_topic, listener_addr, listener_name)])
         s.clear_stored_messages()
         s.clear_addresses_of_topic()
 
@@ -45,7 +45,7 @@ def main() -> int:
         first = threading.Event()
 
         def mk_listener():
-            l = liner.Client.new_sqlite(listener_name, listener_topic, listener_addr, db_path, "")
+            l = liner.Client.new_sqlite(listener_name, listener_topic, listener_addr, db_path)
 
             def on_recv(_to: str, _from: str, data: bytes):
                 nonlocal recv_count

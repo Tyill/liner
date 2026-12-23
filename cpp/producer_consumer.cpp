@@ -16,7 +16,7 @@ int main(int argc, char* argv[])
     auto client2 = LinerBroker("client2", "topic_client2", "localhost:2256", "redis://localhost/");
     auto client3 = LinerBroker("client3", "topic_client3", "localhost:2257", "redis://localhost/");
     auto server1 = LinerBroker("server1", "topic_server1", "localhost:2258", "redis://localhost/");
-    auto server2 = LinerBroker("server3", "topic_server2", "localhost:2259", "redis://localhost/");
+    auto server2 = LinerBroker("server2", "topic_server2", "localhost:2259", "redis://localhost/");
 
     int receive_count_1 = 0, receive_count_2 = 0, receive_count_3 = 0;
     int receive_count_subscr_1 = 0, receive_count_subscr_2 = 0, receive_count_subscr_3 = 0;
@@ -72,7 +72,7 @@ int main(int argc, char* argv[])
     server1.run([](const std::string& to, const std::string& from, const std::string& data){});
     server2.run([](const std::string& to, const std::string& from, const std::string& data){});
   
-    char data[MESS_SIZE];
+    std::string data(MESS_SIZE, 'x');
     for (int i = 0; i < SEND_CYCLE_COUNT; ++i){
         send_begin = clock();
         for (int j = 0; j < MESS_SEND_COUNT; ++j){

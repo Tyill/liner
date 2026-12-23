@@ -14,7 +14,7 @@ This guide is for integrators who run the broker with **PostgreSQL** instead of 
 
 **Not a fit** when you want **zero server process** and a single portable file — use **SQLite**. When you already standardize on **Redis** and only need an in-memory-style shared store, **Redis** remains the default build (no extra feature).
 
-There is **no `receivers_json`** on `new_postgres` / `lnr_new_client_postgres`. Peers discover each other after **`run`** registers `topic_addr`; the **internal channel** keeps address caches in sync at runtime (see [using-the-api.md](using-the-api.md)).
+There is **no peer catalog argument** on `new_postgres` / `lnr_new_client_postgres`: every connection opens with the **hello** frame and the listener answers hello-ack; on a shared URL **`add_peer_addr` is not needed**. Peers discover each other after **`run`** registers `topic_addr`; the **internal channel** keeps address caches in sync at runtime (see [using-the-api.md](using-the-api.md)).
 
 ---
 
@@ -53,9 +53,9 @@ On first connect, the store runs **`CREATE TABLE IF NOT EXISTS …`** for the li
 | **Catalog** | Rows in **`topic_addr`** (topic → bind address → `unique_name`) are visible to **all** clients on the same URL. |
 | **Starting a mesh** | Typical order: peer A **`run`**, peer B **`run`**; then **`send_to`** (internal channel updates caches). **`refresh_address_topic`** optional—see [using-the-api.md](using-the-api.md). |
 | **`at_least_once_delivery`** | With **one shared URL**, listener acks in **`conn_mess_number`** are visible to the sender on the same DB — same as Redis / **shared SQLite file**. |
-| **Multi-peer** | **One-to-many** / **many-to-many** on a **single URL** is supported without JSON seed files (contrast with **isolated SQLite files** in [using-sqlite.md](using-sqlite.md)). |
+| **Multi-peer** | **One-to-many** / **many-to-many** work on the **single URL** alone; **`add_peer_addr`** is only for peers on **other SQLite files** ([using-sqlite.md](using-sqlite.md)). |
 
-Internal **`seed_receivers`** exists on the `Store` trait for parity with SQLite (used in unit tests and store-level APIs). The **public client constructors do not take catalog JSON** for PostgreSQL.
+The **public client constructors take no catalog JSON** for PostgreSQL: the listener writes its own catalog row, and an incoming sender is registered from its hello.
 
 The **`localhost`** argument on client constructors is the **TCP bind address only**; it does not automatically become the address peers dial when you bind `0.0.0.0` or port `0`. Before **`run`**, call **`set_advertise_addr`** / `lnr_set_advertise_addr` to publish a reachable endpoint (advertise port `0` is rewritten from the actual bind). After **`run`**, use **`published_addr()`** for the catalog string and **`bound_listen_addr()`** for the local socket. Details: [using-the-api.md](using-the-api.md).
 
@@ -114,7 +114,7 @@ c = liner.Client.new_postgres(
 
 If the `.so` was built without **`postgres`**, `new_postgres` raises that the symbol is missing.
 
-After **`run`**, use **`bound_listen_addr()`** and **`unique_name()`** when configuring peers (catalog rows are written by registration, not JSON).
+After **`run`**, use **`bound_listen_addr()`** and the unique name you passed to **`Client(...)`** when configuring peers (catalog rows are written by registration, not JSON).
 
 ---
 

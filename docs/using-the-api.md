@@ -22,13 +22,13 @@ Use this sequence for a normal integration:
 5. Optionally install a **process-global log hook** once (`lnr_set_log_cb` / Python `set_log_callback`) if you do not want `print_error!` lines on stderr.
 6. Optionally tune **runtime size limits** (`lnr_set_max_message_size`, `lnr_set_compress_threshold`) before `run`. Prefer setting them early so the first frames already use the intended caps.
 7. Call **`run`** (C: `lnr_run`) to bind TCP, register in the store catalog, and start the internal listener and sender loops.
-   - Until `run` succeeds, **`send_to` / `send_all`** fail with **`LNR_ERR_NOT_RUNNING`**.
-   - Calling **`run` again while already running** is idempotent: it returns **`true`** and sets **`LNR_OK`**.
+   - Until `run` succeeds, after `stop`, or if a worker thread exits unexpectedly, **`send_to` / `send_all`** fail with **`LNR_ERR_NOT_RUNNING`** (and `lnr_is_running` returns false).
+   - Calling **`run` again while already running** is idempotent: it returns **`true`**, sets **`LNR_OK`**, and keeps the previously registered **`receive_cb`** (to change the callback, call **`stop`** first).
    - If TCP bind/resolve fails → **`false`** and **`LNR_ERR_BIND`**.
    - If catalog registration fails → **`false`** and **`LNR_ERR_STORE`**.
    - If listener startup fails **after** a successful bind/registration → **`false`** and **`LNR_ERR_STARTUP`** (no process panic). See [store-startup-failure-semantics.md](store-startup-failure-semantics.md).
 8. Send and receive according to your binding’s thread-safety rules (see **Threading** below).
-9. Optionally call **`stop`** / `lnr_stop` to unregister from the store and join background threads **without** destroying the client handle. After `stop` you may call **`clear_*`** and **`run` again** on the same handle.
+9. Optionally call **`stop`** / `lnr_stop` to unregister from the store and join background threads **without** destroying the client handle. After `stop` you may call **`clear_*`** and **`run` again** on the same handle. Note that `stop` clears active topic subscriptions; re-call `subscribe` for any topics you want after restarting.
    - **`bound_listen_addr`** keeps the last successful bind address (useful for diagnostics).
    - **`published_addr`** is cleared (`NULL` / `None`) because the client is no longer in the store catalog.
 10. **Destroy** the client when finished (C: `lnr_delete_client`). Drop / delete also call `stop` if the client is still running.
@@ -37,9 +37,14 @@ Use this sequence for a normal integration:
 
 ## Threading
 
-- The Rust **`Client`** serializes API calls with an internal **`Mutex`**. Concurrent calls from multiple threads are safe at the Rust level, but you must still avoid deadlocks: do not call back into the same client from inside a receive or status callback if that path already holds the client lock in your integration.
+- **`Client`** (`Send + Sync`) uses interior mutability (`&self` methods serialized by an internal state mutex), so concurrent calls from multiple threads (including FFI calls on **`lnr_hClient`**) do not cause Rust aliasing UB or data races.
+  - **`is_running()`** / `lnr_is_running()` reads a lock-independent liveness snapshot and does not block on active store calls. Other getters (`*_addr`) synchronize with the internal state mutex and may wait for an in-flight call on another thread.
+  - **`last_error`** / **`last_error_message`** are tracked per calling thread in a thread-local map keyed by `client_id` without acquiring the client state mutex (when the per-thread map reaches 64 entries, stale entries for deleted clients are pruned via `LIVE_CLIENTS`). C string pointers returned by `lnr_last_error_message`, `lnr_advertise_addr`, `lnr_bound_listen_addr`, and `lnr_published_addr` are stored in independent thread-local buffers and remain valid until the next call to the **same** function on the **same** thread (not invalidated by other threads).
+  - User **`receive_cb`** and **`status_cb`** callbacks are invoked **without** holding the client state mutex, so calling client getters, `send_to`, or `stop` directly from a callback does not deadlock. Do **not** spawn a helper thread from a callback that calls `stop` and synchronously join that helper thread inside the callback: the helper thread is not recognized as the stopping worker and will wait for an external `stop` to finish, causing a deadlock. A `status_cb` is never re-entered and never runs on two threads at once. A status raised inside the callback on the same thread (for example `LNR_SENDER_BUSY` from a `send_to` / `send_all` made inside the callback) goes to the error log instead of the callback. A status raised on another thread while the callback is running (for example `stream closed` from a worker thread) is queued and delivered by the thread that ran the callback as soon as it returns: nothing is lost and no thread waits.
+  - Never call `lnr_delete_client` or `lnr_set_status_cb` from inside a user callback (`receive_cb`, `status_cb`, log callback, or the `lnr_list_addresses` / `lnr_pending_by_peer` enumeration callbacks): the call returns `false`, sets `LNR_ERR_INVALID_ARG`, and changes nothing. To stop a client from a callback, call `lnr_stop`; delete it after the callback returns. Dropping the Rust `Liner` wrapper inside its own callback is not supported either — keep it alive until the callback returns.
+  - `lnr_delete_client` and `lnr_set_status_cb` must not run concurrently with any other call on the same handle: call them when no other call on that client (including its callbacks) is in flight. Both enforce this: while another call is in flight they return `false` and set `LNR_ERR_BUSY` without changing anything — retry after that call returns. Calls to the remaining functions stay safe to make concurrently. `lnr_set_status_cb` does not wait for a `status_cb` invocation that a background thread has already started, so while the client is running keep the previous `udata` valid until such invocations finish (or until `lnr_stop`). After `lnr_delete_client` returns, no callback is running; any further FFI call on that handle fails immediately.
+- The convenience Rust wrapper **`Liner`** still takes `&mut self` and is single-threaded.
 - After **`run`**, the **listener** and **sender** tasks share the client’s store handle (`Arc<Mutex<dyn Store>>`). They do **not** open a second independent store connection at startup.
-- **C / Python / other FFI:** treat a given **`lnr_hClient`** as **single-threaded** unless you add your own synchronization around the binding. Even though Rust serializes entry points, language wrappers (Python GIL, C++ wrappers, etc.) may not be safe to share across threads without care.
 
 ---
 
@@ -81,7 +86,7 @@ Every synchronous API call that can fail sets a per-client **last error code**:
 - Rust: `Client::last_error` → `ErrorCode`
 - Python: `last_error_code`
 
-Successful calls clear it to **`LNR_OK`**. Detail text is available via **`lnr_last_error_message`** / `Client::last_error_message` (bare string), plus **stderr** or the process-global **log hook**.
+Successful calls clear it to **`LNR_OK`**. Detail text is available via **`lnr_last_error_message`** / `Client::last_error_message` (bare string), plus **stderr** or the process-global **log hook**. Error codes/messages are isolated per calling thread; pointers returned by C string getters (`lnr_last_error_message`, `lnr_advertise_addr`, `lnr_bound_listen_addr`, `lnr_published_addr`) stay valid until the next call to the same getter **on the same thread**.
 
 Full code table and per-function outcomes: [errors-and-logging.md](errors-and-logging.md).
 
@@ -118,11 +123,12 @@ Process-global tunables:
 |---------|---------|-------------------|
 | Max framed TCP message size | 1 GiB | `lnr_set_max_message_size` / `lnr_get_max_message_size` |
 | Min payload size before zstd is attempted | 1 MiB | `lnr_set_compress_threshold` / `lnr_get_compress_threshold` |
-| Max in-memory sender messages **per peer** | unlimited (`0`) | `lnr_set_max_send_queue` / `lnr_get_max_send_queue` |
+| Max in-memory sender messages (**unsent + unacked**) **per peer** | unlimited (`0`) | `lnr_set_max_send_queue` / `lnr_get_max_send_queue` |
 
 - Size setters reject **`0`** (`FALSE`), except **`max_send_queue`** where **`0` means unlimited**.
 - Prefer setting values **before** `run`. Changing later is allowed, but only **new** frames / enqueues see the new values.
-- When `max_send_queue > 0` and a peer’s in-memory worklist is full, `send_to` / `send_all` return **`FALSE`** + **`LNR_ERR_BUSY`** (and may emit **`LNR_SENDER_BUSY`**). Other peers are unaffected.
+- When `max_send_queue > 0` and a peer’s in-memory queue (**unsent** messages plus **at-least-once** messages written to TCP and awaiting the peer ACK) reaches the limit, `send_to` / `send_all` return **`FALSE`** + **`LNR_ERR_BUSY`** (and may emit **`LNR_SENDER_BUSY`**). Other peers are unaffected.
+- Connection keep-alive is fixed: the sender pings a data connection after **1 s** of silence and closes it when a ping stays without a pong for **3 s** (`SENDER_PING_INTERVAL_MS` / `SENDER_PONG_TIMEOUT_MS`, crate constants, not public tunables) — see *Keep-alive: ping / pong* in [behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md).
 - Stream-check / would-block waits stay at **10 s** (crate constants, not public tunables).
 - Details: [capacity-and-limits.md](capacity-and-limits.md).
 
@@ -218,10 +224,11 @@ All string pointers are valid **only during the call**.
 | `LNR_PEER_DISCONNECTED` (2) | Peer teardown / `client_disconnected` |
 | `LNR_PEER_SUBSCRIBED` (3) | Peer `subscribe` |
 | `LNR_PEER_UNSUBSCRIBED` (4) | Peer `unsubscribe` |
-| `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** TCP connect fail or stream close |
+| `LNR_SENDER_ROUTE_LOST` (5) | **Sender:** TCP connect fail or stream close, including a connection closed because its ping got no pong for **3 s** (keep-alive: [behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md)) |
 | `LNR_SENDER_STORE_ERROR` (6) | **Sender:** background store error (reconnect / persist) |
-| `LNR_SENDER_SEND_ERROR` (7) | **Sender:** write/flush failure after an accepted send |
-| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** background store error (ack / lookup) |
+| `LNR_SENDER_SEND_ERROR` (7) | **Sender:** write/flush failure after an accepted send, or sender worker panic |
+| `LNR_LISTENER_STORE_ERROR` (8) | **Listener:** background store error (ack / lookup), `poll.poll` failure, dropped frame (oversized / decode error), or listener worker panic |
+| `LNR_SENDER_BUSY` (9) | **Sender:** in-memory send queue full for a peer (`max_send_queue`). Raised inside `status_cb` on the same thread (e.g. `send_to` called from it), it goes to the error log instead of re-entering the callback; raised on another thread while `status_cb` runs, it is queued and delivered after the callback returns |
 
 **Related-topic filter (peer kinds only):** `LNR_PEER_*` events are delivered only for topics this client has previously **sent to**, **subscribed to**, or **refreshed** via `refresh_address_topic`. The internal channel still fans out control events to all peers for cache refresh; the filter applies only to the user status callback. Local sender/listener error kinds are not filtered that way.
 
@@ -251,3 +258,5 @@ The hook is **not** per-client. A later `set` replaces the previous callback. Se
 4. If you bind on `0.0.0.0` or port `0`, set **`advertise`** to a reachable host (and optionally port `0` for rewrite) so peers dial the right address.
 5. For SQLite on a shared file, expect **`SQLITE_BUSY`** under contention; tune workload or timeout at the SQLite/OS level if needed ([backends.md](backends.md)).
 6. Lower **`lnr_set_max_message_size`** before `run` if the default 1 GiB framed-message cap is too high for your threat model.
+7. Run the same liner build on both ends of a connection: a sender with keep-alive cannot work with a listener built before it ([behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md), *Keep-alive: ping / pong*).
+8. Do not add your own heartbeat for idle connections: the sender already pings every second, and a peer that stops answering costs its connection after **3 s**.

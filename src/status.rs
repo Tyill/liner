@@ -30,6 +30,7 @@ pub const LNR_SENDER_BUSY: i32 = 9;
 pub enum StatusMsg {
     GetLastMessNumber,
     LoadMessagesForSender,
+    LoadLastMessageForSender,
     TcpConnectFailed,
     WriteFailed,
     FlushFailed,
@@ -38,8 +39,12 @@ pub enum StatusMsg {
     SaveMessagesFromSender,
     SetLastMessNumberFromListener,
     GetLastMessNumberForListener,
-    GetSenderTopicByConnectionKey,
+    RegisterSenderHello,
+    SetSenderTopicByConnectionKey,
     SendQueueFull,
+    ListenerFrameDropped,
+    /// A message was dropped on the sender: the peer's hello-ack does not list its topic.
+    TopicNotListedByPeer,
 }
 
 /// Template strings for [`StatusMsg`]. Placeholders are `{}` in order of `args`.
@@ -56,8 +61,16 @@ fn status_msg_templates() -> &'static HashMap<StatusMsg, &'static str> {
                 "load_messages_for_sender {}: {}",
             ),
             (
+                StatusMsg::LoadLastMessageForSender,
+                "load_last_message_for_sender connection_key {}: {}",
+            ),
+            (
                 StatusMsg::TcpConnectFailed,
                 "tcp connect failed: {} {}",
+            ),
+            (
+                StatusMsg::TopicNotListedByPeer,
+                "message #{} dropped: its topic is not in the peer's hello-ack",
             ),
             (StatusMsg::WriteFailed, "write failed: {}"),
             (StatusMsg::FlushFailed, "flush failed: {} {} {}"),
@@ -79,10 +92,18 @@ fn status_msg_templates() -> &'static HashMap<StatusMsg, &'static str> {
                 "get_last_mess_number_for_listener: {}",
             ),
             (
-                StatusMsg::GetSenderTopicByConnectionKey,
-                "get_sender_topic conn_key {}: {}",
+                StatusMsg::RegisterSenderHello,
+                "register sender hello {}: {}",
+            ),
+            (
+                StatusMsg::SetSenderTopicByConnectionKey,
+                "set_sender_topic conn_key {}: {}",
             ),
             (StatusMsg::SendQueueFull, "send queue full"),
+            (
+                StatusMsg::ListenerFrameDropped,
+                "dropped invalid frame #{} (connection_key {}): {}",
+            ),
         ])
     })
 }
@@ -122,6 +143,20 @@ struct StatusEmitterShared {
     inner: Mutex<StatusEmitterInner>,
     /// Lock-free fast path when no user callback is registered.
     enabled: AtomicBool,
+    /// `true` from entering `status_cb` until the last status queued meanwhile is delivered:
+    /// the callback of one client never runs on two threads at once. One flag per client.
+    in_status_cb: AtomicBool,
+    /// Statuses raised on other threads while the callback was running or the flag was held.
+    /// Drained by the thread that holds the flag; no thread ever waits for another.
+    pending: Mutex<Vec<PendingStatus>>,
+}
+
+/// A status that waits for the running `status_cb` to return.
+struct PendingStatus {
+    kind: i32,
+    topic: String,
+    peer: String,
+    message: String,
 }
 
 /// Shared between `Client` and background sender threads.
@@ -141,21 +176,22 @@ impl StatusEmitter {
                     udata: UData::null(),
                 }),
                 enabled: AtomicBool::new(false),
+                in_status_cb: AtomicBool::new(false),
+                pending: Mutex::new(Vec::new()),
             }),
         }
     }
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.shared.enabled.load(Ordering::Relaxed)
+        self.shared.enabled.load(Ordering::Acquire)
     }
 
     pub fn set_callback(&self, cb: Option<StatusCbackIntern>, udata: UData) {
-        self.shared.enabled.store(cb.is_some(), Ordering::Relaxed);
-        if let Ok(mut inner) = self.shared.inner.lock() {
-            inner.cb = cb;
-            inner.udata = udata;
-        }
+        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.cb = cb;
+        inner.udata = udata;
+        self.shared.enabled.store(cb.is_some(), Ordering::Release);
     }
 
     /// Emit with a raw detail string (e.g. internal-channel event name).
@@ -176,11 +212,37 @@ impl StatusEmitter {
     }
 
     fn emit_locked(&self, kind: i32, topic: &str, peer: &str, message: &str) {
-        let Ok(inner) = self.shared.inner.lock() else {
+        if self.current_callback().is_none() {
+            return;
+        }
+        if in_status_cb() {
+            // Raised inside the callback on this thread (e.g. `send_to` called from the callback
+            // reports a full queue). Delivered after the callback, it would start a new callback
+            // that retries and raises it again, for as long as the callback retries. So this
+            // status goes to the error log instead.
+            crate::print_error!(&format!(
+                "status suppressed: raised inside status_cb on the same thread: kind {kind} topic {topic:?} peer {peer:?}: {message}"
+            ));
+            return;
+        }
+        // Another thread holds the flag: this thread neither calls the callback nor waits.
+        let Some(flag) = self.enter_status_cb() else {
+            self.defer_status(kind, topic, peer, message);
             return;
         };
-        let Some(cb) = inner.cb else {
-            return;
+        self.deliver_status(kind, topic, peer, message);
+        self.drain_pending(flag);
+    }
+
+    /// Calls the user's `status_cb` once, with the callback registered at this moment. A panic
+    /// inside it is logged and does not reach the caller.
+    fn deliver_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
+        let (cb, udata) = {
+            let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(cb) = inner.cb else {
+                return;
+            };
+            (cb, inner.udata.0)
         };
         // Empty strings: borrow static NUL, avoid three heap CString allocs on sparse fields.
         let topic_owned;
@@ -204,7 +266,163 @@ impl StatusEmitter {
             message_owned = CString::new(message).unwrap_or_default();
             message_owned.as_ptr()
         };
-        cb(kind, topic_p, peer_p, message_p, inner.udata.0);
+        let _in_user_cb = enter_user_callback();
+        let _in_status_cb = StatusCbGuard::enter();
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            cb(kind, topic_p, peer_p, message_p, udata);
+        })) {
+            let detail = panic_payload_message(payload.as_ref());
+            crate::print_error!(&format!("panic in status callback: {detail}"));
+        }
+    }
+    /// The user's callback as registered at this moment.
+    fn current_callback(&self) -> Option<StatusCbackIntern> {
+        self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).cb
+    }
+
+    /// Another thread holds the flag: keep the status for the drain.
+    fn defer_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
+        #[cfg(test)]
+        junction_hooks::before_push(self.hook_key());
+        self.shared
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(PendingStatus {
+                kind,
+                topic: topic.to_owned(),
+                peer: peer.to_owned(),
+                message: message.to_owned(),
+            });
+        // The holder may have released the flag between our attempt and the push. Take it over,
+        // otherwise this status would wait for the next emit on any thread.
+        if let Some(flag) = self.enter_status_cb() {
+            self.drain_pending(flag);
+        }
+    }
+
+    /// Delivers what other threads queued while the flag was held. The thread keeps the flag,
+    /// so a status raised meanwhile is queued again and picked up by the next iteration.
+    fn drain_pending(&self, flag: StatusCbFlag<'_>) {
+        let mut flag = flag;
+        loop {
+            let batch = std::mem::take(
+                &mut *self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()),
+            );
+            if batch.is_empty() {
+                #[cfg(test)]
+                junction_hooks::after_empty_take(self.hook_key());
+                // Nothing queued. Release the flag, then look once more: a status pushed in
+                // between by a thread that saw the flag taken must not wait for the next emit.
+                drop(flag);
+                let is_empty = self
+                    .shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is_empty();
+                if is_empty {
+                    return;
+                }
+                let Some(again) = self.enter_status_cb() else {
+                    // Another thread took it over and drains.
+                    return;
+                };
+                flag = again;
+                continue;
+            }
+            for status in batch {
+                self.deliver_status(status.kind, &status.topic, &status.peer, &status.message);
+            }
+        }
+    }
+
+    /// Test-only: identifies this emitter for `junction_hooks`.
+    #[cfg(test)]
+    fn hook_key(&self) -> usize {
+        Arc::as_ptr(&self.shared) as usize
+    }
+
+    /// Takes this client's "callback is running" flag, shared by all threads.
+    /// `None` while another thread holds it: the caller queues its status instead.
+    fn enter_status_cb(&self) -> Option<StatusCbFlag<'_>> {
+        self.shared
+            .in_status_cb
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| StatusCbFlag(&self.shared.in_status_cb))
+    }
+}
+
+/// Keeps the flag of [`StatusEmitter::enter_status_cb`] set until dropped (normal return and
+/// unwind): with it, the callback of one client never runs on two threads at once.
+struct StatusCbFlag<'a>(&'a AtomicBool);
+
+impl Drop for StatusCbFlag<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+thread_local! {
+    /// Nesting depth of user callbacks running on this thread.
+    static USER_CALLBACK_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// `true` while the user's `status_cb` is running on this thread.
+    static IN_STATUS_CB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `true` while the user's `status_cb` is running on the current thread.
+fn in_status_cb() -> bool {
+    IN_STATUS_CB.with(|flag| flag.get())
+}
+
+/// Keeps [`in_status_cb`] set until dropped, so a status raised on the same thread while the
+/// callback runs goes to the error log instead of starting a new callback after it returns.
+struct StatusCbGuard;
+
+impl StatusCbGuard {
+    fn enter() -> Self {
+        IN_STATUS_CB.with(|flag| flag.set(true));
+        Self
+    }
+}
+
+impl Drop for StatusCbGuard {
+    fn drop(&mut self) {
+        IN_STATUS_CB.with(|flag| flag.set(false));
+    }
+}
+
+/// `true` while a user callback (`receive_cb`, `status_cb`, log callback) is running on the
+/// current thread.
+pub fn in_user_callback() -> bool {
+    USER_CALLBACK_DEPTH.with(|depth| depth.get() != 0)
+}
+
+/// Marks the current thread as executing a user callback until the returned guard is dropped.
+/// Functions that must not run inside a user callback check [`in_user_callback`] first.
+pub fn enter_user_callback() -> UserCallbackGuard {
+    USER_CALLBACK_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    UserCallbackGuard(())
+}
+
+/// RAII guard of [`enter_user_callback`]: leaves the callback on normal return and on unwind.
+pub struct UserCallbackGuard(());
+
+impl Drop for UserCallbackGuard {
+    fn drop(&mut self) {
+        USER_CALLBACK_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Extract a readable message from a `std::panic::catch_unwind` payload.
+pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
     }
 }
 
@@ -216,6 +434,117 @@ fn empty_cstr() -> &'static CStr {
 impl Default for StatusEmitter {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Test-only schedule control for the two junctions between `StatusEmitter::defer_status` and
+/// `StatusEmitter::drain_pending`: "the queue is empty → the flag is released". Both safeguards of
+/// the drain can be removed with every other test still green — the stress test reaches these
+/// points rarely, and a status left in the queue is picked up by the next emit — so the junction
+/// tests stop one emitter's thread at the point and move the other thread themselves.
+#[cfg(test)]
+mod junction_hooks {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    /// Bound of every handshake: a wrong schedule must fail the test, not hang it.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// A place of this file where the thread of an emitter can be stopped.
+    #[derive(Clone, Copy)]
+    pub(super) enum Junction {
+        /// `drain_pending`: the batch just taken is empty, the flag is still held.
+        EmptyTake,
+        /// `defer_status`: the flag is taken, the status is not queued yet.
+        BeforePush,
+    }
+
+    /// The emitter to pause (the address of its `StatusEmitterShared`, `0` for none) and the
+    /// handshake with the test.
+    struct Hook {
+        armed: AtomicUsize,
+        reached_tx: Sender<()>,
+        reached_rx: Mutex<Receiver<()>>,
+        resume_tx: Sender<()>,
+        resume_rx: Mutex<Receiver<()>>,
+    }
+
+    impl Hook {
+        fn new() -> Self {
+            let (reached_tx, reached_rx) = channel();
+            let (resume_tx, resume_rx) = channel();
+            Hook {
+                armed: AtomicUsize::new(0),
+                reached_tx,
+                reached_rx: Mutex::new(reached_rx),
+                resume_tx,
+                resume_rx: Mutex::new(resume_rx),
+            }
+        }
+    }
+
+    static EMPTY_TAKE: OnceLock<Hook> = OnceLock::new();
+    static BEFORE_PUSH: OnceLock<Hook> = OnceLock::new();
+
+    fn hook_at(junction: Junction) -> &'static Hook {
+        match junction {
+            Junction::EmptyTake => EMPTY_TAKE.get_or_init(Hook::new),
+            Junction::BeforePush => BEFORE_PUSH.get_or_init(Hook::new),
+        }
+    }
+
+    /// Pauses the thread of the armed emitter once, until the test resumes it. Threads of other
+    /// emitters pass on.
+    fn pause(junction: Junction, key: usize) {
+        if key == 0 {
+            return;
+        }
+        let hook = hook_at(junction);
+        let paused = hook
+            .armed
+            .compare_exchange(key, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok();
+        if !paused {
+            return;
+        }
+        let _ = hook.reached_tx.send(());
+        let _ = hook
+            .resume_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv_timeout(WAIT);
+    }
+
+    /// `drain_pending`: the batch just taken is empty, the flag is still held.
+    pub(super) fn after_empty_take(key: usize) {
+        pause(Junction::EmptyTake, key);
+    }
+
+    /// `defer_status`: the flag is taken, the status is not queued yet.
+    pub(super) fn before_push(key: usize) {
+        pause(Junction::BeforePush, key);
+    }
+
+    /// The next thread of this emitter that reaches the junction pauses there.
+    pub(super) fn arm(junction: Junction, key: usize) {
+        hook_at(junction).armed.store(key, Ordering::SeqCst);
+    }
+
+    /// Waits until the thread of the armed emitter reports that it is paused at the junction.
+    pub(super) fn wait_paused(junction: Junction) {
+        hook_at(junction)
+            .reached_rx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recv_timeout(WAIT)
+            .expect("the thread did not reach the junction");
+    }
+
+    /// Lets the paused thread go on.
+    pub(super) fn resume(junction: Junction) {
+        let _ = hook_at(junction).resume_tx.send(());
     }
 }
 
@@ -233,5 +562,380 @@ mod tests {
             render_status_msg(StatusMsg::StreamClosed, &["127.0.0.1:1"]),
             "stream closed: 127.0.0.1:1"
         );
+    }
+
+    /// Bits set by `flag_cb`: `1 << kind` when the flag is seen inside the callback.
+    static FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    extern "C" fn flag_cb(
+        kind: i32,
+        _: *const i8,
+        _: *const i8,
+        _: *const i8,
+        _: *mut libc::c_void,
+    ) {
+        if in_user_callback() {
+            FLAGS.fetch_or(1 << kind, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn user_callback_flag_is_nestable_and_raii() {
+        assert!(!in_user_callback());
+        let outer = enter_user_callback();
+        assert!(in_user_callback());
+        let inner = enter_user_callback();
+        assert!(in_user_callback());
+        drop(inner);
+        assert!(in_user_callback(), "inner guard dropped, outer still running");
+        drop(outer);
+        assert!(!in_user_callback());
+    }
+
+    #[test]
+    fn user_callback_flag_resets_after_unwind() {
+        let result = std::panic::catch_unwind(|| {
+            let _guard = enter_user_callback();
+            panic!("boom");
+        });
+        assert!(result.is_err());
+        assert!(!in_user_callback());
+    }
+
+    #[test]
+    fn user_callback_flag_is_set_while_status_cb_runs() {
+        assert!(!in_user_callback());
+        FLAGS.store(0, Ordering::SeqCst);
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(flag_cb), UData::null());
+        emitter.emit(1, "topic", "peer", "message");
+        assert!(!in_user_callback());
+        assert_eq!(FLAGS.load(Ordering::SeqCst), 1 << 1);
+    }
+
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// Counts its calls and re-emits a status through the emitter passed as `udata`,
+    /// the way `send_to` with a full queue does when called from a callback.
+    extern "C" fn reentrant_cb(
+        kind: i32,
+        topic: *const i8,
+        peer: *const i8,
+        message: *const i8,
+        udata: *mut libc::c_void,
+    ) {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: `udata` is a `*const StatusEmitter` to a live local of the test.
+        let emitter = unsafe { &*(udata as *const StatusEmitter) };
+        let topic = unsafe { CStr::from_ptr(topic) }.to_string_lossy().into_owned();
+        let peer = unsafe { CStr::from_ptr(peer) }.to_string_lossy().into_owned();
+        let message = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        emitter.emit(kind + 1, &topic, &peer, &message);
+    }
+
+    #[test]
+    fn status_raised_inside_status_cb_does_not_reenter_it() {
+        CALLS.store(0, Ordering::SeqCst);
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(
+            Some(reentrant_cb),
+            UData((&emitter as *const StatusEmitter) as *mut libc::c_void),
+        );
+
+        emitter.emit(1, "topic", "peer", "message");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "nested emit must not re-enter status_cb");
+        assert!(!in_user_callback());
+
+        emitter.emit(1, "topic", "peer", "message");
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2, "guard is released after the callback returns");
+    }
+
+    /// Handshake with `gated_cb`: kind 1 announces itself and waits for the answer.
+    struct Gate {
+        inside: std::sync::mpsc::Sender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+    }
+
+    /// Kinds delivered to `gated_cb`, in delivery order.
+    static KINDS: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+    fn delivered_kinds() -> Vec<i32> {
+        KINDS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Kind 1: tells the test thread it is inside the callback and waits for its answer.
+    /// (It must not panic: an `extern "C"` fn aborts on unwind.)
+    extern "C" fn gated_cb(
+        kind: i32,
+        _: *const i8,
+        _: *const i8,
+        _: *const i8,
+        udata: *mut libc::c_void,
+    ) {
+        // SAFETY: `udata` is a `*const Gate` to a live local of the test.
+        let gate = unsafe { &*(udata as *const Gate) };
+        if kind == 1 {
+            let _ = gate.inside.send(());
+            let _ = gate.go.recv_timeout(std::time::Duration::from_secs(5));
+        }
+        KINDS.lock().unwrap_or_else(|e| e.into_inner()).push(kind);
+    }
+
+    #[test]
+    fn status_raised_on_another_thread_while_status_cb_runs_is_delivered_after_it() {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        delivered_kinds().clear();
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let gate = Gate {
+            inside: inside_tx,
+            go: go_rx,
+        };
+        let udata = UData((&gate as *const Gate) as *mut libc::c_void);
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(gated_cb), udata);
+        // Another client: its callback is not affected by the first one running.
+        let other = StatusEmitter::new();
+        other.set_callback(
+            Some(gated_cb),
+            UData((&gate as *const Gate) as *mut libc::c_void),
+        );
+
+        // The copy a worker thread holds.
+        let worker_emitter = emitter.clone();
+        let worker = std::thread::spawn(move || worker_emitter.emit(1, "topic", "peer", "message"));
+        inside_rx
+            .recv_timeout(WAIT)
+            .expect("status_cb must start on the worker thread");
+
+        // Raised on the test thread while the callback runs on the worker: queued, the
+        // callback is not entered a second time.
+        emitter.emit(2, "topic", "peer", "message");
+        emitter.emit(3, "topic", "peer", "message");
+        assert!(
+            delivered_kinds().is_empty(),
+            "a status from another thread must not enter the running callback: {:?}",
+            delivered_kinds()
+        );
+        other.emit(9, "topic", "peer", "message");
+        assert_eq!(delivered_kinds(), vec![9], "another client's callback runs as usual");
+
+        go_tx.send(()).expect("worker is waiting for the answer");
+        worker.join().expect("status_cb must not unwind");
+        assert_eq!(
+            delivered_kinds(),
+            vec![9, 1, 2, 3],
+            "the queued statuses are delivered by the thread that ran the callback, in queue order"
+        );
+
+        // The callback returned and the queue is empty: the flag is released.
+        emitter.emit(4, "topic", "peer", "message");
+        assert_eq!(delivered_kinds(), vec![9, 1, 2, 3, 4], "statuses are delivered as usual");
+    }
+
+    use super::junction_hooks::{self, Junction};
+
+    /// `gated_cb` with a record of its own: a junction test shares no state with the other tests
+    /// and may run in parallel with them.
+    struct Probe {
+        inside: std::sync::mpsc::Sender<()>,
+        go: std::sync::mpsc::Receiver<()>,
+        delivered: std::sync::Mutex<Vec<i32>>,
+    }
+
+    impl Probe {
+        /// Kinds delivered so far, in delivery order.
+        fn kinds(&self) -> Vec<i32> {
+            self.delivered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+        }
+
+        fn record(&self, kind: i32) {
+            self.delivered
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(kind);
+        }
+    }
+
+    /// Kind 1: tells the test thread it is inside the callback and waits for its answer.
+    /// (It must not panic: an `extern "C"` fn aborts on unwind.)
+    extern "C" fn probe_cb(
+        kind: i32,
+        _: *const i8,
+        _: *const i8,
+        _: *const i8,
+        udata: *mut libc::c_void,
+    ) {
+        // SAFETY: `udata` is a `*const Probe` to a live local of the test.
+        let probe = unsafe { &*(udata as *const Probe) };
+        if kind == 1 {
+            let _ = probe.inside.send(());
+            let _ = probe.go.recv_timeout(std::time::Duration::from_secs(5));
+        }
+        probe.record(kind);
+    }
+
+    /// Junction 1: the holder took an empty batch and still holds the flag when another thread
+    /// queues a status. That thread saw the flag taken before and after its push, so only the
+    /// holder's look after the release delivers the status.
+    #[test]
+    fn status_queued_before_the_flag_is_released_is_delivered_by_the_releasing_thread() {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let probe = Probe {
+            inside: inside_tx,
+            go: go_rx,
+            delivered: std::sync::Mutex::new(Vec::new()),
+        };
+        let udata = UData((&probe as *const Probe) as *mut libc::c_void);
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(probe_cb), udata);
+
+        // The holder thread enters status_cb and keeps the flag.
+        let holder_emitter = emitter.clone();
+        let holder = std::thread::spawn(move || holder_emitter.emit(1, "topic", "peer", "message"));
+        inside_rx
+            .recv_timeout(WAIT)
+            .expect("status_cb must start on the holder thread");
+
+        // From now on the holder pauses at the empty take, before it releases the flag.
+        junction_hooks::arm(Junction::EmptyTake, emitter.hook_key());
+        go_tx.send(()).expect("the holder waits for the answer");
+        junction_hooks::wait_paused(Junction::EmptyTake);
+        // The holder: the queue is empty, the flag is still held.
+        let queuer_emitter = emitter.clone();
+        let queuer = std::thread::spawn(move || queuer_emitter.emit(2, "topic", "peer", "message"));
+        queuer.join().expect("the queuing thread never waits");
+        assert_eq!(
+            probe.kinds(),
+            vec![1],
+            "the status waits in the queue while the flag is held"
+        );
+        junction_hooks::resume(Junction::EmptyTake);
+        holder.join().expect("status_cb must not unwind");
+        assert_eq!(
+            probe.kinds(),
+            vec![1, 2],
+            "the status queued before the release must be delivered by the releasing thread"
+        );
+    }
+
+    /// Junction 2: a thread saw the flag taken and has not queued its status yet when the holder
+    /// releases the flag and finds the queue empty. Only that thread's own attempt after its
+    /// push delivers the status.
+    #[test]
+    fn status_queued_after_the_release_found_nothing_is_delivered_by_the_queuing_thread() {
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let probe = Probe {
+            inside: inside_tx,
+            go: go_rx,
+            delivered: std::sync::Mutex::new(Vec::new()),
+        };
+        let udata = UData((&probe as *const Probe) as *mut libc::c_void);
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(probe_cb), udata);
+
+        // The holder thread enters status_cb and keeps the flag.
+        let holder_emitter = emitter.clone();
+        let holder = std::thread::spawn(move || holder_emitter.emit(1, "topic", "peer", "message"));
+        inside_rx
+            .recv_timeout(WAIT)
+            .expect("status_cb must start on the holder thread");
+
+        // The queuing thread saw the flag taken (the holder is inside status_cb) and pauses
+        // before the push.
+        junction_hooks::arm(Junction::BeforePush, emitter.hook_key());
+        let queuer_emitter = emitter.clone();
+        let queuer = std::thread::spawn(move || queuer_emitter.emit(2, "topic", "peer", "message"));
+        junction_hooks::wait_paused(Junction::BeforePush);
+        // The holder: inside status_cb, the flag is held. The queuing thread: nothing queued.
+        go_tx.send(()).expect("the holder waits for the answer");
+        holder.join().expect("status_cb must not unwind");
+        assert_eq!(
+            probe.kinds(),
+            vec![1],
+            "the holder released the flag and found nothing queued"
+        );
+        junction_hooks::resume(Junction::BeforePush);
+        queuer.join().expect("the queuing thread never waits");
+        assert_eq!(
+            probe.kinds(),
+            vec![1, 2],
+            "the status queued after the release must be delivered by the thread that queued it"
+        );
+    }
+
+    static INSIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static MAX_INSIDE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static PER_KIND: [std::sync::atomic::AtomicUsize; 4] = [
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicUsize::new(0),
+        std::sync::atomic::AtomicUsize::new(0),
+    ];
+
+    /// Counts the callbacks running at once (must stay at 1) and the deliveries per kind.
+    extern "C" fn counting_cb(
+        kind: i32,
+        _: *const i8,
+        _: *const i8,
+        _: *const i8,
+        _: *mut libc::c_void,
+    ) {
+        let inside = INSIDE.fetch_add(1, Ordering::SeqCst) + 1;
+        MAX_INSIDE.fetch_max(inside, Ordering::SeqCst);
+        PER_KIND[(kind - 10) as usize].fetch_add(1, Ordering::SeqCst);
+        INSIDE.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn statuses_from_many_threads_are_all_delivered_and_never_concurrent() {
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 2_000;
+        MAX_INSIDE.store(0, Ordering::SeqCst);
+        for counter in &PER_KIND {
+            counter.store(0, Ordering::SeqCst);
+        }
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(counting_cb), UData::null());
+        let workers: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let emitter = emitter.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..PER_THREAD {
+                        emitter.emit(10 + thread as i32, "topic", "peer", "message");
+                    }
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().expect("a status thread must not unwind");
+        }
+        assert_eq!(
+            MAX_INSIDE.load(Ordering::SeqCst),
+            1,
+            "status_cb ran on two threads at once"
+        );
+        for (thread, counter) in PER_KIND.iter().enumerate() {
+            assert_eq!(counter.load(Ordering::SeqCst), PER_THREAD, "thread {thread}: a status was lost");
+        }
+    }
+
+    #[test]
+    fn panic_payload_message_extracts_str_string_and_fallback() {
+        let s: Box<dyn std::any::Any + Send> = Box::new("boom");
+        assert_eq!(panic_payload_message(s.as_ref()), "boom");
+
+        let owned: Box<dyn std::any::Any + Send> = Box::new(String::from("owned boom"));
+        assert_eq!(panic_payload_message(owned.as_ref()), "owned boom");
+
+        let other: Box<dyn std::any::Any + Send> = Box::new(42_i32);
+        assert_eq!(panic_payload_message(other.as_ref()), "unknown panic");
     }
 }

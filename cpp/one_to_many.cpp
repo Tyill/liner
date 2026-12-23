@@ -37,7 +37,7 @@ int main(int argc, char* argv[])
     });
     server1.run([](const std::string& to, const std::string& from, const std::string& data){});
  
-    char data[MESS_SIZE];
+    std::string data(MESS_SIZE, 'x');
     for (int i = 0; i < SEND_CYCLE_COUNT; ++i){
         send_begin = clock();
         for (int j = 0; j < MESS_SEND_COUNT; ++j){

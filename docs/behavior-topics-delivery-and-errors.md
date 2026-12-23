@@ -58,6 +58,16 @@ You typically **`subscribe`** to topics you want to listen to **in addition** to
 
 After routing resolves a **TCP address**, the built-in **sender** thread opens a **plain TCP** connection to the peer’s **listener** and streams framed messages. There is **no TLS** in the library itself (see [security-defaults.md](security-defaults.md)).
 
+### Keep-alive: ping / pong
+
+On its own initiative only the **sender** writes into a data connection (messages); the listener writes there nothing but its replies — the **hello-ack** at its start and a **pong** for each ping. To keep it open through pauses in traffic, the sender pings every open data connection that has had no write for **1 s** (`SENDER_PING_INTERVAL_MS`, in practice every 1.0–1.1 s); the listener answers each ping with a **pong** on the same socket. Both frames are 8 bytes, carry no topic or payload, never reach the **receive callback**, and do not move the ack cursor.
+
+- **Idle middleboxes.** A NAT, proxy, or load balancer between the nodes no longer sees a connection go silent for longer than about a second and does not close it while no application data flows. Its idle timeout has to be above ~1.1 s; with the 5 s of the proxy in the test the margin is fourfold.
+- **Loss detection.** The sender reads the socket for pongs, so it also sees the peer's close. The oldest ping left unanswered for **3 s** (`SENDER_PONG_TIMEOUT_MS`) costs the connection: `LNR_SENDER_ROUTE_LOST` is raised and the address is reconnected by the usual rules ([offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md)). The timeout is three ping intervals, so one or two lost pongs do not drop a healthy connection.
+- **Compatibility.** A sender of this version needs a listener with ping / pong: a listener built before it takes the ping for a broken frame and closes the connection, so every data connection is dropped about a second after it opens, `LNR_SENDER_ROUTE_LOST` is raised for each of them, and delivery between such a pair is slow (the old listener logs `message too short: 4 (min 21)`). Upgrade liner on all nodes together. In the other direction nothing changes: an older sender sends no pings, and a new listener answers only a ping it has received.
+- **Cost.** Two 8-byte frames per second per open data connection. TCP keepalive is not used.
+- The interval and the timeout are crate constants (`src/settings.rs`), not runtime tunables.
+
 ### At-least-once vs best-effort
 
 The send APIs expose **`at_least_once_delivery`** (C: `BOOL`).

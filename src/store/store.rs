@@ -11,23 +11,6 @@ pub struct DbError(String);
 
 pub type DbResult<T> = Result<T, DbError>;
 
-/// One catalog row for [`Store::seed_receivers`] (JSON shape matches the C `receivers_json` array).
-///
-/// **`topic`:** the peer’s **registered topic name** (their `source_topic` / argument to `send_to` toward
-/// them). It is also the string delivered as **`from`** when that peer is the sender. You normally list
-/// **only peers**; SQLite seeding still assigns your own wire **`topic_key`** for `source_topic` (see
-/// `seed_receivers_sqlite`). Rows equal to your own `source_topic` are optional legacy and do not seed
-/// `conn_sender`.
-///
-/// **Wire `topic_key`:** not part of JSON — SQLite seeding always writes **`topic_key.k = 1`** for every
-/// catalog topic (isolated empty-DB pair model; see `docs/using-sqlite.md`).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub struct ReceiverSeedEntry {
-    pub topic: String,
-    pub addr: String,
-    pub client_name: String,
-}
-
 impl DbError {
     pub fn new(msg: impl Into<String>) -> Self {
         DbError(msg.into())
@@ -50,8 +33,29 @@ pub trait Store: Send {
     fn set_source_localhost(&mut self, localhost: &str);
 
     fn regist_topic(&mut self, topic: &str) -> DbResult<()>;
+
+    /// This client's unique name in the store.
+    fn unique_name(&self) -> &str;
+
+    /// Address this client is published under (empty when it accepts no connections).
+    fn source_localhost(&self) -> &str;
+
+    /// Put a peer into the topic directory under its own name (a peer known by address
+    /// only, named by its hello-ack). Replaces what that peer advertised before.
+    fn publish_peer_addr(&mut self, topic: &str, addr: &str, client_name: &str) -> DbResult<()>;
+    /// Save a peer address configured by the user (`add_peer_addr`) under this client's
+    /// `unique_name`; it outlives the process. `Ok(false)`: it is saved already.
+    fn save_peer_addr(&mut self, addr: &str) -> DbResult<bool>;
+    /// Peer addresses configured for this client's `unique_name`, in a stable order.
+    fn get_peer_addrs(&mut self) -> DbResult<Vec<String>>;
+    /// Forget a configured peer address. `Ok(false)`: it was not saved.
+    fn remove_peer_addr(&mut self, addr: &str) -> DbResult<bool>;
     fn unregist_topic(&mut self, topic: &str) -> DbResult<()>;
+    fn remove_listener_routes_for_topic(&mut self, topic: &str) -> DbResult<()>;
     fn clear_addresses_of_topic(&mut self) -> DbResult<()>;
+    /// Clear in-memory topic catalog caches (`topic_addr_cache` and `unique_name_cache`).
+    /// `None` clears all topics; `Some(topic)` clears entries for that topic.
+    fn clear_topic_cache(&mut self, topic: Option<&str>);
     fn clear_stored_messages(&mut self) -> DbResult<()>;
 
     fn save_listener_for_sender(
@@ -60,7 +64,14 @@ pub trait Store: Send {
         listener_topic: &str,
         listener_name: &str,
     ) -> DbResult<()>;
-    fn remove_sender_listeners_on_topic(&mut self, listener_topic: &str) -> DbResult<()>;
+    /// Drop the route to one listener (`listener_name`, optional `listener_addr` for legacy empty-name rows)
+    /// on `listener_topic`; other subscribers keep theirs.
+    fn remove_sender_listener(
+        &mut self,
+        listener_topic: &str,
+        listener_name: &str,
+        listener_addr: &str,
+    ) -> DbResult<()>;
     fn get_listeners_of_sender(&mut self) -> DbResult<Vec<(String, String)>>;
     fn get_addresses_of_topic(&mut self, without_cache: bool, topic: &str) -> DbResult<Vec<String>>;
     fn get_listener_unique_name(&mut self, topic: &str, address: &str) -> DbResult<String>;
@@ -81,9 +92,15 @@ pub trait Store: Send {
     fn get_topic_key(&mut self, topic: &str) -> DbResult<i32>;
 
     fn set_sender_topic_by_connection_key_from_sender(&mut self, connection_key: i32) -> DbResult<()>;
+    /// Returns the sender topic for `connection_key`, or an empty string if no row exists.
     fn get_sender_topic_by_connection_key(&mut self, connection_key: i32) -> DbResult<String>;
 
-    fn set_last_mess_number_from_listener(&mut self, connection_key: i32, val: u64) -> DbResult<()>;
+    /// Raise the listener ack to `val` if the stored one is still `>= prev` (the last value this
+    /// listener saved); a missing row counts as 0. `Ok(false)`, nothing written: the stored one
+    /// is lower (or gone while `prev > 0`), i.e. the sender ran `clear_stored_messages` and its
+    /// numbering restarts.
+    fn set_last_mess_number_from_listener(&mut self, connection_key: i32, prev: u64, val: u64) -> DbResult<bool>;
+    /// Stored listener ack, read from the store every call (a sender may reset it).
     fn get_last_mess_number_for_listener(&mut self, connection_key: i32) -> DbResult<u64>;
     fn get_last_mess_number_for_sender(&mut self, connection_key: i32) -> DbResult<u64>;
 
@@ -106,8 +123,17 @@ pub trait Store: Send {
         connection_key: i32,
     ) -> DbResult<Option<Message>>;
 
-    /// Upsert remote listener catalog (SQLite). Empty slice is always `Ok(())`.
-    /// **SQLite:** also seeds `topic_key` (wire key **1** per catalog topic), `conn_sender` for the first channel, and `topic_addr`; see `docs/using-sqlite.md`.
-    /// **Redis:** no-op — deployments use a shared catalog, not `receivers_json` seeding.
-    fn seed_receivers(&mut self, entries: &[ReceiverSeedEntry]) -> DbResult<()>;
+    /// Listener side of the hello handshake: register the sender that opened a connection
+    /// (`sender_name`, `sender_topic`, published `sender_addr`, may be empty) and return the
+    /// `connection_key` its data frames must carry.
+    ///
+    /// The key belongs to the sender's channel `"{sender_name}:{sender_topic}:{this client}"`.
+    /// A bound channel keeps its key (shared store: the sender allocated it itself, the row is
+    /// the same); an unknown channel gets a fresh key, so two senders never share one.
+    fn register_sender_hello(
+        &mut self,
+        sender_name: &str,
+        sender_topic: &str,
+        sender_addr: &str,
+    ) -> DbResult<i32>;
 }

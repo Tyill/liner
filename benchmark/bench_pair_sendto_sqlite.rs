@@ -1,12 +1,11 @@
 //! Same workload as `bench_pair_sendto_redis`, but catalog in **SQLite** (no Redis).
 //!
 //! **Two isolated temp SQLite files** — one per `Liner`, with fixed bind addresses so each side
-//! seeds **only the peer** in `receivers_json` (`topic`, `addr`, `client_name`). Empty DBs ⇒ first wire
-//! `connection_key` is **1** and seeded **`topic_key`** is **1**; seeding fills `conn_sender` for the
-//! receive callback `from` (see `docs/using-sqlite.md`).
+//! adds **only the peer's address** (`Liner::add_peer_addr`) before `run`: the peer greets it with hello
+//! at start and its name, topics and keys come from the hello-ack (see `docs/using-sqlite.md`).
 //!
-//! **Alternative:** one shared temp `.sqlite` and **empty** `receivers_json` for both clients (same
-//! idea as one Redis URL); not exercised in this binary.
+//! **Alternative:** one shared temp `.sqlite` for both clients (same idea as one Redis URL);
+//! not exercised in this binary.
 
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
@@ -15,7 +14,7 @@ use std::{thread, time};
 
 use liner_broker::Liner;
 
-/// Fixed ports so `receivers_json` can be built before `run` (no dynamic `bound_listen_addr`).
+/// Fixed ports so the peer address is known before `run` (no dynamic `bound_listen_addr`).
 const ADDR1: &str = "127.0.0.1:22771";
 const ADDR2: &str = "127.0.0.1:22782";
 
@@ -64,34 +63,10 @@ fn main() {
     let s1 = path1.to_str().expect("UTF-8 path");
     let s2 = path2.to_str().expect("UTF-8 path");
 
-    let catalog1 = serde_json::json!([{
-        "topic": "topic_client2",
-        "addr": ADDR2,
-        "client_name": "client2"
-    }])
-    .to_string();
-
-    let catalog2 = serde_json::json!([{
-        "topic": "topic_client1",
-        "addr": ADDR1,
-        "client_name": "client1"
-    }])
-    .to_string();
-
-    let mut client1 = Liner::new_sqlite(
-        "client1",
-        "topic_client1",
-        ADDR1,
-        s1,
-        &catalog1,
-    );
-    let mut client2 = Liner::new_sqlite(
-        "client2",
-        "topic_client2",
-        ADDR2,
-        s2,
-        &catalog2,
-    );
+    let mut client1 = Liner::new_sqlite("client1", "topic_client1", ADDR1, s1);
+    assert!(client1.add_peer_addr(ADDR2));
+    let mut client2 = Liner::new_sqlite("client2", "topic_client2", ADDR2, s2);
+    assert!(client2.add_peer_addr(ADDR1));
 
     client1.clear_stored_messages();
     client2.clear_stored_messages();

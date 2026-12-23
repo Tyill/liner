@@ -47,11 +47,11 @@ python3 test/sqlite/run_integration.py
 
 Список скриптов, фильтр по имени и продолжение после ошибки — как у `test/redis/run_integration.py` (`--list`, `--only`, `--continue-on-fail`). Нужны собранный **`target/release/libliner_broker.so`** и модуль **`python/liner.py`** с **`Client.new_sqlite`**.
 
-Внутри тестов каталог для «слушатель офлайн» задаётся через **`receivers_json`** при создании клиента, а не через отдельный процесс `sqlite3` на том же файле, пока живы клиенты liner на этом пути (иначе возможен краш процесса).
+Сценарии с пиром в другом файле БД (например «слушатель офлайн») добавляют его адрес через **`Client.add_peer_addr`** до `run` (хелпер **`add_peer_addrs`** в `test/sqlite/_support.py`); строки каталога приходят из hello-ack слушателя. Не запускайте отдельный процесс `sqlite3` на том же файле, пока живы клиенты liner на этом пути (иначе возможен краш процесса).
 
 ### Интеграционные тесты на PostgreSQL (`test/postgres/`)
 
-Те же сценарии, что у SQLite, на **общей БД PostgreSQL** (без `receivers_json`). Из корня репозитория:
+Те же сценарии, что у SQLite, на **общей БД PostgreSQL** (каталог живёт в БД, `add_peer_addr` не нужен). Из корня репозитория:
 
 ```bash
 export LINER_TEST_POSTGRES_URL='postgresql://user:pass@127.0.0.1/liner_test'

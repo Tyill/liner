@@ -36,11 +36,11 @@ def main() -> int:
         c1_name, c1_topic = "client1", "topic1"
         c2_name, c2_topic = "client2", "topic2"
 
-        c1 = liner.Client.new_sqlite(c1_name, c1_topic, c1_addr, db_path, "")
+        c1 = liner.Client.new_sqlite(c1_name, c1_topic, c1_addr, db_path)
         c1.clear_addresses_of_topic()
         c1.clear_stored_messages()
 
-        c2 = liner.Client.new_sqlite(c2_name, c2_topic, c2_addr, db_path, "")
+        c2 = liner.Client.new_sqlite(c2_name, c2_topic, c2_addr, db_path)
         c2.clear_addresses_of_topic()
         c2.clear_stored_messages()
 
@@ -92,7 +92,7 @@ def main() -> int:
         del c1
 
         time.sleep(0.5)
-        c1 = liner.Client.new_sqlite(c1_name, c1_topic, c1_addr, db_path, "")
+        c1 = liner.Client.new_sqlite(c1_name, c1_topic, c1_addr, db_path)
         assert c1.run(lambda _to, _from, _data: None)
 
         n_offline_after_c1_on = 2
@@ -106,7 +106,7 @@ def main() -> int:
 
         time.sleep(2.0)
 
-        c2 = liner.Client.new_sqlite(c2_name, c2_topic, c2_addr, db_path, "")
+        c2 = liner.Client.new_sqlite(c2_name, c2_topic, c2_addr, db_path)
 
         def c2_cb_reconnected(_to: str, _from: str, data: bytes):
             with recv_lock:

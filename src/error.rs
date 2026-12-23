@@ -18,6 +18,8 @@ pub enum ErrorCode {
     Startup = 10,
     /// Sender in-memory queue for a peer is at `max_send_queue`.
     Busy = 11,
+    /// Internal error (e.g. a Rust panic caught at the C FFI boundary).
+    Internal = 12,
 }
 
 impl ErrorCode {

@@ -82,6 +82,5 @@ sqlite = ["dep:rusqlite"]
 postgres = ["dep:postgres"]
 
 [profile.release]
-panic = "abort"
 codegen-units = 1
 lto = "fat"

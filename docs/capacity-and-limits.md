@@ -73,7 +73,7 @@ Compression is **best-effort**: if encoding fails, the code logs and may still m
 
 The mempool is a bump-style arena backed by **`Vec<Vec<u8>>`** in chunks of **`MEMPOOL_CHUNK_SIZE_BYTE`** (default **256 KiB**). Allocations grow the backing store by whole chunks as needed.
 
-**Listener:** there is **one mempool per accept slot** (`mempools[ix]`), tied to the peer’s sticky `SocketAddr → ix` (see [offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md#listener-accept-slots-index-affinity)). Do not reassign that slot’s mempool to another address.
+**Listener:** there is **one mempool per accept slot** (`PeerSlot::mempool`), tied to the peer’s sticky `connection_key` in `Slots::entries` (see [offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md#listener-accept-slots-index-affinity)). Do not reassign that slot’s mempool to another peer.
 
 | Constant | Default | Role |
 |----------|---------|------|
@@ -104,14 +104,15 @@ These affect syscall batching, not the logical max message size.
 ## Short sizing checklist
 
 1. **Per application payload:** size ≤ compression threshold (1 MiB default) → no zstd attempt; **above threshold** → zstd may run (CPU cost; smaller wire if data is compressible).
-2. **Per framed TCP message:** declared length must be **≤ runtime `max_message_size`** (1 GiB default) or the connection is aborted for that read path.
+2. **Per framed TCP message:** both the wire frame length and the decompressed payload size (decode path) are checked against runtime **`max_message_size`** (1 GiB default). An oversized frame is drained and dropped without closing TCP (logged and reported via `LNR_LISTENER_STORE_ERROR`, with the peer cursor advanced so at-least-once delivery does not replay it forever). Always configure the listener's `max_message_size` to be **at least as large as** the sender's `max_message_size`. Lowering a sender's `max_message_size` below payloads already stored in offline `conn_messages` without clearing the store is unsupported: loading those frames fails decode (`Bytestream::from_slice`) and reports `LNR_SENDER_STORE_ERROR`.
 3. **RAM:** plan for **peak concurrent messages × mempool footprint** per active connection (listener and sender each use mempools for their worklists). Add headroom for **fragmentation** (the allocator may keep extra chunks when the 20% rule blocks merging).
 4. **Disk / Redis memory:** **at-least-once** offline queues store **encoded** message blobs; size ≈ wire size (compressed if compression was used). Use **`lnr_pending_count`** / **`lnr_pending_by_peer`** for offline depth.
 5. **DoS / untrusted peers:** lower **`lnr_set_max_message_size`** before `run` if the default 1 GiB cap is too high. Cap in-memory send queues with **`lnr_set_max_send_queue`** when producers can outrun drains.
 
 ### Send queue and timeouts
 
-- **`max_send_queue`** (default **`0` = unlimited**): max in-memory messages **per peer slot**. Full queue → `LNR_ERR_BUSY` / `LNR_SENDER_BUSY`.
+- **`max_send_queue`** (default **`0` = unlimited**): max in-memory **unsent + unacked** messages **per peer slot** (includes at-least-once messages already written to TCP and awaiting the peer ACK). Full queue → `LNR_ERR_BUSY` / `LNR_SENDER_BUSY`.
+- Connection keep-alive: the sender pings a data connection after **1 s** of silence and closes it when a ping stays without a pong for **3 s** (crate constants; not runtime-tunable on the public API). That is two 8-byte frames per second per open data connection — see *Keep-alive: ping / pong* in [behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md).
 - Stream-check / would-block timeouts default to 10 s (crate constants; not runtime-tunable on the public API).
 
 ---

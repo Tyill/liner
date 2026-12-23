@@ -41,7 +41,7 @@ int main(int argc, char* argv[])
     server2.run([](const std::string& to, const std::string& from, const std::string& data){});
     server3.run([](const std::string& to, const std::string& from, const std::string& data){});
  
-    char data[MESS_SIZE];
+    std::string data(MESS_SIZE, 'x');
     for (int i = 0; i < SEND_CYCLE_COUNT; ++i){
         send_begin = clock();
         for (int j = 0; j < MESS_SEND_COUNT; ++j){
@@ -51,7 +51,7 @@ int main(int argc, char* argv[])
             server2.sendAll("topic_client", data);
         }
         for (int j = 0; j < MESS_SEND_COUNT; ++j){
-            server2.sendAll("topic_client", data);
+            server3.sendAll("topic_client", data);
         }
         send_end = clock();
         std::cout << "send_to " << 1000.0 * (send_end - send_begin) / CLOCKS_PER_SEC << " ms" << std::endl;

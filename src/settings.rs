@@ -13,10 +13,41 @@ pub const BYTESTREAM_WRITE_BUFFER_SIZE: usize = 8 * 1024;
 pub const BYTESTREAM_MAX_MESSAGE_SIZE: usize = 1024 * 1024 * 1024;
 pub const EPOLL_LISTEN_EVENTS_COUNT: usize = 128;
 pub const CHECK_AVAILABLE_STREAM_TIMEOUT_MS: u64 = 10*1000;  //10sec
+/// Pause before the sender reconnects to an address whose attempt just failed (a connection
+/// that closed, a refused connect, an unanswered hello). The pause doubles after each further
+/// failure in a row, up to [`CHECK_AVAILABLE_STREAM_TIMEOUT_MS`]; a connection that lasts
+/// starts the schedule over. The first attempt after a new address or a connection that lasted
+/// is made on the next turn of the sender loop, without a pause; a connection that closed
+/// earlier counts as a failed attempt and waits out the pause.
+pub const SENDER_RECONNECT_BACKOFF_MS: u64 = 100;
+pub const SENDER_CONNECT_TIMEOUT_MS: u64 = 1000;             //1s
 pub const UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS: u64 = 1000;    //1s
 pub const BYTESTREAM_WOULD_BLOCK_TIMEOUT_MS: u64 = 10*1000;  //10sec
 pub const SENDER_THREAD_WAIT_TIMEOUT_MS: u64 = 100;
+/// On sender stop: how long an in-flight write may finish before its socket is cut
+/// (and again after the cut, before giving up on it).
+pub const SENDER_CLOSE_WAIT_MS: u64 = 1000;
 pub const LISTENER_THREAD_WAIT_TIMEOUT_MS: u64 = 100;
+/// Timeout for incoming TCP connections in `AwaitingHello` before closing them.
+pub const LISTENER_HANDSHAKE_TIMEOUT_MS: u64 = 10 * 1000; // 10s
+
+/// Timeout for the sender to read the hello-ack on a freshly connected socket.
+pub const SENDER_HELLO_TIMEOUT_MS: u64 = 5 * 1000; // 5s
+
+/// After a hello that failed on a timeout (unreachable host, a peer that accepts TCP and does
+/// not answer), the next hello to that address waits this long; a refused connection is retried
+/// on the next call.
+pub const SENDER_HELLO_RETRY_THROTTLE_MS: u64 = 5 * 1000; // 5s
+/// Silence on a data connection after which the sender writes a ping; the listener answers with a pong.
+pub const SENDER_PING_INTERVAL_MS: u64 = 1 * 1000; // 1s
+/// How long the oldest ping without a pong may stay unanswered before the connection is redone.
+pub const SENDER_PONG_TIMEOUT_MS: u64 = 3 * 1000; // 3s
+
+/// How long a peer has to drain a hello-ack that did not fit the socket buffers (a topic table
+/// of many hundred entries), counted from its hello; then the connection is closed. The poll
+/// thread is not held meanwhile: the rest of the ack goes out on writability.
+pub const HELLO_ACK_WRITE_TIMEOUT_MS: u64 = 2 * 1000; // 2s
+
 /// Backoff when the sender loop has no writable work (avoids tight lock contention).
 pub const SENDER_THREAD_IDLE_BACKOFF_MS: u64 = 1;
 /// Default zstd threshold (also initial value of [`compress_threshold`]).

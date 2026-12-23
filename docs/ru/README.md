@@ -15,7 +15,7 @@
 | [errors-and-logging.md](errors-and-logging.md) | Коды last-error, stderr / log hook, исходы C/Rust, status callback vs sync-возвраты |
 | [backends.md](backends.md) | Redis, SQLite и PostgreSQL: URL, файлы, блокировки, `unique_name` |
 | [using-redis.md](using-redis.md) | **Redis:** `new_redis`, общий URL, ключи `lnr_*`, C/Rust/Python, `test/redis/` |
-| [using-sqlite.md](using-sqlite.md) | **SQLite:** `new_sqlite`, `receivers_json`, C API, разбор эталонного теста |
+| [using-sqlite.md](using-sqlite.md) | **SQLite:** `new_sqlite`, `add_peer_addr`, hello-handshake, C API, разбор эталонного теста |
 | [using-postgres.md](using-postgres.md) | **PostgreSQL:** фича `postgres`, общий URL, C/Rust/Python, тесты |
 | [using-the-api.md](using-the-api.md) | Жизненный цикл, bind vs advertise, stop/restart, потоки, интроспекция, runtime-лимиты |
 | [offline-delivery-and-message-numbers.md](offline-delivery-and-message-numbers.md) | Отключения, очереди в хранилище, интервал переподключения, `number_mess`, дедупликация, привязка индекса слота accept |

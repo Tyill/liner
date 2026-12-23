@@ -28,7 +28,7 @@ def main() -> int:
         sender_addr = f"127.0.0.1:{free_port()}"
         listener_addr = f"127.0.0.1:{free_port()}"
 
-        s = liner.Client.new_sqlite(sender_name, sender_topic, sender_addr, db_path, "")
+        s = liner.Client.new_sqlite(sender_name, sender_topic, sender_addr, db_path)
         s.clear_stored_messages()
         s.clear_addresses_of_topic()
 
@@ -36,7 +36,7 @@ def main() -> int:
         recv_count = 0
         got_first = threading.Event()
 
-        l = liner.Client.new_sqlite(listener_name, listener_topic, listener_addr, db_path, "")
+        l = liner.Client.new_sqlite(listener_name, listener_topic, listener_addr, db_path)
 
         def on_recv(_to: str, _from: str, data: bytes):
             nonlocal recv_count

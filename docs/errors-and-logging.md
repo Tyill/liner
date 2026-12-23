@@ -29,7 +29,8 @@ Notes:
 - The hook is **one per process**, not per client. Daemons typically install it once at startup.
 - Calling `lnr_set_log_cb` again **replaces** the previous callback and userdata.
 - `lnr_set_log_cb` always returns **`TRUE`** for a valid call (install or clear).
-- There is a public **`lnr_last_error_message`** / `Client::last_error_message` snapshot of the **bare** detail string (no `Error file:line:` prefix). Empty when `LNR_OK`. Pointer valid until the next sync API call or client delete. Stderr / log hook still get the prefixed line.
+- Re-entrant error logs emitted from inside the log callback on the same thread bypass the callback and write directly to `stderr` (preventing infinite recursion). Rust `extern "C"` log callbacks **must not panic**: on `rustc >= 1.81`, unwinding out of an `extern "C"` function aborts the process before the caller's `catch_unwind` can run.
+- There is a public **`lnr_last_error_message`** / `Client::last_error_message` snapshot of the **bare** detail string (no `Error file:line:` prefix). Empty when `LNR_OK`. The returned C pointer is valid until the next call to `lnr_last_error_message` **on the same thread**. Stderr / log hook still get the prefixed line.
 
 ---
 
@@ -40,7 +41,7 @@ Each client keeps a **last error code** updated by synchronous API calls. Succes
 | Code | Name | Typical case |
 |------|------|----------------|
 | 0 | `LNR_OK` | Success, or cleared after a successful call. Also set by an idempotent **`run`** while already running. |
-| 1 | `LNR_ERR_NOT_RUNNING` | `send_to` / `send_all` before `run`, or after `stop` while not running. |
+| 1 | `LNR_ERR_NOT_RUNNING` | `send_to` / `send_all` before `run`, after `stop`, or after a worker thread dies (when `lnr_is_running` is false). |
 | 2 | `LNR_ERR_ALREADY_RUNNING` | `set_advertise_addr` while the client is running. |
 | 3 | `LNR_ERR_SELF_TOPIC` | Send or subscribe/unsubscribe targeting your own source topic. |
 | 4 | `LNR_ERR_INTERNAL_TOPIC` | Public subscribe/unsubscribe of `__#internal_channel`. |
@@ -50,7 +51,8 @@ Each client keeps a **last error code** updated by synchronous API calls. Succes
 | 8 | `LNR_ERR_INVALID_ARG` | Invalid advertise address; empty send payload; or send payload whose uncompressed framed body would exceed `max_message_size` |
 | 9 | `LNR_ERR_CLEAR_WHILE_RUNNING` | `clear_stored_messages` / `clear_addresses_of_topic` while running. |
 | 10 | `LNR_ERR_STARTUP` | Listener startup failed after TCP bind and catalog registration (mio poll/register/waker, or `get_topic_key`). |
-| 11 | `LNR_ERR_BUSY` | Sender in-memory queue for a peer is at `max_send_queue` (backpressure). |
+| 11 | `LNR_ERR_BUSY` | Sender in-memory queue for a peer is at `max_send_queue` (backpressure). Also `lnr_delete_client` / `lnr_set_status_cb` called while another call on the same handle is in flight: retry after that call returns. |
+| 12 | `LNR_ERR_INTERNAL` | Internal error (e.g. a Rust panic caught at the C FFI boundary). |
 
 **Accessors**
 
@@ -66,7 +68,7 @@ Each client keeps a **last error code** updated by synchronous API calls. Succes
 |-----------|------------------|
 | Invalid client handle (`NULL`) on any function that takes `lnr_hClient` | `FALSE` / `0` / `NULL` as appropriate; may log `client was not created` |
 | `lnr_new_client_redis` / `lnr_new_client` | `NULL` on failure: null/invalid UTF-8 pointers, empty `unique_name`, `topic`, `localhost`, or store string, or **store could not be opened** (Redis unreachable, etc.) |
-| `lnr_new_client_sqlite` | `NULL` for the same pointer/empty-string rules, **SQLite open failure**, **invalid non-empty `receivers_json`**, or **`seed_receivers`** / DB errors. **`NULL` or empty `receivers_json`**, or JSON **`[]`**, is **not** an error (no seeding). |
+| `lnr_new_client_sqlite` | `NULL` for the same pointer/empty-string rules or **SQLite open failure**. |
 | `lnr_new_client_postgres` | `NULL` on failure (requires build with **`postgres`** feature): null/invalid pointers, empty strings, or **PostgreSQL connection / schema errors** |
 | `lnr_run` | `TRUE` if started, or already running (`LNR_OK`). `FALSE` + `LNR_ERR_BIND` / `LNR_ERR_STORE` on bind or registration failure. `FALSE` + **`LNR_ERR_STARTUP`** if listener setup fails after bind (no panic). |
 | `lnr_stop` | `TRUE` (idempotent). Clears `published_addr`, keeps `bound_listen_addr`. Sets `LNR_OK`. |
@@ -91,10 +93,11 @@ These channels answer different questions:
 |---------|-------------------|
 | Create / `run` / `send_*` / subscribe validation / clear / advertise | Immediate **`NULL` / `FALSE`** + **`lnr_last_error_code`**, often plus stderr / log hook |
 | Peer connect / disconnect / subscribe / unsubscribe (related topics only) | Status callback `LNR_PEER_*` |
-| TCP connect fail / stream close / write flush fail (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR`, plus stderr / log hook |
+| TCP connect fail / stream close / write flush fail / sender worker panic (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR` (also a queued message whose topic is missing from the peer’s hello-ack: `message #N dropped: its topic is not in the peer's hello-ack`), plus stderr / log hook |
 | Sync enqueue rejected because peer send queue is full | Sync **`LNR_ERR_BUSY`** and status **`LNR_SENDER_BUSY`** (when a status cb is set) |
+| `lnr_delete_client` / `lnr_set_status_cb` called from inside a user callback, or while another call on the same handle is in flight | Sync **`LNR_ERR_INVALID_ARG`** (from a callback) or **`LNR_ERR_BUSY`** (call in flight), no status; nothing is changed. The `LNR_ERR_BUSY` refusal is not written to the log — it is the caller's signal to retry |
 | Background store errors on reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, plus stderr / log hook |
-| Background store errors on ack/lookup (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, plus stderr / log hook |
+| Background store errors on ack/lookup, `poll.poll` failure, dropped frame (oversized / decode error), or listener worker panic (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, plus stderr / log hook |
 
 The status callback does **not** replace sync return codes. See [using-the-api.md](using-the-api.md) (*Status / background-error callback*) for kinds and the related-topic filter.
 
@@ -105,7 +108,7 @@ The status callback does **not** replace sync return codes. See [using-the-api.m
 | API | Success | Failure |
 |-----|---------|---------|
 | `Client::new_redis` / `Client::new` | `Some(Client)` | `None` if the store cannot be opened — **silent** (no `print_error!` from this path); check `None` |
-| `Client::new_sqlite` | `Some(Client)` | `None` if the store cannot be opened (silent), **`receivers_json` cannot be parsed** as a JSON array of seed entries (logs), **`seed_receivers`** fails (logs), or invalid UTF-8 would only arise from Rust `&str` callers |
+| `Client::new_sqlite` | `Some(Client)` | `None` if the store cannot be opened (silent) |
 | `Client::new_postgres` | `Some(Client)` | `None` if PostgreSQL cannot be opened (**`postgres`** feature required at compile time) |
 | `run` | `true` if the event loop starts, or already running (`ErrorCode::Ok`) | `false` + `Bind` / `Store` / **`Startup`** / … |
 | `stop` | `true` (idempotent) | N/A for a live client |
@@ -132,7 +135,9 @@ Prefer **`Client::new_*` directly** if you need non-panicking construction and t
 
 ## Mutex poison
 
-A few paths use `Mutex::lock().unwrap()` on the client’s internal mutex. If another thread panics while holding that lock, subsequent operations can **panic** with a poison error. This is unrelated to Redis/SQLite being “busy”; it indicates an earlier panic in your process.
+Production code paths do not call `Mutex::lock().unwrap()`. Critical paths (internal channel handling, session startup, offline queue persistence, client/store locks) recover from poisoned mutexes via `unwrap_or_else(|e| e.into_inner())` instead of panicking, while C FFI entry points, background worker roots, and callback wrappers catch panics with `catch_unwind` (logging the panic and, on client FFI calls other than `lnr_delete_client`, `lnr_last_error_code`, and `lnr_last_error_message`, setting `LNR_ERR_INTERNAL` / `lnr_last_error_message`).
+
+If a mutex does become poisoned, it indicates an earlier panic in the process (unrelated to Redis/SQLite/Postgres being “busy”). Most critical locks recover in place so the client can be cleanly stopped and recreated; if an internal `Mempool` mutex is poisoned, that pool refuses further allocations/frees rather than risking corrupted free-list indices, so stopping and recreating the client is recommended.
 
 ---
 
