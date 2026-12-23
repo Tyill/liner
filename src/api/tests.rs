@@ -1,0 +1,826 @@
+    use super::*;
+    use std::ptr;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn fns_return_false_on_null_client_without_derefing_args() {
+        unsafe {
+            assert!(!lnr_send_to(ptr::null_mut(), ptr::null(), ptr::null(), 0, true));
+            assert!(!lnr_send_all(ptr::null_mut(), ptr::null(), ptr::null(), 0, true));
+            assert!(!lnr_subscribe(ptr::null_mut(), ptr::null()));
+            assert!(!lnr_unsubscribe(ptr::null_mut(), ptr::null()));
+            assert!(!lnr_refresh_address_topic(ptr::null_mut(), ptr::null()));
+            assert!(!lnr_clear_stored_messages(ptr::null_mut()));
+            assert!(!lnr_clear_addresses_of_topic(ptr::null_mut()));
+            assert!(!lnr_delete_client(ptr::null_mut()));
+            assert!(!lnr_set_status_cb(ptr::null_mut(), None, ptr::null_mut()));
+            assert_eq!(lnr_last_error_code(ptr::null_mut()), 0);
+            assert!(!lnr_set_advertise_addr(ptr::null_mut(), ptr::null()));
+            assert!(!lnr_stop(ptr::null_mut()));
+            assert!(!lnr_is_running(ptr::null_mut()));
+            assert!(lnr_advertise_addr(ptr::null_mut()).is_null());
+            assert!(lnr_bound_listen_addr(ptr::null_mut()).is_null());
+            assert!(lnr_published_addr(ptr::null_mut()).is_null());
+            assert!(!lnr_list_addresses(ptr::null_mut(), ptr::null(), None, ptr::null_mut()));
+            assert_eq!(lnr_pending_count(ptr::null_mut()), -1);
+            assert!(!lnr_pending_by_peer(ptr::null_mut(), None, ptr::null_mut()));
+            assert!(lnr_last_error_message(ptr::null_mut()).is_null());
+            assert!(!lnr_version().is_null());
+        }
+    }
+
+    #[test]
+    fn send_to_rejects_zero_data_size_without_ub() {
+        unsafe {
+            // With null client, we must not dereference pointers at all.
+            assert!(!lnr_send_to(ptr::null_mut(), ptr::null(), ptr::null(), 0, true));
+        }
+    }
+
+    extern "C" fn log_hook_sets_flag(msg: *const i8, udata: *mut libc::c_void) {
+        if udata.is_null() || msg.is_null() {
+            return;
+        }
+        let s = unsafe { std::ffi::CStr::from_ptr(msg) };
+        if s.to_bytes().windows(b"Error".len()).any(|w| w == b"Error") {
+            unsafe {
+                (*(udata as *const AtomicBool)).store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    #[test]
+    fn log_hook_receives_print_error_from_null_client() {
+        let _lock = crate::log::test_log_hook_lock();
+        let seen = AtomicBool::new(false);
+        unsafe {
+            assert!(lnr_set_log_cb(
+                Some(log_hook_sets_flag),
+                &seen as *const AtomicBool as *mut libc::c_void,
+            ));
+            assert!(!lnr_delete_client(ptr::null_mut()));
+            assert!(lnr_set_log_cb(None, ptr::null_mut()));
+        }
+        assert!(seen.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn runtime_limits_reject_zero_and_roundtrip() {
+        let _lock = settings::test_limits_lock();
+        let prev_max = unsafe { lnr_get_max_message_size() };
+        let prev_thr = unsafe { lnr_get_compress_threshold() };
+        let prev_q = unsafe { lnr_get_max_send_queue() };
+        unsafe {
+            assert!(!lnr_set_max_message_size(0));
+            assert!(!lnr_set_compress_threshold(0));
+            assert!(lnr_set_max_message_size(12345));
+            assert_eq!(lnr_get_max_message_size(), 12345);
+            assert!(lnr_set_compress_threshold(6789));
+            assert_eq!(lnr_get_compress_threshold(), 6789);
+            assert!(lnr_set_max_send_queue(42));
+            assert_eq!(lnr_get_max_send_queue(), 42);
+            assert!(lnr_set_max_send_queue(0)); // unlimited allowed
+            assert_eq!(lnr_get_max_send_queue(), 0);
+            assert!(lnr_set_max_message_size(prev_max));
+            assert!(lnr_set_compress_threshold(prev_thr));
+            assert!(lnr_set_max_send_queue(prev_q));
+        }
+    }
+
+    #[test]
+    fn version_matches_cargo_pkg() {
+        unsafe {
+            let p = lnr_version();
+            assert!(!p.is_null());
+            let s = std::ffi::CStr::from_ptr(p).to_str().unwrap();
+            assert_eq!(s, env!("CARGO_PKG_VERSION"));
+        }
+    }
+
+    #[test]
+    fn ffi_catch_returns_value_or_default_on_panic() {
+        assert_eq!(ffi_catch("ok_op", 0, || 42), 42);
+        assert!(!ffi_catch("str_panic", false, || -> bool {
+            panic!("boom str");
+        }));
+        assert_eq!(
+            ffi_catch("string_panic", -1i64, || -> i64 {
+                panic!("{}", "boom string");
+            }),
+            -1
+        );
+        let p: *const i8 = ffi_catch("any_panic", std::ptr::null(), || -> *const i8 {
+            std::panic::panic_any(7u8);
+        });
+        assert!(p.is_null());
+    }
+
+    #[test]
+    fn ffi_callbacks_contain_rust_closure_panics() {
+        let liner = Liner {
+            hclient: std::ptr::null_mut(),
+            callbacks: Box::new(LinerCallbacks {
+                recv: Mutex::new(Some(Box::new(|_, _, _| panic!("cb panic")))),
+                status: Mutex::new(Some(Box::new(|_, _, _, _| panic!("status panic")))),
+            }),
+        };
+        let to = CString::new("topic_to").unwrap();
+        let from = CString::new("topic_from").unwrap();
+        let msg = CString::new("event").unwrap();
+        let payload = b"hello";
+        let udata = (&*liner.callbacks as *const LinerCallbacks) as *mut libc::c_void;
+
+        cb_(to.as_ptr(), from.as_ptr(), payload.as_ptr(), payload.len(), udata);
+        status_cb_(1, to.as_ptr(), from.as_ptr(), msg.as_ptr(), udata);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ffi_catch_client_sets_internal_last_error_on_panic() {
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_ffi_catch_client_{}_{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let uname = CString::new("ffi_panic_node").unwrap();
+        let topic = CString::new("ffi_panic_topic").unwrap();
+        let host = CString::new("127.0.0.1:0").unwrap();
+        let path_c = CString::new(db_path.to_str().unwrap()).unwrap();
+
+        unsafe {
+            assert!(!ffi_catch_client(
+                "lnr_null_op",
+                std::ptr::null_mut(),
+                false,
+                || -> bool { panic!("null boom") }
+            ));
+
+            let client = lnr_new_client_sqlite(
+                uname.as_ptr(),
+                topic.as_ptr(),
+                host.as_ptr(),
+                path_c.as_ptr(),
+            );
+            assert!(!client.is_null());
+            assert_eq!(lnr_last_error_code(client), ErrorCode::Ok.as_i32());
+
+            let ok = ffi_catch_client("lnr_test_op", client, false, || -> bool {
+                panic!("client boom");
+            });
+            assert!(!ok);
+            assert_eq!(lnr_last_error_code(client), ErrorCode::Internal.as_i32());
+            let msg_ptr = lnr_last_error_message(client);
+            assert!(!msg_ptr.is_null());
+            let msg = CStr::from_ptr(msg_ptr).to_str().unwrap();
+            assert!(msg.contains("lnr_test_op: panicked: client boom"), "got: {msg}");
+
+            assert!(lnr_delete_client(client));
+        }
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn liner_run_is_idempotent_and_preserves_first_callback() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_run_idemp_{}_{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_str = db_path.to_str().unwrap();
+
+        let first_hits = Arc::new(AtomicUsize::new(0));
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let f_clone = Arc::clone(&first_hits);
+        let s_clone = Arc::clone(&second_hits);
+
+        let mut rx = Liner::new_sqlite("rx_idemp_c", "rx_idemp_t", "127.0.0.1:0", db_str);
+        assert!(rx.run(Box::new(move |_to, _from, _data| {
+            f_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert!(rx.is_running());
+        // Second run() while running must return true and keep the first callback.
+        assert!(rx.run(Box::new(move |_to, _from, _data| {
+            s_clone.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert!(rx.subscribe("idemp_topic"));
+
+        let mut tx = Liner::new_sqlite("tx_idemp_c", "tx_idemp_t", "127.0.0.1:0", db_str);
+        assert!(tx.run(Box::new(|_to, _from, _data| {})));
+        assert!(tx.send_to("idemp_topic", b"ping", false));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while first_hits.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+
+        assert!(tx.stop());
+        assert!(rx.stop());
+        drop(tx);
+        drop(rx);
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ffi_early_rejects_set_invalid_arg_last_error() {
+        use std::ffi::CString;
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_ffi_early_err_{}_{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cname = CString::new("ffi_err_c").unwrap();
+        let topic = CString::new("ffi_err_t").unwrap();
+        let addr = CString::new("127.0.0.1:0").unwrap();
+        let db = CString::new(db_path.to_str().unwrap()).unwrap();
+        let empty = CString::new("").unwrap();
+        let valid_topic = CString::new("other_t").unwrap();
+        let bad_utf8: [i8; 2] = [-1i8, 0];
+        let payload = b"abc";
+
+        unsafe {
+            let client = lnr_new_client_sqlite(
+                cname.as_ptr(),
+                topic.as_ptr(),
+                addr.as_ptr(),
+                db.as_ptr(),
+            );
+            assert!(!client.is_null());
+
+            let invalid = ErrorCode::InvalidArg as i32;
+
+            assert!(!lnr_subscribe(client, std::ptr::null()));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_subscribe(client, empty.as_ptr()));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_unsubscribe(client, bad_utf8.as_ptr()));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_send_to(
+                client,
+                std::ptr::null(),
+                payload.as_ptr(),
+                payload.len(),
+                false
+            ));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_send_to(
+                client,
+                valid_topic.as_ptr(),
+                std::ptr::null(),
+                payload.len(),
+                false
+            ));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_send_to(
+                client,
+                empty.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+                false
+            ));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_send_all(
+                client,
+                valid_topic.as_ptr(),
+                std::ptr::null(),
+                payload.len(),
+                false
+            ));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(!lnr_set_advertise_addr(client, bad_utf8.as_ptr()));
+            assert_eq!(lnr_last_error_code(client), invalid);
+
+            assert!(lnr_delete_client(client));
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn r6_null_receive_cb_and_empty_native_args_rejected() {
+        use std::ffi::CString;
+
+        assert!(Client::new_sqlite("", "topic", "127.0.0.1:0", ":memory:").is_none());
+        assert!(Client::new_sqlite("name", "", "127.0.0.1:0", ":memory:").is_none());
+        assert!(Client::new_sqlite("name", "topic", "", ":memory:").is_none());
+        assert!(Client::new_sqlite("name", "topic", "127.0.0.1:0", "").is_none());
+
+        unsafe {
+            let name = CString::new("r6_null_cb").unwrap();
+            let topic = CString::new("r6_topic").unwrap();
+            let addr = CString::new("127.0.0.1:0").unwrap();
+            let db = CString::new(":memory:").unwrap();
+            let c = lnr_new_client_sqlite(
+                name.as_ptr(),
+                topic.as_ptr(),
+                addr.as_ptr(),
+                db.as_ptr(),
+            );
+            assert!(!c.is_null());
+            assert!(!lnr_run(c, None, std::ptr::null_mut()));
+            assert_eq!(lnr_last_error_code(c), crate::error::ErrorCode::InvalidArg as i32);
+            lnr_delete_client(c);
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ffi_delete_client_and_set_status_cb_are_refused_while_a_call_is_in_flight() {
+        use crate::error::ErrorCode;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        /// Keeps the enumeration callback running until the test releases it.
+        struct Hold {
+            entered: AtomicBool,
+            release: AtomicBool,
+        }
+
+        extern "C" fn hold_cb(_: *const i8, _: *const i8, ud: *mut libc::c_void) {
+            // No assertions inside callbacks: a panic in an `extern "C"` function aborts.
+            let hold = unsafe { &*(ud as *const Hold) };
+            hold.entered.store(true, SeqCst);
+            while !hold.release.load(SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        extern "C" fn noop_recv(
+            _: *const i8,
+            _: *const i8,
+            _: *const u8,
+            _: usize,
+            _: *mut libc::c_void,
+        ) {
+        }
+
+        extern "C" fn noop_status(
+            _: i32,
+            _: *const i8,
+            _: *const i8,
+            _: *const i8,
+            _: *mut libc::c_void,
+        ) {
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_ffi_delete_busy_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+        let name_c = CString::new("delete_busy").unwrap();
+        let topic_c = CString::new("delete_busy_t").unwrap();
+        let host_c = CString::new("127.0.0.1:0").unwrap();
+
+        unsafe {
+            let c = lnr_new_client_sqlite(
+                name_c.as_ptr(),
+                topic_c.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+            );
+            assert!(!c.is_null());
+            assert!(lnr_run(c, Some(noop_recv), std::ptr::null_mut()));
+
+            let hold = Box::new(Hold {
+                entered: AtomicBool::new(false),
+                release: AtomicBool::new(false),
+            });
+            let hold_addr = (&*hold as *const Hold) as usize;
+            // Raw pointers are not `Send`: pass the handle and the context as integers.
+            let c_addr = c as usize;
+            let list_thread = std::thread::spawn(move || {
+                lnr_list_addresses(
+                    c_addr as *mut Client,
+                    topic_c.as_ptr(),
+                    Some(hold_cb),
+                    hold_addr as *mut libc::c_void,
+                )
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !hold.entered.load(SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(hold.entered.load(SeqCst), "enumeration callback did not start");
+
+            assert!(!lnr_delete_client(c), "delete must be refused while a call is in flight");
+            assert_eq!(lnr_last_error_code(c), ErrorCode::Busy as i32);
+            assert!(lnr_is_running(c), "refused delete leaves the client registered and running");
+
+            assert!(
+                !lnr_set_status_cb(c, Some(noop_status), std::ptr::null_mut()),
+                "set_status_cb must be refused while a call is in flight"
+            );
+            assert_eq!(lnr_last_error_code(c), ErrorCode::Busy as i32);
+
+            hold.release.store(true, SeqCst);
+            assert!(list_thread.join().unwrap(), "the enumeration call itself completes");
+            assert!(lnr_set_status_cb(c, Some(noop_status), std::ptr::null_mut()));
+            assert!(lnr_delete_client(c), "delete succeeds once the call has returned");
+        }
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
+        use crate::error::ErrorCode;
+        use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+        use std::time::{Duration, Instant};
+
+        /// Records what the two forbidden calls returned when made from inside a callback.
+        /// No assertions inside callbacks: a panic in an `extern "C"` function aborts the process.
+        struct Probe {
+            handle: *mut Client,
+            delete_res: AtomicI32,
+            set_cb_res: AtomicI32,
+            last_err: AtomicI32,
+            calls: AtomicUsize,
+        }
+
+        impl Probe {
+            fn new(handle: *mut Client) -> Self {
+                Self {
+                    handle,
+                    delete_res: AtomicI32::new(-1),
+                    set_cb_res: AtomicI32::new(-1),
+                    last_err: AtomicI32::new(0),
+                    calls: AtomicUsize::new(0),
+                }
+            }
+
+            /// Both calls, made from inside a user callback.
+            unsafe fn run(&self) {
+                self.calls.fetch_add(1, SeqCst);
+                self.delete_res
+                    .store(lnr_delete_client(self.handle) as i32, SeqCst);
+                self.last_err
+                    .store(lnr_last_error_code(self.handle), SeqCst);
+                self.set_cb_res
+                    .store(lnr_set_status_cb(self.handle, None, std::ptr::null_mut()) as i32, SeqCst);
+            }
+
+            fn assert_refused(&self) {
+                assert!(self.calls.load(SeqCst) >= 1, "callback did not run");
+                assert_eq!(self.delete_res.load(SeqCst), 0, "lnr_delete_client must be refused");
+                assert_eq!(self.set_cb_res.load(SeqCst), 0, "lnr_set_status_cb must be refused");
+                assert_eq!(self.last_err.load(SeqCst), ErrorCode::InvalidArg as i32);
+            }
+        }
+
+        extern "C" fn noop_recv(
+            _: *const i8,
+            _: *const i8,
+            _: *const u8,
+            _: usize,
+            _: *mut libc::c_void,
+        ) {
+        }
+        extern "C" fn probe_list(_: *const i8, _: *const i8, ud: *mut libc::c_void) {
+            let probe = unsafe { &*(ud as *const Probe) };
+            unsafe { probe.run() };
+        }
+        extern "C" fn probe_recv(
+            _: *const i8,
+            _: *const i8,
+            _: *const u8,
+            _: usize,
+            ud: *mut libc::c_void,
+        ) {
+            let probe = unsafe { &*(ud as *const Probe) };
+            unsafe { probe.run() };
+        }
+        extern "C" fn probe_status(
+            _: i32,
+            _: *const i8,
+            _: *const i8,
+            _: *const i8,
+            ud: *mut libc::c_void,
+        ) {
+            let probe = unsafe { &*(ud as *const Probe) };
+            unsafe { probe.run() };
+        }
+
+        fn wait_calls(probe: &Probe) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline && probe.calls.load(SeqCst) == 0 {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            probe.assert_refused();
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_ffi_refused_in_cb_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+        let host_c = CString::new("127.0.0.1:0").unwrap();
+
+        // A) Enumeration callback of lnr_list_addresses.
+        unsafe {
+            let n1 = CString::new("refuse_list").unwrap();
+            let t1 = CString::new("refuse_list_t").unwrap();
+            let c1 = lnr_new_client_sqlite(
+                n1.as_ptr(),
+                t1.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+            );
+            assert!(!c1.is_null());
+            assert!(lnr_run(c1, Some(noop_recv), std::ptr::null_mut()));
+
+            let probe = Probe::new(c1);
+            let ud = (&probe as *const Probe) as *mut libc::c_void;
+            assert!(lnr_list_addresses(c1, t1.as_ptr(), Some(probe_list), ud));
+            probe.assert_refused();
+            assert!(lnr_is_running(c1), "refused delete must leave the client running");
+            assert!(lnr_delete_client(c1), "outside a callback delete works");
+        }
+
+        // B) receive_cb on the listener's receive thread.
+        unsafe {
+            let nl = CString::new("refuse_rx_lis").unwrap();
+            let tl = CString::new("refuse_rx_t").unwrap();
+            let ns = CString::new("refuse_rx_snd").unwrap();
+            let ts = CString::new("refuse_rx_snd_t").unwrap();
+            let lis = lnr_new_client_sqlite(
+                nl.as_ptr(),
+                tl.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+            );
+            let snd = lnr_new_client_sqlite(
+                ns.as_ptr(),
+                ts.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+            );
+            assert!(!lis.is_null() && !snd.is_null());
+
+            let probe = Probe::new(lis);
+            let ud = (&probe as *const Probe) as *mut libc::c_void;
+            assert!(lnr_run(lis, Some(probe_recv), ud));
+            assert!(lnr_run(snd, Some(noop_recv), std::ptr::null_mut()));
+
+            let payload = b"refuse-me";
+            assert!(lnr_send_to(
+                snd,
+                tl.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+                false
+            ));
+            wait_calls(&probe);
+            assert!(lnr_is_running(lis), "refused delete must leave the client running");
+            assert!(lnr_delete_client(lis));
+            assert!(lnr_delete_client(snd));
+        }
+
+        // C) status_cb on the sender's background thread.
+        unsafe {
+            let nl = CString::new("refuse_st_lis").unwrap();
+            let tl = CString::new("refuse_st_t").unwrap();
+            let ns = CString::new("refuse_st_snd").unwrap();
+            let ts = CString::new("refuse_st_snd_t").unwrap();
+            let lis = lnr_new_client_sqlite(
+                nl.as_ptr(),
+                tl.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+            );
+            let snd = lnr_new_client_sqlite(
+                ns.as_ptr(),
+                ts.as_ptr(),
+                host_c.as_ptr(),
+                db_c.as_ptr(),
+            );
+            assert!(!lis.is_null() && !snd.is_null());
+
+            let probe = Probe::new(snd);
+            let ud = (&probe as *const Probe) as *mut libc::c_void;
+            assert!(lnr_set_status_cb(snd, Some(probe_status), ud));
+            assert!(lnr_run(lis, Some(noop_recv), std::ptr::null_mut()));
+            assert!(lnr_run(snd, Some(noop_recv), std::ptr::null_mut()));
+
+            let payload = b"trigger-status";
+            assert!(lnr_send_to(
+                snd,
+                tl.as_ptr(),
+                payload.as_ptr(),
+                payload.len(),
+                false
+            ));
+            assert!(lnr_stop(lis));
+            wait_calls(&probe);
+            assert!(lnr_is_running(snd), "refused delete must leave the client running");
+            assert!(lnr_delete_client(snd));
+            assert!(lnr_delete_client(lis));
+        }
+
+        // D) Log callback, on the thread that emits the line.
+        {
+            /// Restores stderr-only logging when the block ends.
+            struct Unhook;
+            impl Drop for Unhook {
+                fn drop(&mut self) {
+                    unsafe { lnr_set_log_cb(None, std::ptr::null_mut()) };
+                }
+            }
+            extern "C" fn probe_log(msg: *const i8, ud: *mut libc::c_void) {
+                // Only the line this case emits: `Probe::run` reports its own refusals to the hook.
+                let is_probe =
+                    unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes().ends_with(b"log-probe");
+                if is_probe {
+                    let probe = unsafe { &*(ud as *const Probe) };
+                    unsafe { probe.run() };
+                }
+            }
+            let _hook_lock = crate::log::test_log_hook_lock();
+            let _unhook = Unhook;
+            unsafe {
+                let n = CString::new("refuse_log").unwrap();
+                let t = CString::new("refuse_log_t").unwrap();
+                let c = lnr_new_client_sqlite(
+                    n.as_ptr(),
+                    t.as_ptr(),
+                    host_c.as_ptr(),
+                    db_c.as_ptr(),
+                );
+                assert!(!c.is_null());
+                assert!(lnr_run(c, Some(noop_recv), std::ptr::null_mut()));
+                let probe = Probe::new(c);
+                let ud = (&probe as *const Probe) as *mut libc::c_void;
+                assert!(lnr_set_log_cb(Some(probe_log), ud));
+                crate::log::emit_error_line("log-probe");
+                probe.assert_refused();
+                assert!(lnr_is_running(c), "refused delete must leave the client running");
+                assert!(lnr_delete_client(c), "outside a callback delete works");
+            }
+        }
+
+        let _ = std::fs::remove_file(&db_path);
+    }
+
+    /// The Rust wrapper inside its own `receive` callback: the library refuses both the status
+    /// callback change and the delete behind `Drop`, so the callbacks must stay alive.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    // The slot crosses threads only inside `SharedLiner`, whose unsafe impls are explained below.
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn liner_wrapper_inside_own_callback_keeps_status_cb_and_leaks_callbacks() {
+        use std::sync::atomic::Ordering::SeqCst;
+        use std::sync::atomic::{AtomicI32, AtomicUsize};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        /// Sets the flag when the closure that owns it is dropped.
+        #[derive(Clone)]
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, SeqCst);
+            }
+        }
+
+        /// `Liner` holds a raw pointer and is not `Send`; the client behind it is, and the
+        /// receive callback runs on the listener thread.
+        struct SharedLiner(Arc<Mutex<Option<Liner>>>);
+        unsafe impl Send for SharedLiner {}
+        unsafe impl Sync for SharedLiner {}
+        impl SharedLiner {
+            /// Reached through a method so the closure captures the wrapper, not its field.
+            fn with<R>(&self, f: impl FnOnce(&mut Option<Liner>) -> R) -> R {
+                let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                f(&mut guard)
+            }
+        }
+
+        let db_path = std::env::temp_dir().join(format!(
+            "liner_wrapper_own_callback_{}_{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db = db_path.to_str().unwrap();
+        let host = "127.0.0.1:0";
+
+        let slot = Arc::new(Mutex::new(None));
+        let recv_dropped = DropFlag(Arc::new(AtomicBool::new(false)));
+        let status_dropped = DropFlag(Arc::new(AtomicBool::new(false)));
+        let set_result = Arc::new(AtomicI32::new(-1));
+        let handle_out = Arc::new(AtomicUsize::new(0));
+        let called = Arc::new(AtomicBool::new(false));
+
+        let mut lis = Liner::new_sqlite("wrap_lis", "wrap_t", host, db);
+        {
+            let flag = status_dropped.clone();
+            assert!(lis.set_status_callback(Some(Box::new(
+                move |_: i32, _: &str, _: &str, _: &str| {
+                    let _ = &flag;
+                },
+            ))));
+        }
+        {
+            let shared = SharedLiner(Arc::clone(&slot));
+            let flag = recv_dropped.clone();
+            let set_result = Arc::clone(&set_result);
+            let handle_out = Arc::clone(&handle_out);
+            let called = Arc::clone(&called);
+            assert!(lis.run(Box::new(move |_: &str, _: &str, _: &[u8]| {
+                let _ = &flag;
+                called.store(true, SeqCst);
+                // Both are refused by the library inside the receive callback: the change leaves
+                // the status callback in place, and dropping the wrapper must not free the
+                // callbacks the still registered client points at.
+                let taken = shared.with(|slot| {
+                    let liner = slot.as_mut().expect("the wrapper must be in the slot");
+                    handle_out.store(liner.hclient as usize, SeqCst);
+                    set_result.store(liner.set_status_callback(None) as i32, SeqCst);
+                    slot.take()
+                });
+                drop(taken);
+            })));
+        }
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(lis);
+
+        let mut snd = Liner::new_sqlite("wrap_snd", "wrap_snd_t", host, db);
+        assert!(snd.run(Box::new(|_: &str, _: &str, _: &[u8]| {})));
+        assert!(snd.send_to("wrap_t", b"own-callback", false));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !called.load(SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(called.load(SeqCst), "receive callback did not run");
+
+        let handle = handle_out.load(SeqCst) as *mut Client;
+        assert!(!handle.is_null());
+        // The refused drop stops the client from inside the callback: wait for that to finish.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while unsafe { lnr_is_running(handle) } && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(set_result.load(SeqCst), 0, "set_status_callback must be refused inside a callback");
+        assert!(
+            !recv_dropped.0.load(SeqCst) && !status_dropped.0.load(SeqCst),
+            "callbacks must outlive the refused drop"
+        );
+        // `called` is set before the callback returns: until it has returned, the call is still
+        // in flight and the library answers `LNR_ERR_BUSY` (11). Retry until the callback is over.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut deleted = false;
+        while !(deleted) && Instant::now() < deadline {
+            unsafe {
+                assert!(!lnr_is_running(handle), "the refused drop must leave the client stopped");
+                deleted = lnr_delete_client(handle);
+            }
+            if !deleted {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(deleted, "outside a callback delete works");
+        // The refused drop keeps the callbacks alive for the still registered client; they belong
+        // to the wrapper, not to the handle, so the later delete does not free them either.
+        assert!(
+            !recv_dropped.0.load(SeqCst) && !status_dropped.0.load(SeqCst),
+            "the leaked callbacks stay alive after the delete"
+        );
+        drop(snd);
+        let _ = std::fs::remove_file(&db_path);
+    }

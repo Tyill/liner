@@ -1,0 +1,326 @@
+use super::*;
+
+pub struct Liner{
+    pub(super) hclient: *mut Client,
+    pub(super) callbacks: Box<LinerCallbacks>,
+}
+
+impl Liner {
+    /// Creates a client backed by **Redis** (`redis_path` is a Redis URL, e.g. `redis://127.0.0.1/`).
+    #[cfg(feature = "redis")]
+    pub fn new(unique_name: &str, topic: &str, localhost: &str, redis_path: &str) -> Liner {
+        unsafe {
+            let unique = cstring_or_empty(unique_name);
+            let dbpath = cstring_or_empty(redis_path);
+            let localhost = cstring_or_empty(localhost);
+            let topic_client = cstring_or_empty(topic);
+            let hclient = lnr_new_client_redis(
+                unique.as_ptr(),
+                topic_client.as_ptr(),
+                localhost.as_ptr(),
+                dbpath.as_ptr(),
+            );
+            Self::from_raw_handle(hclient)
+        }
+    }
+
+    /// Creates a client backed by **SQLite** (`sqlite_path` is the database file path).
+    /// Peers on other database files are added with [`Liner::add_peer_addr`] before `run`
+    /// (peers sharing the file come from the store).
+    #[cfg(feature = "sqlite")]
+    pub fn new_sqlite(
+        unique_name: &str,
+        topic: &str,
+        localhost: &str,
+        sqlite_path: &str,
+    ) -> Liner {
+        unsafe {
+            let unique = cstring_or_empty(unique_name);
+            let path = cstring_or_empty(sqlite_path);
+            let localhost = cstring_or_empty(localhost);
+            let topic_c = cstring_or_empty(topic);
+            let hclient = lnr_new_client_sqlite(
+                unique.as_ptr(),
+                topic_c.as_ptr(),
+                localhost.as_ptr(),
+                path.as_ptr(),
+            );
+            Self::from_raw_handle(hclient)
+        }
+    }
+
+    /// Creates a client backed by **PostgreSQL** (requires library built with feature **`postgres`**).
+    #[cfg(feature = "postgres")]
+    pub fn new_postgres(
+        unique_name: &str,
+        topic: &str,
+        localhost: &str,
+        postgres_url: &str,
+    ) -> Liner {
+        unsafe {
+            let unique = cstring_or_empty(unique_name);
+            let url = cstring_or_empty(postgres_url);
+            let localhost = cstring_or_empty(localhost);
+            let topic_c = cstring_or_empty(topic);
+            let hclient = lnr_new_client_postgres(
+                unique.as_ptr(),
+                topic_c.as_ptr(),
+                localhost.as_ptr(),
+                url.as_ptr(),
+            );
+            Self::from_raw_handle(hclient)
+        }
+    }
+
+    fn from_raw_handle(hclient: *mut Client) -> Self {
+        if hclient.is_null() {
+            panic!("error create client");
+        }
+        Self {
+            hclient,
+            callbacks: Box::new(LinerCallbacks {
+                recv: Mutex::new(None),
+                status: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Register a status / background-error callback. Pass `None` to clear.
+    /// Peer events are filtered to topics this client has sent to, subscribed to, or refreshed.
+    ///
+    /// Returns `false` and keeps the current callback when called from inside a callback:
+    /// `lnr_set_status_cb` is refused there.
+    pub fn set_status_callback(&mut self, cb: Option<Box<dyn FnMut(i32, &str, &str, &str) + Send>>) -> bool {
+        // FFI first: inside a callback it is refused there, and the callback trampoline
+        // holds the slot lock, so the slot must not be touched beforehand.
+        let installed = unsafe {
+            if cb.is_some() {
+                let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
+                lnr_set_status_cb(self.hclient, Some(status_cb_), ud)
+            } else {
+                lnr_set_status_cb(self.hclient, None, std::ptr::null_mut())
+            }
+        };
+        if installed {
+            let mut guard = self.callbacks.status.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = cb;
+        }
+        installed
+    }
+
+    pub fn last_error_code(&self) -> i32 {
+        unsafe { lnr_last_error_code(self.hclient) }
+    }
+
+    pub fn last_error_message(&self) -> String {
+        unsafe {
+            let p = lnr_last_error_message(self.hclient);
+            if p.is_null() {
+                return String::new();
+            }
+            CStr::from_ptr(p).to_string_lossy().into_owned()
+        }
+    }
+
+    pub fn version() -> &'static str {
+        env!("CARGO_PKG_VERSION")
+    }
+
+    #[allow(clippy::not_unsafe_ptr_arg_deref)]
+    pub fn set_log_callback(cb: Option<extern "C" fn(*const i8, *mut libc::c_void)>, udata: *mut libc::c_void) {
+        unsafe {
+            lnr_set_log_cb(cb, udata);
+        }
+    }
+
+    pub fn set_max_message_size(bytes: usize) -> bool {
+        unsafe { lnr_set_max_message_size(bytes) }
+    }
+
+    pub fn max_message_size() -> usize {
+        unsafe { lnr_get_max_message_size() }
+    }
+
+    pub fn set_compress_threshold(bytes: usize) -> bool {
+        unsafe { lnr_set_compress_threshold(bytes) }
+    }
+
+    pub fn compress_threshold() -> usize {
+        unsafe { lnr_get_compress_threshold() }
+    }
+
+    pub fn set_max_send_queue(n: usize) -> bool {
+        unsafe { lnr_set_max_send_queue(n) }
+    }
+
+    pub fn max_send_queue() -> usize {
+        unsafe { lnr_get_max_send_queue() }
+    }
+
+    pub fn list_addresses(&mut self, topic: &str) -> Option<Vec<(String, String)>> {
+        unsafe { (*self.hclient).list_addresses(topic) }
+    }
+
+    pub fn pending_count(&mut self) -> Option<u64> {
+        unsafe { (*self.hclient).pending_count() }
+    }
+
+    pub fn pending_by_peer(&mut self) -> Option<Vec<(String, String, String, u64)>> {
+        unsafe { (*self.hclient).pending_by_peer() }
+    }
+
+    /// Address published to the store instead of the bind string. `None` clears.
+    pub fn set_advertise_addr(&mut self, addr: Option<&str>) -> bool {
+        unsafe {
+            match addr {
+                None => lnr_set_advertise_addr(self.hclient, std::ptr::null()),
+                Some(s) => {
+                    let c = cstring_or_empty(s);
+                    lnr_set_advertise_addr(self.hclient, c.as_ptr())
+                }
+            }
+        }
+    }
+
+    /// Add the address (`host:port`) of a peer kept in another database (isolated SQLite
+    /// files). Call before `run`: the peer is greeted at start and its topics become routable.
+    pub fn add_peer_addr(&self, addr: &str) -> bool {
+        unsafe {
+            let c = cstring_or_empty(addr);
+            lnr_add_peer_addr(self.hclient, c.as_ptr())
+        }
+    }
+
+    /// Remove a peer address saved by [`Liner::add_peer_addr`]. Allowed before `run()` only.
+    /// Returns whether the address was saved.
+    pub fn del_peer_addr(&self, addr: &str) -> bool {
+        unsafe {
+            let c = cstring_or_empty(addr);
+            lnr_del_peer_addr(self.hclient, c.as_ptr())
+        }
+    }
+
+    /// Peer addresses saved by [`Liner::add_peer_addr`] for this client's `unique_name`
+    /// in any process. `None` when the store fails.
+    pub fn list_peer_addrs(&mut self) -> Option<Vec<String>> {
+        unsafe { (*self.hclient).list_peer_addrs() }
+    }
+
+    pub fn stop(&mut self) -> bool {
+        unsafe { lnr_stop(self.hclient) }
+    }
+
+    pub fn is_running(&self) -> bool {
+        unsafe { lnr_is_running(self.hclient) }
+    }
+
+    /// Start the client and register the receive callback.
+    ///
+    /// Calling `run` again while [`Liner::is_running`] is `true` is idempotent:
+    /// it returns `true` and keeps the existing receive callback unchanged.
+    pub fn run(&mut self, ucback: UCback)->bool{
+        unsafe{
+            let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
+            if self.is_running() {
+                return lnr_run(self.hclient, Some(cb_), ud);
+            }
+            {
+                let mut guard = self.callbacks.recv.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(ucback);
+            }
+            lnr_run(self.hclient, Some(cb_), ud)
+        }
+    }
+    /// Send to a single peer subscribed on `topic`. `at_least_once_delivery` matches C `lnr_send_to`
+    /// (persist / retry semantics; use `false` when peers use different SQLite files — see `docs/using-sqlite.md`).
+    pub fn send_to(&mut self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
+        unsafe {
+            let topic = cstring_or_empty(topic);
+            lnr_send_to(
+                self.hclient,
+                topic.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+                at_least_once_delivery,
+            )
+        }
+    }
+    /// Broadcast to all peers on `topic`. Same `at_least_once_delivery` semantics as [`Liner::send_to`].
+    pub fn send_all(&mut self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
+        unsafe {
+            let topic = cstring_or_empty(topic);
+            lnr_send_all(
+                self.hclient,
+                topic.as_ptr(),
+                data.as_ptr(),
+                data.len(),
+                at_least_once_delivery,
+            )
+        }
+    }
+    pub fn subscribe(&mut self, topic: &str)->bool{
+        unsafe{
+            let topic = cstring_or_empty(topic);
+            lnr_subscribe(self.hclient, topic.as_ptr())
+        }
+    }
+    pub fn unsubscribe(&mut self, topic: &str)->bool{
+        unsafe{
+            let topic = cstring_or_empty(topic);
+            lnr_unsubscribe(self.hclient, topic.as_ptr())
+        }
+    }
+    pub fn refresh_address_topic(&mut self, topic: &str)->bool{
+        unsafe{
+            let topic = cstring_or_empty(topic);
+            lnr_refresh_address_topic(self.hclient, topic.as_ptr())
+        }
+    }
+    pub fn clear_stored_messages(&mut self)->bool{
+        unsafe{
+            lnr_clear_stored_messages(self.hclient)
+        }
+    }
+    pub fn clear_addresses_of_topic(&mut self)->bool{
+        unsafe{
+            lnr_clear_addresses_of_topic(self.hclient)
+        }
+    }
+
+    /// After a successful [`Liner::run`], the resolved bind address (e.g. when `localhost` used port `0`).
+    /// Kept after [`Liner::stop`].
+    pub fn bound_listen_addr(&self) -> Option<String> {
+        unsafe { (*self.hclient).bound_listen_addr() }
+    }
+
+    /// Catalog address while registered; `None` after stop.
+    pub fn published_addr(&self) -> Option<String> {
+        unsafe { (*self.hclient).published_addr() }
+    }
+
+    pub fn advertise_addr(&self) -> Option<String> {
+        unsafe { (*self.hclient).advertise_addr() }
+    }
+}
+
+impl Drop for Liner {
+    /// Deletes the client. Like `lnr_delete_client`, this is refused inside a user callback:
+    /// dropping a `Liner` from its own `receive` / status callback is **not supported** — keep it
+    /// alive until the callback returns (e.g. `stop` it and drop it elsewhere).
+    ///
+    /// On a refusal the client stays alive with trampolines pointing at `self.callbacks`, so
+    /// the client is stopped and the callbacks are leaked rather than freed under it.
+    fn drop(&mut self) {
+        unsafe {
+            if lnr_delete_client(self.hclient) {
+                return;
+            }
+            lnr_stop(self.hclient);
+            let fresh = Box::new(LinerCallbacks {
+                recv: Mutex::new(None),
+                status: Mutex::new(None),
+            });
+            std::mem::forget(std::mem::replace(&mut self.callbacks, fresh));
+        }
+    }
+}
