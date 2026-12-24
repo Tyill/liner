@@ -4,7 +4,7 @@ use super::*;
 impl Sender {
     /// The peer subscribed to `topic`: a route refused earlier is asked for again.
     pub fn topic_subscribed(&mut self, topic: &str) {
-        self.peers.topic_subscribed(topic);
+        self.ctx.peers.topic_subscribed(topic);
     }
 
     /// Whether a slow failed hello of `addr` is still throttled.
@@ -64,7 +64,7 @@ impl Sender {
             }
         }
         if opened {
-            wdelay_thread_notify(&self.delay_write_cvar);
+            self.ctx.wake();
         }
         opened
     }
@@ -107,7 +107,7 @@ impl Sender {
         let timeout = Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
         let result = connect_with_timeout(addr, timeout).and_then(|mut stream| {
             let _ = stream.set_nodelay(true);
-            hello_handshake(&mut stream, &self.hello_frame)
+            hello_handshake(&mut stream, &self.ctx.hello_frame)
         });
         let slow = started.elapsed() >= Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
         if result.is_err() && slow {

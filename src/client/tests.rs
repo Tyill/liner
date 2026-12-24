@@ -2593,8 +2593,8 @@ fn run_write_task_panic_scenario(
 
     // Wait for the reconnect (the first retry comes after the backoff pause of
     // `SENDER_RECONNECT_BACKOFF_MS`, then 10 s rounds) in the SAME
-    // client life: exercises append_streams loading from store and write_stream draining
-    // the queue even when stream/messages mutexes are poisoned.
+    // client life: exercises `Connects::start` loading the streams from the store and
+    // write_stream draining the queue even when stream/messages mutexes are poisoned.
     assert!(
         wait_for_cond(Duration::from_secs(15), || {
             let got = delivered.lock().unwrap();

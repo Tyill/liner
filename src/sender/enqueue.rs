@@ -11,7 +11,7 @@ impl Sender {
         at_least_once_delivery: bool,
     ) -> EnqueueResult {
         self.apply_rebound_addrs();
-        if !self.is_alive.load(Ordering::Acquire) {
+        if !self.ctx.is_alive.load(Ordering::Acquire) {
             print_error!("send_to: sender thread is not alive");
             return EnqueueResult::Fail;
         }
@@ -29,7 +29,7 @@ impl Sender {
                 return EnqueueResult::Fail;
             }
         };
-        let Some(&listener_topic_key) = self.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).get(listener_topic) else {
+        let Some(&listener_topic_key) = self.ctx.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).get(listener_topic) else {
             print_error!(&format!(
                 "send_to: topic_key not prepared: {}",
                 listener_topic
@@ -92,9 +92,7 @@ impl Sender {
     }
     
     pub(super) fn send_mess_notify(&mut self, mess: Message, ix: usize, cap: usize) -> EnqueueResult {
-        let (lock, cvar) = &*self.delay_write_cvar;
-        let mut _started = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut mess_lock = self.messages.lock().unwrap_or_else(|e| e.into_inner());
+        let mut mess_lock = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = mess_lock.get_mut(ix) {
             let unacked = self
                 .unacked_counts
@@ -120,13 +118,7 @@ impl Sender {
             return EnqueueResult::Fail;
         }
         drop(mess_lock);
-        // Skip notify when the writer is already awake/running: 10k notify_one calls
-        // per batch stall send_to on this lock. write_stream still notifies on completion
-        // so messages queued while is_active are not stranded.
-        if !*_started {
-            *_started = true;
-            cvar.notify_one();
-        }
+        self.ctx.wake();
         EnqueueResult::Ok
     }
      
@@ -169,7 +161,7 @@ impl Sender {
                 print_error!(&format!("db.load_last_message_for_sender: {}", err));
                 let ck_s = connection_key.to_string();
                 let err_s = err.to_string();
-                self.status_emitter.emit_msg(
+                self.ctx.status_emitter.emit_msg(
                     LNR_SENDER_STORE_ERROR,
                     listener_topic,
                     addr_to,
@@ -192,7 +184,7 @@ impl Sender {
             // the next start, via `load_prev_connects`) runs this registration again.
             let ck_s = connection_key.to_string();
             let err_s = err.to_string();
-            self.status_emitter.emit_msg(
+            self.ctx.status_emitter.emit_msg(
                 LNR_SENDER_STORE_ERROR,
                 listener_topic,
                 addr_to,
@@ -209,11 +201,11 @@ impl Sender {
         self.slot_listener_names.push(listener_name);
         self.peer_mempools.push(mempool.clone());
         self.unacked_counts.push(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-        self.mempools.lock().unwrap_or_else(|e| e.into_inner()).push(mempool);
+        self.ctx.mempools.lock().unwrap_or_else(|e| e.into_inner()).push(mempool);
         {
-            let mut messages = self.messages.lock().unwrap_or_else(|e| e.into_inner());
+            let mut messages = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
             messages.push(Some(Vec::new()));
-            self.slot_connection_keys
+            self.ctx.slot_connection_keys
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(connection_key);

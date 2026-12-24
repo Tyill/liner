@@ -4,17 +4,17 @@ use super::*;
 impl Sender {
 
     pub(super) fn apply_rebound_addrs(&mut self) {
-        if !self.has_rebound_addrs.load(Ordering::Acquire) {
+        if !self.ctx.has_rebound_addrs.load(Ordering::Acquire) {
             return;
         }
         let entries = self
-            .rebound_addrs
+            .ctx.rebound_addrs
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
-        if let Ok(g) = self.rebound_addrs.lock() {
+        if let Ok(g) = self.ctx.rebound_addrs.lock() {
             if g.is_empty() {
-                self.has_rebound_addrs.store(false, Ordering::Release);
+                self.ctx.has_rebound_addrs.store(false, Ordering::Release);
             }
         }
         for (ix, old_addr, new_addr) in entries {
@@ -106,7 +106,7 @@ impl Sender {
             return;
         };
         {
-            let mut q = self.addrs_new.lock().unwrap_or_else(|e| e.into_inner());
+            let mut q = self.ctx.addrs_new.lock().unwrap_or_else(|e| e.into_inner());
             q.retain(|a| a.ix != ix);
             q.push(Address {
                 ix,
@@ -118,8 +118,8 @@ impl Sender {
                 backoff: ReconnectBackoff::default(),
             });
         }
-        self.is_new_addr.store(true, Ordering::Relaxed);
-        wdelay_thread_notify(&self.delay_write_cvar);
+        self.ctx.is_new_addr.store(true, Ordering::Relaxed);
+        self.ctx.wake();
     }
 
     /// Rebind an existing peer slot (or open one if pending messages exist in the store)
@@ -146,24 +146,24 @@ impl Sender {
         if db.count_pending_messages(ck).unwrap_or(0) > 0
             && self.ensure_send_route(db, new_addr, listener_topic).is_ready()
         {
-            wdelay_thread_notify(&self.delay_write_cvar);
+            self.ctx.wake();
         }
     }
 
     pub fn drain_failed_addrs(&mut self) -> HashSet<String> {
         self.apply_rebound_addrs();
-        if !self.has_failed_addrs.load(Ordering::Relaxed) {
+        if !self.ctx.has_failed_addrs.load(Ordering::Relaxed) {
             return HashSet::new();
         }
         let taken = self
-            .failed_addrs
+            .ctx.failed_addrs
             .lock()
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
         // Only clear the flag if nothing new arrived during the take.
-        if let Ok(g) = self.failed_addrs.lock() {
+        if let Ok(g) = self.ctx.failed_addrs.lock() {
             if g.is_empty() {
-                self.has_failed_addrs.store(false, Ordering::Relaxed);
+                self.ctx.has_failed_addrs.store(false, Ordering::Relaxed);
             }
         }
         taken
@@ -172,7 +172,7 @@ impl Sender {
     /// Total in-memory messages waiting to send (all peer slots). Not store/offline depth.
     #[cfg(test)]
     pub(crate) fn send_queue_depth(&self) -> u64 {
-        let Ok(mess) = self.messages.lock() else {
+        let Ok(mess) = self.ctx.messages.lock() else {
             return 0;
         };
         mess.iter()
@@ -183,7 +183,7 @@ impl Sender {
     /// Per-peer in-memory send queue depth for known routes (`addrs_for`).
     #[cfg(test)]
     pub(crate) fn send_queue_depth_by_peer(&self) -> Vec<(String, u64)> {
-        let Ok(mess) = self.messages.lock() else {
+        let Ok(mess) = self.ctx.messages.lock() else {
             return Vec::new();
         };
         let mut rows = Vec::with_capacity(self.addrs_for.len());
@@ -209,11 +209,11 @@ impl Sender {
     /// listed the topic in its hello-ack (so the route is verified again).
     pub fn needs_store_for_send(&self, addr_to: &str, listener_topic: &str) -> bool {
         if !self.addrs_for.contains_key(addr_to)
-            || !self.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(listener_topic)
+            || !self.ctx.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(listener_topic)
         {
             return true;
         }
-        let verified = match self.addrs_for.get(addr_to).and_then(|ix| self.peers.wire_of(*ix)) {
+        let verified = match self.addrs_for.get(addr_to).and_then(|ix| self.ctx.peers.wire_of(*ix)) {
             Some(wire) => wire.lock().unwrap_or_else(|e| e.into_inner()).has_topic(listener_topic),
             None => false,
         };
@@ -276,7 +276,7 @@ impl Sender {
                     }
                 };
                 self.addrs_for.insert(addr_to.to_string(), ix);
-                self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address {
+                self.ctx.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address {
                     ix,
                     connection_key,
                     address: addr_to.to_string(),
@@ -285,13 +285,13 @@ impl Sender {
                     unacked_count: self.unacked_counts[ix].clone(),
                     backoff: ReconnectBackoff::default(),
                 });
-                self.is_new_addr.store(true, Ordering::Relaxed);
+                self.ctx.is_new_addr.store(true, Ordering::Relaxed);
             }
         }
-        if !self.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(listener_topic) {
+        if !self.ctx.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(listener_topic) {
             match db.get_topic_key(listener_topic) {
                 Ok(key) => {
-                    self.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(listener_topic.to_owned(), key);
+                    self.ctx.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(listener_topic.to_owned(), key);
                 }
                 Err(err) => {
                     print_error!(format!(
@@ -316,16 +316,16 @@ impl Sender {
     /// (a subscription added on the fly): a fresh hello-ack that lists the topic replaces the
     /// wire keys of the live connection.
     pub(super) fn verify_topic(&mut self, addr: &str, ix: usize, topic: &str) -> RouteCheck {
-        let Some(wire) = self.peers.wire_of(ix) else {
-            self.peers.unverified.lock().unwrap_or_else(|e| e.into_inner()).insert((ix, topic.to_owned()));
+        let Some(wire) = self.ctx.peers.wire_of(ix) else {
+            self.ctx.peers.unverified.lock().unwrap_or_else(|e| e.into_inner()).insert((ix, topic.to_owned()));
             return RouteCheck::Ready;
         };
         let peer_key = wire.lock().unwrap_or_else(|e| e.into_inner()).connection_key;
         if wire.lock().unwrap_or_else(|e| e.into_inner()).has_topic(topic) {
-            self.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).remove(&(ix, topic.to_owned()));
+            self.ctx.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).remove(&(ix, topic.to_owned()));
             return RouteCheck::Ready;
         }
-        if self.peers.is_refused(ix, topic, &wire) {
+        if self.ctx.peers.is_refused(ix, topic, &wire) {
             return RouteCheck::Refused;
         }
         if self.hello_throttled(addr) {
@@ -339,7 +339,7 @@ impl Sender {
                         "peer {} does not accept topic {}, route dropped",
                         addr, topic
                     ));
-                    self.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).insert((ix, topic.to_owned()), wire);
+                    self.ctx.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).insert((ix, topic.to_owned()), wire);
                     return RouteCheck::Refused;
                 }
                 if ack.key != peer_key {
@@ -347,8 +347,8 @@ impl Sender {
                     // stale and is replaced by its own reconnect.
                     return RouteCheck::Unreachable;
                 }
-                *wire.lock().unwrap_or_else(|e| e.into_inner()) = PeerWire::new(&ack, self.topic_keys.clone());
-                self.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|(slot, _), _| *slot != ix);
+                *wire.lock().unwrap_or_else(|e| e.into_inner()) = PeerWire::new(&ack, self.ctx.topic_keys.clone());
+                self.ctx.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|(slot, _), _| *slot != ix);
                 RouteCheck::Ready
             }
             Err(err) => {
@@ -387,7 +387,7 @@ impl Sender {
                     // Messages restored from the store go under this route: its local topic key
                     // must resolve, or the writer cannot name the topic for the peer's table.
                     if let Ok(key) = db.get_topic_key(&t.1) {
-                        self.topic_keys
+                        self.ctx.topic_keys
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .entry(t.1.clone())
@@ -398,7 +398,7 @@ impl Sender {
                     } else if self.append_new_state(db, &t.0, &t.1){
                         let ix = self.connection_key.len() - 1;
                         let connection_key = self.connection_key[ix];
-                        self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address{ix,
+                        self.ctx.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address{ix,
                                                                     connection_key,
                                                                     address: t.0.clone(),
                                                                     topic: self.route_topics[ix].clone(),
@@ -413,8 +413,8 @@ impl Sender {
                 print_error!(&format!("db.get_listeners_of_sender {}", err));
             }
         }       
-        if !self.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).is_empty(){
-            self.is_new_addr.store(true, Ordering::Relaxed);            
+        if !self.ctx.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).is_empty(){
+            self.ctx.is_new_addr.store(true, Ordering::Relaxed);            
         }   
     }    
 }

@@ -11,12 +11,14 @@ use crate::status::{
 
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use std::sync::{Arc, Mutex, Condvar};
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::thread;
-use std::io::{BufWriter, Read, Write};
-use std::net::TcpStream;
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use mio::net::TcpStream;
+use mio::{Interest, Token, Waker};
 
 mod enqueue;
 mod peers;
@@ -93,7 +95,7 @@ impl PeerWire{
 }
 
 /// Hello-acks of the connected peers, shared between the API thread ([`Sender::ensure_send_route`])
-/// and the writer thread ([`append_streams`]): a route is used only for a topic the peer listed.
+/// and the writer thread ([`write::Connects::start`]): a route is used only for a topic the peer listed.
 #[derive(Default)]
 struct PeerTables{
     /// By peer slot: the wire keys of its current connection.
@@ -159,9 +161,18 @@ struct WriteStream{
     address: String,
     topic: RouteTopic,
     listener_name: String,
-    stream: Arc<Option<TcpStream>>,
+    /// `None` while the slot has no connection. The socket is non-blocking: every write to it
+    /// is one step of the sender thread.
+    stream: Option<TcpStream>,
+    /// A frame the socket took in part; nothing else is written before its rest is.
+    pending: Option<PendingFrame>,
+    /// At-least-once messages that went back to the store when this connection dropped. The
+    /// listener writes its ack on its way down, often after that: the end of the sender thread
+    /// takes what the ack covers out of the store again (`ack_stored_messages`).
+    unacked_stored: bool,
     last_send_mess_number: u64,
     last_mess_number: u64,
+    /// A frame is pending: the next step of writing goes on with it.
     is_active: bool,
     has_close_request: bool,
     is_closed: bool,
@@ -170,8 +181,8 @@ struct WriteStream{
     /// write does not rescan them; counted toward `max_send_queue` via `unacked_count`.
     unacked: VecDeque<Message>,
     unacked_count: Arc<std::sync::atomic::AtomicUsize>,
-    /// `None` until the connection's hello-ack is read (see `connect_hello`). Shared with
-    /// [`Sender::peers`]: replaced in place when a later hello-ack lists more topics.
+    /// `None` until the connection's hello-ack is read (see `Connects`). Shared with
+    /// [`WriteCtx::peers`]: replaced in place when a later hello-ack lists more topics.
     wire: Option<Arc<Mutex<PeerWire>>>,
     /// Failures in a row before this connection opened: a connection that does not outlive
     /// the longest pause ([`settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS`]) counts as the next of them.
@@ -192,7 +203,9 @@ impl WriteStream {
             address: "".to_string(),
             topic: route_topic(""),
             listener_name: String::new(),
-            stream: Arc::new(None),
+            stream: None,
+            pending: None,
+            unacked_stored: false,
             last_send_mess_number: 0,
             last_mess_number: 0,
             is_active: false,
@@ -218,6 +231,15 @@ impl WriteStream {
         self.sync_unacked_count();
         drained
     }
+}
+
+/// A frame (a message, or a ping) that a data socket took only in part: `wire[sent..]` is
+/// still to be written, and it is, before anything else goes to that socket.
+struct PendingFrame {
+    /// The message of the frame; `None` for a ping.
+    mess: Option<Message>,
+    wire: Vec<u8>,
+    sent: usize,
 }
 
 /// Reconnect schedule of one address of the connect queue.
@@ -263,7 +285,81 @@ struct Address{
 
 type MempoolList = Vec<Arc<Mutex<Mempool>>>;
 type MessList = Vec<Option<Vec<Message>>>; 
-type WriteStreamList = Vec<Arc<Mutex<WriteStream>>>; 
+type WriteStreamList = Vec<Arc<Mutex<WriteStream>>>;
+
+/// What the API thread and the sender thread share, as `listener::ReadCtx` does for
+/// the listener: the queues, the connect queue and the flags between the two. The API thread
+/// queues and calls [`WriteCtx::wake`]; everything else is the sender thread's.
+struct WriteCtx {
+    db: Arc<Mutex<dyn Store>>,
+    messages: Arc<Mutex<MessList>>,
+    mempools: Arc<Mutex<MempoolList>>,
+    /// Addresses to connect to.
+    addrs_new: Arc<Mutex<Vec<Address>>>,
+    slot_connection_keys: Arc<Mutex<Vec<i32>>>,
+    failed_addrs: Arc<Mutex<HashSet<String>>>,
+    has_failed_addrs: Arc<AtomicBool>,
+    rebound_addrs: Arc<Mutex<Vec<(usize, String, String)>>>,
+    has_rebound_addrs: Arc<AtomicBool>,
+    is_new_addr: Arc<AtomicBool>,
+    /// The sender is dropped: the thread ends after its turn.
+    is_close: Arc<AtomicBool>,
+    /// The thread is down (panicked, or never started): sends are refused.
+    is_alive: Arc<AtomicBool>,
+    /// listener_topic -> key in the sender's store.
+    topic_keys: Arc<Mutex<HashMap<String, i32>>>,
+    /// Every connection opens with this hello; the listener answers with the wire keys.
+    hello_frame: Arc<Vec<u8>>,
+    /// Hello-acks of the connected peers; a route serves only a topic its peer listed.
+    peers: Arc<PeerTables>,
+    status_emitter: StatusEmitter,
+    /// Wakes the thread's poll; `None` when there is no thread.
+    waker: Option<Arc<Waker>>,
+    /// A wake was asked for since the thread's last `poll` returned...
+    wake_pending: AtomicBool,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl WriteCtx {
+    fn new(db: Arc<Mutex<dyn Store>>, hello_frame: Vec<u8>, status_emitter: StatusEmitter) -> WriteCtx {
+        WriteCtx {
+            messages: Arc::new(Mutex::new(Vec::new())),
+            mempools: Arc::new(Mutex::new(Vec::new())),
+            addrs_new: Arc::new(Mutex::new(Vec::new())),
+            slot_connection_keys: Arc::new(Mutex::new(Vec::new())),
+            failed_addrs: Arc::new(Mutex::new(HashSet::new())),
+            has_failed_addrs: Arc::new(AtomicBool::new(false)),
+            rebound_addrs: Arc::new(Mutex::new(Vec::new())),
+            has_rebound_addrs: Arc::new(AtomicBool::new(false)),
+            is_new_addr: Arc::new(AtomicBool::new(false)),
+            is_close: Arc::new(AtomicBool::new(false)),
+            is_alive: Arc::new(AtomicBool::new(true)),
+            topic_keys: Arc::new(Mutex::new(HashMap::new())),
+            hello_frame: Arc::new(hello_frame),
+            peers: Arc::new(PeerTables::default()),
+            status_emitter,
+            db,
+            waker: None,
+            wake_pending: AtomicBool::new(false),
+            thread: Mutex::new(None),
+        }
+    }
+
+    /// Tells the sender thread there is work: a message queued, an address to connect to.
+    /// Cheap enough to call per send: one flag, and a syscall only when the thread is not
+    /// already woken.
+    fn wake(&self) {
+        if self.wake_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if let Some(waker) = &self.waker {
+            if let Err(err) = waker.wake() {
+                print_error!(&format!("sender waker, {}", err));
+                self.wake_pending.store(false, Ordering::Release);
+            }
+        }
+    }
+}
 
 pub struct Sender{
     addrs_for: HashMap<String, usize>, // key addr, value addr_index
@@ -271,25 +367,10 @@ pub struct Sender{
     slot_listener_names: Vec<String>,  // by addr_index
     route_topics: Vec<RouteTopic>, // by addr_index
     saved_routes: HashSet<(String, String)>, // (addr, listener_topic) in sender_listener
-    addrs_new: Arc<Mutex<Vec<Address>>>,
-    messages: Arc<Mutex<MessList>>, 
-    mempools: Arc<Mutex<MempoolList>>, 
     last_mess_number: Vec<u64>,
     connection_key: Vec<i32>,
-    slot_connection_keys: Arc<Mutex<Vec<i32>>>,
     peer_mempools: Vec<Arc<Mutex<Mempool>>>,
     unacked_counts: Vec<Arc<std::sync::atomic::AtomicUsize>>,
-    topic_keys: Arc<Mutex<HashMap<String, i32>>>, // listener_topic -> key in the sender's store
-    hello_frame: Arc<Vec<u8>>,
-    failed_addrs: Arc<Mutex<HashSet<String>>>,
-    has_failed_addrs: Arc<AtomicBool>,
-    rebound_addrs: Arc<Mutex<Vec<(usize, String, String)>>>,
-    has_rebound_addrs: Arc<AtomicBool>,
-    is_new_addr: Arc<AtomicBool>,
-    is_close: Arc<AtomicBool>,
-    is_alive: Arc<AtomicBool>,
-    delay_write_cvar: Arc<(Mutex<bool>, Condvar)>,
-    wdelay_thread: Option<JoinHandle<()>>,
     /// Peers known by address only (`add_peer_addr`) that have not answered a hello yet.
     pending_peers: Vec<String>,
     /// Subset of `pending_peers` whose failed greeting was already reported.
@@ -297,9 +378,8 @@ pub struct Sender{
     /// Earliest next hello of a peer that failed slowly (timeouts, not a refused connection):
     /// one such attempt costs its connect and hello timeouts, so it is not repeated per call.
     hello_retry_at: HashMap<String, Instant>,
-    /// Hello-acks of the connected peers; a route serves only a topic its peer listed.
-    peers: Arc<PeerTables>,
-    status_emitter: StatusEmitter,
+    /// What this thread shares with the sender thread.
+    ctx: Arc<WriteCtx>,
 }
 
 /// Outcome of [`Sender::ensure_send_route`] for one (address, topic) route.
@@ -335,17 +415,10 @@ pub enum EnqueueResult {
 
 impl Sender {
     pub fn new(db: Arc<Mutex<dyn Store>>, source_topic: &str, status_emitter: StatusEmitter)->Sender{
-        let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(Vec::new()));
-        let messages_ = messages.clone();
-        let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(Vec::new()));
-        let mempools_ = mempools.clone();
-        let addrs_for: HashMap<String, usize> = HashMap::new();
-        let topic_keys: Arc<Mutex<HashMap<String, i32>>> = Arc::new(Mutex::new(HashMap::new()));
-        let topic_keys_thread = topic_keys.clone();
         // Every connection opens with this hello; the listener answers with the wire keys.
-        let hello_frame: Arc<Vec<u8>> = {
+        let hello_frame: Vec<u8> = {
             let db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
-            let frame = Hello::new(db_guard.unique_name(), source_topic, db_guard.source_localhost(), 0)
+            Hello::new(db_guard.unique_name(), source_topic, db_guard.source_localhost(), 0)
                 .map(|hello| {
                     let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
                     hello.encode(&mut frame);
@@ -357,210 +430,75 @@ impl Sender {
                         db_guard.unique_name(), source_topic, err
                     ));
                 })
-                .unwrap_or_default();
-            Arc::new(frame)
+                .unwrap_or_default()
         };
-        let addrs_new: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
-        let mut addrs_new_ = addrs_new.clone();
         db.lock().unwrap_or_else(|e| e.into_inner()).set_source_topic(source_topic);
-        let db_thread = db.clone();
-        let status_emitter_thread = status_emitter.clone();
-        
-        let delay_write_cvar = Arc::new((Mutex::new(false), Condvar::new()));
-        let delay_write_cvar_ = delay_write_cvar.clone();
-        let is_new_addr = Arc::new(AtomicBool::new(false));
-        let is_new_addr_ = is_new_addr.clone();
-        let is_close = Arc::new(AtomicBool::new(false));
-        let is_close_ = is_close.clone();
-        let is_alive = Arc::new(AtomicBool::new(true));
-        let is_alive_thread = is_alive.clone();
-        let slot_connection_keys: Arc<Mutex<Vec<i32>>> = Arc::new(Mutex::new(Vec::new()));
-        let slot_connection_keys_thread = slot_connection_keys.clone();
-        let failed_addrs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-        let failed_addrs_ = failed_addrs.clone();
-        let has_failed_addrs = Arc::new(AtomicBool::new(false));
-        let has_failed_addrs_ = has_failed_addrs.clone();
-        let rebound_addrs: Arc<Mutex<Vec<(usize, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-        let rebound_addrs_ = rebound_addrs.clone();
-        let has_rebound_addrs = Arc::new(AtomicBool::new(false));
-        let has_rebound_addrs_ = has_rebound_addrs.clone();
-        let hello_frame_sender = hello_frame.clone();
-        let peers: Arc<PeerTables> = Arc::new(PeerTables::default());
-        let peers_thread = peers.clone();
-        let wdelay_thread = thread::spawn(move||{
-            let status_on_panic = status_emitter_thread.clone();
-            let is_close_on_panic = is_close_.clone();
-            let mut streams: WriteStreamList = Vec::new();
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut prev_time: [u64; 2] = [common::current_time_ms(); 2];
-                let mut ppl_wait = false;
-                // Earliest retry of an address in reconnect backoff (see [`ReconnectBackoff`]).
-                let mut retry_at: Option<Instant> = None;
-                // The ping step runs at most once per maintenance period: under load every send wakes
-                // this loop, and the step costs a read on every open connection.
-                let mut ping_turn_at = Instant::now();
-                while !is_close_.load(Ordering::Acquire) {
-                    // write delay cycle
-                    let (lock, cvar) = &*delay_write_cvar_;
-                    let mut can_write;
-                    {
-                        let mut _started = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        // Only start a write when a stream is free. If messages are pending but
-                        // the writer is busy, wait for write-complete notify — do not busy-spin
-                        // on this lock (that stalls every send_to).
-                        can_write = check_writable_messages(&streams, &messages_);
-                        if !can_write && !ppl_wait && !is_new_addr_.load(Ordering::Relaxed){
-                            *_started = false;
-                            // Wake-on-work via cvar; long timeout only for periodic maintenance
-                            // and until the next attempt of an address in backoff.
-                            let maintenance = Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS);
-                            let until_retry = retry_at
-                                .map_or(maintenance, |at| at.saturating_duration_since(Instant::now()));
-                            _started = cvar
-                                .wait_timeout(_started, maintenance.min(until_retry))
-                                .unwrap_or_else(|e| e.into_inner())
-                                .0;
-                            can_write = check_writable_messages(&streams, &messages_);
-                        }
-                    }
-                    let ctime = common::current_time_ms();
-                    if check_available_stream(&is_new_addr_, ctime, &mut prev_time[0])
-                        || retry_at.is_some_and(|at| at <= Instant::now())
-                    {
-                        retry_at = append_streams(
-                            &mut streams,
-                            &mut addrs_new_,
-                            &db_thread,
-                            &messages_,
-                            &mempools_,
-                            &failed_addrs_,
-                            &has_failed_addrs_,
-                            &rebound_addrs_,
-                            &has_rebound_addrs_,
-                            &is_new_addr_,
-                            &hello_frame,
-                            &topic_keys_thread,
-                            &peers_thread,
-                            &status_emitter_thread,
-                        );
-                        can_write = check_writable_messages(&streams, &messages_);
-                    }
-                    if settings::SENDER_THREAD_IDLE_BACKOFF_MS > 0 && !can_write {
-                        std::thread::sleep(Duration::from_millis(settings::SENDER_THREAD_IDLE_BACKOFF_MS));
-                        can_write = check_writable_messages(&streams, &messages_);
-                    }
-                    ppl_wait = can_write;
-                    if can_write{
-                        if test_take_panic_wdelay() {
-                            panic!("injected wdelay panic");
-                        }
-                        send_mess_to_listener(
-                            &streams,
-                            &messages_,
-                            &mempools_,
-                            &delay_write_cvar_,
-                            &status_emitter_thread,
-                        );
-                    }
-                    if timeout_update_last_mess_number(ctime, &mut prev_time[1]){
-                        update_last_mess_number(
-                            &mut streams,
-                            &db_thread,
-                            &messages_,
-                            &mempools_,
-                            &status_emitter_thread,
-                        );
-                    }
-                    check_streams_close(
-                        &mut streams,
-                        &addrs_new_,
-                        &db_thread,
-                        &messages_,
-                        &mempools_,
-                        &status_emitter_thread,
-                        &is_new_addr_,
-                    );
-                    if ping_turn_at.elapsed()
-                        >= Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS)
-                    {
-                        ping_turn_at = Instant::now();
-                        ping_idle_streams(&streams, ping_turn_at);
-                    }
-                }
-            })) {
-                is_alive_thread.store(false, Ordering::Release);
-                let msg = format!(
-                    "sender thread panicked: {}",
-                    crate::status::panic_payload_message(payload.as_ref())
-                );
-                print_error!(&msg);
-                if !is_close_on_panic.load(Ordering::Acquire) {
-                    status_on_panic.emit(LNR_SENDER_SEND_ERROR, "", "", &msg);
-                }
-            }
-            is_alive_thread.store(false, Ordering::Release);
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                close_streams(
-                    &streams,
-                    &addrs_new_,
-                    &slot_connection_keys_thread,
-                    &db_thread,
-                    &messages_,
-                    &mempools_,
-                    &status_emitter_thread,
-                );
-            })) {
-                let msg = format!(
-                    "sender thread close_streams panicked: {}",
-                    crate::status::panic_payload_message(payload.as_ref())
-                );
-                print_error!(&msg);
-            }
+        let mut ctx = WriteCtx::new(db, hello_frame, status_emitter.clone());
+        // The thread polls its sockets and a waker the API thread signals. Without them there
+        // is no thread, and `is_alive` refuses every send.
+        let io = mio::Poll::new().and_then(|poll| {
+            let waker = Waker::new(poll.registry(), WAKE_TOKEN)?;
+            Ok((poll, waker))
         });
-        Self{
-            addrs_for,
+        let thread = match io {
+            Ok((poll, waker)) => {
+                ctx.waker = Some(Arc::new(waker));
+                let ctx = Arc::new(ctx);
+                let ctx_thread = Arc::clone(&ctx);
+                let handle = thread::spawn(move || sender_thread(ctx_thread, poll));
+                *ctx.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+                ctx
+            }
+            Err(err) => {
+                let msg = format!("sender thread not started: {}", err);
+                print_error!(&msg);
+                ctx.is_alive.store(false, Ordering::Release);
+                ctx.status_emitter.emit(LNR_SENDER_SEND_ERROR, "", "", &msg);
+                Arc::new(ctx)
+            }
+        };
+        Sender{
+            addrs_for: HashMap::new(),
             slot_addrs: Vec::new(),
             slot_listener_names: Vec::new(),
             route_topics: Vec::new(),
             saved_routes: HashSet::new(),
-            addrs_new,
-            messages,
-            mempools,
             last_mess_number: Vec::new(),
             connection_key: Vec::new(),
-            slot_connection_keys,
             peer_mempools: Vec::new(),
-            topic_keys,
-            hello_frame: hello_frame_sender,
             unacked_counts: Vec::new(),
-            failed_addrs,
-            has_failed_addrs,
-            rebound_addrs,
-            has_rebound_addrs,
-            is_new_addr,
-            is_close,
-            is_alive,
-            delay_write_cvar,
-            wdelay_thread: Some(wdelay_thread),
             pending_peers: Vec::new(),
             reported_peers: HashSet::new(),
             hello_retry_at: HashMap::new(),
-            peers,
-            status_emitter,
+            ctx: thread,
+        }
+    }
+
+    /// Stops the sender thread and waits for it: what is queued for the peers is persisted
+    /// before it ends. `Drop` does the same; tests call it to look at the result.
+    pub(crate) fn stop(&mut self) -> Option<thread::Result<()>> {
+        self.ctx.is_close.store(true, Ordering::Release);
+        self.ctx.wake();
+        let handle = self.ctx.thread.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        // Skip self-join if called from within the sender thread itself.
+        if handle.thread().id() == thread::current().id() {
+            None
+        } else {
+            Some(handle.join())
         }
     }
 
     pub fn is_alive(&self) -> bool {
-        self.is_alive.load(Ordering::Acquire)
+        self.ctx.is_alive.load(Ordering::Acquire)
     }
 
     pub fn alive_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.is_alive)
+        Arc::clone(&self.ctx.is_alive)
     }
 
     pub fn worker_thread_ids(&self) -> Vec<std::thread::ThreadId> {
         let mut ids = Vec::with_capacity(1);
-        if let Some(ref h) = self.wdelay_thread {
+        if let Some(ref h) = *self.ctx.thread.lock().unwrap_or_else(|e| e.into_inner()) {
             ids.push(h.thread().id());
         }
         ids

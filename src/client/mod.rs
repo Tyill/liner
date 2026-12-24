@@ -88,7 +88,7 @@ struct ClientState {
     is_run: bool,
     /// True while `stop()` or `run()`-rollback is joining background workers outside `state`.
     stopping: bool,
-    /// ThreadIds of active background workers (`stream_thread`, `receive_thread`, `wdelay_thread`).
+    /// ThreadIds of active background workers (`stream_thread`, `receive_thread`, the sender thread).
     worker_threads: Vec<std::thread::ThreadId>,
     address_topic: HashMap<String, Vec<String>>,
     /// Per topic: listeners dropped from `address_topic` by a failed connect while other

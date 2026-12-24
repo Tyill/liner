@@ -12,13 +12,13 @@ If **`at_least_once_delivery` is false**, the stack does not treat those message
 
 **Sender side** (background thread in `src/sender/mod.rs`):
 
-1. **TCP connect fails** (`TcpStream::connect` in `append_streams`): queued messages for that logical connection are passed to `save_messages_from_sender` in the store **only** for messages that satisfy `at_least_once_delivery` **and** have a **`number_mess` strictly greater** than the last **listener-acknowledged** number read from the store (`get_last_mess_number_for_sender`). Other messages are freed in memory.
+1. **TCP connect fails** (`TcpStream::connect` in `Connects::start`): queued messages for that logical connection are passed to `save_messages_from_sender` in the store **only** for messages that satisfy `at_least_once_delivery` **and** have a **`number_mess` strictly greater** than the last **listener-acknowledged** number read from the store (`get_last_mess_number_for_sender`). Other messages are freed in memory.
 
 2. **TCP breaks during a write** (`write_stream`): messages that were not successfully written, but are still “ahead” of the listener’s persisted acknowledgement and marked at-least-once, are put back on the in-memory queue (or handled on stream teardown—same persistence rules on close).
 
 3. **Stream is torn down** (`check_streams_close`): any remaining queued messages for that connection go through the same **`save_mess_to_db`** filter before being appended to the store’s per-connection queue.
 
-4. **Sender stop** (`close_streams`): first waits for in-flight writes (`write_stream` holds the messages it took from the queue until it ends); a write blocked on a stalled peer gets its socket cut after **`SENDER_CLOSE_WAIT_MS`** (currently **1000 ms**). Then unacked and queued messages go through the same filter into the store.
+4. **Sender stop** (`close_streams`): the sender thread is the only writer and its turn ends with the step in progress, so no write is in flight — a frame the socket took in part is void and its message goes back to the head of the slot. Then unacked and queued messages go through the same filter into the store. A connection that dropped with messages in flight has put them into the store right away; the listener writes its ack on its way down, often after that, so the stop reads that store against the ack once more.
 
 So for **at-least-once** traffic, data that never received listener acknowledgement can survive **process-level disconnects** in the **backing store**, not only in RAM.
 
@@ -32,7 +32,7 @@ An attempt that fails — the listener is still down, or it takes the hello and 
 
 How long a connection lived is counted up to the moment the sender notices that it is closed, and an idle connection is checked too: the sender reads every open data connection for keep-alive pongs (see *Keep-alive: ping / pong* in [behavior-topics-delivery-and-errors.md](behavior-topics-delivery-and-errors.md)) and sees a close within about **100 ms**, without waiting for the next message. A peer or a middlebox between the nodes (NAT, proxy, load balancer) that closes idle connections no longer keeps the pause at its maximum through gaps in traffic: a ping leaves a connection silent for no longer than about a second. Its idle timeout has to be above about **1 100 ms**; below that every connection is dropped as soon as it goes idle, and the address is backed off like for a peer that drops its connections. The liner listener itself does not close idle connections.
 
-Independently of the backoff, every **`CHECK_AVAILABLE_STREAM_TIMEOUT_MS`** the sender thread runs **`append_streams`** once more over the whole retry list. While an address remains unreachable, it stays on that list; each attempt tries **`TcpStream::connect`** again.
+Independently of the backoff, every **`CHECK_AVAILABLE_STREAM_TIMEOUT_MS`** the sender thread runs **`Connects::start`** once more over the whole retry list. While an address remains unreachable, it stays on that list; each attempt tries **`TcpStream::connect`** again.
 
 **A peer that was restarted.** The close of a connection is noticed within about **100 ms**, usually while the peer is still down: the reconnect attempts start at once and fail one after another, each one making the pause longer. A message sent after the peer is back does not shorten the current pause — it goes out on the next attempt of the schedule, which can be up to **`CHECK_AVAILABLE_STREAM_TIMEOUT_MS`** (**10 s**) away. With the peer down for 15 s, the first message after its return waited about 7.3 s. A best-effort message sent before the sender has switched from the closed connection to the new one is lost with that connection, as on any connection that dies under a send; an at-least-once one is kept and goes out on the new connection.
 
