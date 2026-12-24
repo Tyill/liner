@@ -961,7 +961,7 @@ pub fn test_db_lock() -> std::sync::MutexGuard<'static, ()> {
 pub(crate) fn test_reset_tables_inner(url: &str) {
     const TRUNCATE_SQL: &str = r"
 TRUNCATE TABLE conn_messages, conn_mess_number, conn_sender, topic_key,
-        conn_key_map, sender_listener, topic_addr;
+        conn_key_map, sender_listener, topic_addr, peer_addr;
 UPDATE seq SET v = 0 WHERE id = 1;
 ";
     let mut client = Client::connect(url, NoTls).expect("postgres connect for test reset");
@@ -1187,29 +1187,51 @@ mod tests {
         let url = require_pg_url!();
         let _lock = test_db_lock();
         let mut db = fresh_db("peer_addr_u", &url);
+        // Both stores are made before the first address is saved: `fresh_db` resets the
+        // tables, `peer_addr` included.
+        let mut other = fresh_db("peer_addr_other", &url);
         db.set_source_topic("t_peer_addr");
         db.set_source_localhost("127.0.0.1:9997");
         let a = "127.0.0.1:5001";
         let b = "127.0.0.1:5002";
-        for addr in [a, b] {
-            let _ = db.remove_peer_addr(addr).expect("clean start");
-        }
 
         assert!(db.save_peer_addr(a).unwrap());
         assert!(!db.save_peer_addr(a).unwrap(), "saved already");
         assert!(db.save_peer_addr(b).unwrap());
         assert_eq!(db.get_peer_addrs().unwrap(), vec![a, b]);
+        assert!(
+            other.get_peer_addrs().unwrap().is_empty(),
+            "the list belongs to unique_name"
+        );
 
         db.clear_stored_messages().expect("clear_stored_messages");
         assert_eq!(db.get_peer_addrs().unwrap(), vec![a, b], "peers are not stored messages");
-
-        let mut other = fresh_db("peer_addr_other", &url);
-        assert!(other.get_peer_addrs().unwrap().is_empty(), "the list belongs to unique_name");
 
         assert!(db.remove_peer_addr(a).unwrap());
         assert!(!db.remove_peer_addr(a).unwrap(), "it is not saved any more");
         assert!(db.remove_peer_addr(b).unwrap());
         assert!(db.get_peer_addrs().unwrap().is_empty());
+    }
+
+    /// The test reset wipes `peer_addr` with the other tables: peers saved by one test do not
+    /// reach the next one (`10.md`, 3.4).
+    #[test]
+    #[ignore]
+    fn peer_addr_is_wiped_by_the_test_reset() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        let mut db = fresh_db("peer_addr_reset", &url);
+        db.set_source_topic("t_peer_addr_reset");
+        db.set_source_localhost("127.0.0.1:9996");
+        let a = "127.0.0.1:5003";
+        assert!(db.save_peer_addr(a).unwrap());
+        assert_eq!(db.get_peer_addrs().unwrap(), vec![a]);
+
+        let _reset = fresh_db("peer_addr_reset", &url);
+        assert!(
+            db.get_peer_addrs().unwrap().is_empty(),
+            "the test reset kept the saved peers"
+        );
     }
 
     #[test]

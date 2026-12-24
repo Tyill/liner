@@ -165,6 +165,12 @@ impl ClientRepr {
                 "peer address must be 1..=64 bytes",
             );
         }
+        if !is_peer_addr_valid(peer) {
+            return client_fail!(state,
+                ErrorCode::InvalidArg,
+                &format!("peer address must be host:port with port 1..=65535: {}", peer),
+            );
+        }
         if let Err(err) = self.db.lock().unwrap_or_else(|e| e.into_inner()).save_peer_addr(peer) {
             return client_fail!(
                 state,
@@ -175,6 +181,7 @@ impl ClientRepr {
         if !state.bootstrap_addrs.iter().any(|a| a == peer) {
             state.bootstrap_addrs.push(peer.to_string());
         }
+        client_ok!(state);
         true
     }
 
@@ -420,4 +427,16 @@ pub(super) fn str_to_socket_addr(localhost: &str) -> Option<SocketAddr> {
             None
         }
     }
+}
+
+/// `host:port` of a peer as [`ClientRepr::add_peer_addr`] saves it: a non-empty host without
+/// whitespace (an IPv6 host in brackets) and a port `1..=65535`. Syntax only; a host name is
+/// resolved when the sender connects, never here.
+pub(super) fn is_peer_addr_valid(addr: &str) -> bool {
+    let Some((host, port)) = addr.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.contains(char::is_whitespace)
+        && matches!(port.parse::<u16>(), Ok(port) if port != 0)
 }

@@ -110,8 +110,9 @@ public:
   /// The address is saved in the client's store under its `unique_name` and survives the
   /// process: `run` registers them, and a send or a refresh that finds no known address for a
   /// topic greets them with hello.
-  /// Call before `run`. Fails while the client is running, for an empty address or one longer
-  /// than 64 bytes, and when the store fails.
+  /// Call before `run`. Fails while the client is running, for an empty address, one longer
+  /// than 64 bytes or not a `host:port` with a port of 1..=65535 (the host is not resolved
+  /// here), and when the store fails.
   bool addPeerAddr(const std::string& addr){
       if (m_hClient){
           return lnr_add_peer_addr(m_hClient, addr.c_str());

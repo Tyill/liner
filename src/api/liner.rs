@@ -183,7 +183,8 @@ impl Liner {
     }
 
     /// Add the address (`host:port`) of a peer kept in another database (isolated SQLite
-    /// files). Call before `run`: the peer is greeted at start and its topics become routable.
+    /// files). Call before `run`: a send or a refresh that finds no known address for a topic greets
+    /// the peer with hello, and its topics become routable.
     pub fn add_peer_addr(&self, addr: &str) -> bool {
         unsafe {
             let c = cstring_or_empty(addr);

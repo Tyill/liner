@@ -35,6 +35,128 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// A slot that lost its connection while it waited for room in the socket buffer keeps no
+/// writability interest. With the stale flag the next connection of the slot is taken for
+/// already registered for writing and creeps until something else wakes the poll
+/// (`refact_todo.md`, R18).
+#[test]
+fn write_interest_of_slot_without_socket_is_cleared() {
+    let mut stream = WriteStream::new();
+    stream.stream = None;
+    stream.is_active = false;
+    let streams = vec![Arc::new(Mutex::new(stream))];
+
+    let mut poll = mio::Poll::new().unwrap();
+    let mut io = super::write::Io {
+        poll: &mut poll,
+        write_interest: vec![true],
+    };
+    super::write::sync_write_interest(&mut io, &streams);
+
+    assert!(!io.write_interest[0]);
+}
+
+/// A connect that replaces a live connection armed for writing leaves the new connection armed
+/// too. The new socket is registered for reading only, so the flag of the replaced connection
+/// has to go with it: a connection that gets a frame in the same turn is taken by the sync at
+/// the end of it for already registered, and the frame waiting in it stays until something
+/// else changes the slot (`refact_todo.md`, R18).
+#[cfg(feature = "sqlite")]
+#[test]
+fn replaced_live_connection_is_armed_for_writing_again() {
+    use std::io::{Read, Write};
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = peer.local_addr().unwrap().to_string();
+    let (hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
+    let answer = std::thread::spawn(move || {
+        let (mut tcp, _) = peer.accept().unwrap();
+        let mut hello = vec![0u8; crate::hello::HELLO_FRAME_LEN];
+        tcp.read_exact(&mut hello).unwrap();
+        let ack = crate::hello::HelloAck::ok(55, "peer", "127.0.0.1:1").unwrap();
+        let mut wire = Vec::new();
+        ack.encode(&mut wire);
+        tcp.write_all(&wire).unwrap();
+        // Keeps the connection open until the test is through with it.
+        let _ = hold_rx.recv();
+    });
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        crate::store::sqlite::Sqlite::new("sender_replaced_stream", ":memory:").unwrap(),
+    ));
+    let addrs: Arc<Mutex<Vec<Address>>> = Arc::new(Mutex::new(Vec::new()));
+    let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![Some(Vec::new())]));
+    let mempools: Arc<Mutex<MempoolList>> =
+        Arc::new(Mutex::new(vec![Arc::new(Mutex::new(Mempool::new()))]));
+    let hello_frame: Vec<u8> = {
+        let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
+        Hello::new("sender_replaced_stream", "rx_replaced_stream", &addr, 55)
+            .unwrap()
+            .encode(&mut frame);
+        frame
+    };
+    let failed_addrs = Arc::new(Mutex::new(HashSet::new()));
+    let mut ctx = test_ctx(db, messages, mempools, StatusEmitter::new());
+    ctx.hello_frame = Arc::new(hello_frame);
+    ctx.addrs_new = addrs.clone();
+    ctx.failed_addrs = failed_addrs.clone();
+
+    // The slot holds a live connection with a frame waiting for room: armed for writing.
+    let (old, _old_peer) = connected_sockets();
+    let mut old_ws = WriteStream::new();
+    old_ws.ix = 0;
+    old_ws.connection_key = 55;
+    old_ws.stream = Some(old);
+    old_ws.is_active = true;
+    let mut streams: WriteStreamList = vec![Arc::new(Mutex::new(old_ws))];
+    let mut poll = mio::Poll::new().unwrap();
+    {
+        let mut s = streams[0].lock().unwrap();
+        poll.registry().register(
+            s.stream.as_mut().unwrap(),
+            mio::Token(0),
+            mio::Interest::READABLE | mio::Interest::WRITABLE,
+        )
+        .unwrap();
+    }
+    *addrs.lock().unwrap() = vec![Address {
+        ix: 0,
+        connection_key: 55,
+        address: addr.clone(),
+        topic: route_topic("rx_replaced_stream"),
+        listener_name: String::new(),
+        unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        backoff: ReconnectBackoff::default(),
+    }];
+
+    // The connect replaces the live connection; in the same turn the new one gets a frame.
+    // One sync for both, as at the end of a turn of the sender thread.
+    {
+        let mut io = super::write::Io {
+            poll: &mut poll,
+            write_interest: vec![true],
+        };
+        super::write::drive_connects(&mut io, &mut streams, &ctx, Duration::from_secs(5));
+        assert!(failed_addrs.lock().unwrap().is_empty(), "the connect failed");
+        {
+            let s = streams[0].lock().unwrap();
+            let now = s.stream.as_ref().unwrap().peer_addr().unwrap().to_string();
+            assert_eq!(now, addr, "the live connection was not replaced");
+        }
+        streams[0].lock().unwrap().is_active = true;
+        super::write::sync_write_interest(&mut io, &streams);
+    }
+
+    let mut events = mio::Events::with_capacity(64);
+    poll.poll(&mut events, Some(Duration::from_millis(300))).unwrap();
+    drop(hold_tx);
+    answer.join().unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e.token() == mio::Token(0) && e.is_writable()),
+        "the new connection is not armed for writing: the flag of the replaced one is still set; events={events:?}"
+    );
+}
+
 #[test]
 fn write_stream_sends_message_and_clears_queue_for_at_most_once() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -291,7 +291,8 @@ LINER_API BOOL lnr_set_advertise_addr(lnr_hClient client, const char* addr);
 /// `lnr_run` registers them: a send or a refresh that finds no known address for a topic greets
 /// them with hello, and their topics become routable.
 /// Call before `lnr_run`. Fails with `LNR_ERR_ALREADY_RUNNING` while running; empty, longer than
-/// 64 bytes or invalid UTF-8 - `LNR_ERR_INVALID_ARG`; a store failure - `LNR_ERR_STORE`.
+/// 64 bytes, invalid UTF-8 or not a `host:port` with a port of 1..=65535 (the host is not
+/// resolved here) - `LNR_ERR_INVALID_ARG`; a store failure - `LNR_ERR_STORE`.
 LINER_API BOOL lnr_add_peer_addr(lnr_hClient client, const char* addr);
 
 /// Remove a peer address saved by `lnr_add_peer_addr`. Returns FALSE without an error code when

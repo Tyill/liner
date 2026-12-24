@@ -55,6 +55,63 @@ fn str_to_socket_addr_accepts_localhost_port() {
 }
 
 #[test]
+fn is_peer_addr_valid_checks_host_and_port() {
+    for good in ["127.0.0.1:2255", "localhost:2255", "[::1]:2255", "host-name:65535"] {
+        assert!(is_peer_addr_valid(good), "{}", good);
+    }
+    for bad in [
+        "not_a_host_port",
+        ":2255",
+        "127.0.0.1:",
+        "127.0.0.1:0",
+        "127.0.0.1:70000",
+        "127.0.0.1:2255x",
+        "a b:2255",
+    ] {
+        assert!(!is_peer_addr_valid(bad), "{}", bad);
+    }
+}
+
+/// A success clears the thread's last error like every other method, and a malformed address
+/// is refused before the store (`10.md`, 3.3).
+#[cfg(feature = "sqlite")]
+#[test]
+fn add_peer_addr_clears_last_error_and_refuses_malformed_address() {
+    let dir = std::env::temp_dir().join(format!(
+        "liner_peer_addr_last_error_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let client = Client::new_sqlite(
+        "unique_peer_addr_last_error",
+        "topic_peer_addr_last_error",
+        "127.0.0.1:0",
+        dir.join("client.sqlite").to_str().unwrap(),
+    )
+    .expect("client");
+
+    for bad in ["not_a_host_port", "127.0.0.1:0", "127.0.0.1:70000"] {
+        assert!(!client.add_peer_addr(bad), "{}", bad);
+        assert_eq!(client.last_error(), ErrorCode::InvalidArg, "{}", bad);
+    }
+
+    // No other method in between: every success sets the last error to Ok itself, so only
+    // the call under test can have cleared it.
+    assert!(client.add_peer_addr("localhost:2255"));
+    assert_eq!(
+        client.last_error(),
+        ErrorCode::Ok,
+        "{}",
+        client.last_error_message()
+    );
+    assert_eq!(
+        client.list_peer_addrs().as_deref(),
+        Some(["localhost:2255".to_string()].as_slice()),
+        "a refused address is not saved"
+    );
+}
+
+#[test]
 fn compute_published_rewrites_advertise_port_zero() {
     let published = compute_published_addr(
         Some("127.0.0.1:0"),

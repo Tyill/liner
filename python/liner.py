@@ -681,7 +681,8 @@ class Client:
         with hello, and their topics become routable.
         Call before ``run``.
 
-        Fails with ``ERR_ALREADY_RUNNING`` while running; empty or longer than 64 bytes - ``ERR_INVALID_ARG``;
+        Fails with ``ERR_ALREADY_RUNNING`` while running; empty, longer than 64 bytes or not a
+        ``host:port`` with a port of 1..=65535 (the host is not resolved here) - ``ERR_INVALID_ARG``;
         a store failure - ``ERR_STORE``.
         """
         return bool(lib_.lnr_add_peer_addr(self.hClient_, addr.encode("utf-8")))

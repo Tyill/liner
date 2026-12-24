@@ -113,8 +113,8 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
 /// The poll of the sender thread and, per slot, whether its socket is registered with a write
 /// interest (a frame is waiting for room).
 pub(super) struct Io<'a> {
-    poll: &'a mut mio::Poll,
-    write_interest: Vec<bool>,
+    pub(super) poll: &'a mut mio::Poll,
+    pub(super) write_interest: Vec<bool>,
 }
 
 impl Io<'_> {
@@ -172,7 +172,7 @@ fn peer_readable(stream: &Arc<Mutex<WriteStream>>, ctx: &WriteCtx) {
 
 /// Keeps the write interest of every socket equal to its state: a socket waits for room only
 /// while a frame is pending, the rest of the time it waits for the peer only.
-fn sync_write_interest(io: &mut Io, streams: &WriteStreamList) {
+pub(super) fn sync_write_interest(io: &mut Io, streams: &WriteStreamList) {
     io.write_interest.resize(streams.len(), false);
     for (ix, stream) in streams.iter().enumerate() {
         let want = match stream.lock() {
@@ -192,6 +192,9 @@ fn sync_write_interest(io: &mut Io, streams: &WriteStreamList) {
             if io.reregister(tcp, Token(ix), interest).is_ok() {
                 io.write_interest[ix] = want;
             }
+        } else {
+            // No socket: nothing is registered, so no writability interest either.
+            io.write_interest[ix] = false;
         }
     }
 }
@@ -799,6 +802,11 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
         streams.push(Arc::new(Mutex::new(WriteStream::new())));
     }
     streams[ix] = Arc::new(Mutex::new(wstream));
+    // The new connection is registered for reading only. `sync_write_interest` reregisters a
+    // socket only when the flag differs from the slot's state, so the flag of the connection
+    // replaced here (it could have waited for room) must not outlive it.
+    io.write_interest.resize(streams.len(), false);
+    io.write_interest[ix] = false;
     None
 }
 
@@ -1540,15 +1548,15 @@ impl Drop for Sender {
     }
 }
 
-/// Test driver of the connect machine: runs it on a poll of its own until no attempt is in
-/// flight or `wait` runs out. Returns what [`Connects::start`] does.
-#[cfg(test)]
-pub(super) fn append_streams(poll: &mut mio::Poll, streams: &mut WriteStreamList, ctx: &WriteCtx, wait: Duration) -> Option<Instant> {
-    let mut io = Io { poll, write_interest: Vec::new() };
+/// Test driver of the connect machine: runs it on the poll and writability flags of `io` until
+/// no attempt is in flight or `wait` runs out. Returns what [`Connects::start`] does. The
+/// `sync_write_interest` of the end of a turn is the caller's.
+#[cfg(all(test, feature = "sqlite"))]
+pub(super) fn drive_connects(io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, wait: Duration) -> Option<Instant> {
     let mut connects = Connects::default();
     let mut events = mio::Events::with_capacity(64);
     let deadline = Instant::now() + wait;
-    let mut retry_at = connects.start(&mut io, streams, ctx, Instant::now());
+    let mut retry_at = connects.start(io, streams, ctx, Instant::now());
     while !connects.is_empty() {
         let now = Instant::now();
         if now >= deadline {
@@ -1563,14 +1571,23 @@ pub(super) fn append_streams(poll: &mut mio::Poll, streams: &mut WriteStreamList
             if token == WAKE_TOKEN || token.0 < CONNECT_TOKEN {
                 continue;
             }
-            if let Some(at) = connects.advance(token, &mut io, streams, ctx, Instant::now()) {
+            if let Some(at) = connects.advance(token, io, streams, ctx, Instant::now()) {
                 retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
             }
         }
-        if let Some(at) = connects.expire(&mut io, streams, ctx, Instant::now()) {
+        if let Some(at) = connects.expire(io, streams, ctx, Instant::now()) {
             retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
         }
     }
+    retry_at
+}
+
+/// [`drive_connects`] on a poll of its own, followed by the `sync_write_interest` of the end of
+/// a turn. Returns what [`Connects::start`] does.
+#[cfg(all(test, feature = "sqlite"))]
+pub(super) fn append_streams(poll: &mut mio::Poll, streams: &mut WriteStreamList, ctx: &WriteCtx, wait: Duration) -> Option<Instant> {
+    let mut io = Io { poll, write_interest: Vec::new() };
+    let retry_at = drive_connects(&mut io, streams, ctx, wait);
     sync_write_interest(&mut io, streams);
     retry_at
 }
