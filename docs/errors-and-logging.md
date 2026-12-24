@@ -28,7 +28,8 @@ Notes:
 
 - The hook is **one per process**, not per client. Daemons typically install it once at startup.
 - Calling `lnr_set_log_cb` again **replaces** the previous callback and userdata.
-- `lnr_set_log_cb` always returns **`TRUE`** for a valid call (install or clear).
+- `lnr_set_log_cb` returns **`TRUE`** for a valid call (install or clear).
+- `lnr_set_log_cb` is not allowed inside a user callback and while another call of the library is still in flight on any thread: it returns **`FALSE`** and keeps the current hook; the refusal line goes to the log. A log callback running on a library thread outside any library call is not counted as such a call: `lnr_set_log_cb` from another thread is not refused while it runs, so keep the `udata` of the previous hook valid until the started invocations finish.
 - Re-entrant error logs emitted from inside the log callback on the same thread bypass the callback and write directly to `stderr` (preventing infinite recursion). Rust `extern "C"` log callbacks **must not panic**: on `rustc >= 1.81`, unwinding out of an `extern "C"` function aborts the process before the caller's `catch_unwind` can run.
 - There is a public **`lnr_last_error_message`** / `Client::last_error_message` snapshot of the **bare** detail string (no `Error file:line:` prefix). Empty when `LNR_OK`. The returned C pointer is valid until the next call to `lnr_last_error_message` **on the same thread**. Stderr / log hook still get the prefixed line.
 
@@ -51,7 +52,7 @@ Each client keeps a **last error code** updated by synchronous API calls. Succes
 | 8 | `LNR_ERR_INVALID_ARG` | Invalid advertise address; empty send payload; or send payload whose uncompressed framed body would exceed `max_message_size` |
 | 9 | `LNR_ERR_CLEAR_WHILE_RUNNING` | `clear_stored_messages` / `clear_addresses_of_topic` while running. |
 | 10 | `LNR_ERR_STARTUP` | Listener startup failed after TCP bind and catalog registration (mio poll/register/waker, or `get_topic_key`). |
-| 11 | `LNR_ERR_BUSY` | Sender in-memory queue for a peer is at `max_send_queue` (backpressure). Also `lnr_delete_client` / `lnr_set_status_cb` called while another call on the same handle is in flight: retry after that call returns. |
+| 11 | `LNR_ERR_BUSY` | Sender in-memory queue for a peer is at `max_send_queue` (backpressure). Also `lnr_stop`, `lnr_delete_client` and `lnr_set_status_cb` called while another call on the same handle is in flight: retry after that call returns. |
 | 12 | `LNR_ERR_INTERNAL` | Internal error (e.g. a Rust panic caught at the C FFI boundary). |
 
 **Accessors**
@@ -71,12 +72,12 @@ Each client keeps a **last error code** updated by synchronous API calls. Succes
 | `lnr_new_client_sqlite` | `NULL` for the same pointer/empty-string rules or **SQLite open failure**. |
 | `lnr_new_client_postgres` | `NULL` on failure (requires build with **`postgres`** feature): null/invalid pointers, empty strings, or **PostgreSQL connection / schema errors** |
 | `lnr_run` | `TRUE` if started, or already running (`LNR_OK`). `FALSE` + `LNR_ERR_BIND` / `LNR_ERR_STORE` on bind or registration failure. `FALSE` + **`LNR_ERR_STARTUP`** if listener setup fails after bind (no panic). |
-| `lnr_stop` | `TRUE` (idempotent). Clears `published_addr`, keeps `bound_listen_addr`. Sets `LNR_OK`. |
+| `lnr_stop` | `TRUE` (idempotent) outside a user callback, `FALSE` inside one (`LNR_ERR_INVALID_ARG`). Clears `published_addr`, keeps `bound_listen_addr`. Sets `LNR_OK`. |
 | `lnr_set_advertise_addr` | `TRUE` before `run` (including clear with `NULL`/`""`). `FALSE` + `LNR_ERR_ALREADY_RUNNING` while running; `FALSE` + `LNR_ERR_INVALID_ARG` for a bad address. |
 | `lnr_last_error_code` | Last sync code for that client; `LNR_OK` for null handle. |
 | `lnr_last_error_message` | Bare detail string; empty when OK; `NULL` for bad handle. |
 | `lnr_version` | Static `"x.y.z"` from the linked crate. |
-| `lnr_set_log_cb` | Always `TRUE`; installs or clears (`cb == NULL`) the process-global error log sink. |
+| `lnr_set_log_cb` | `TRUE`: installs or clears (`cb == NULL`) the process-global error log sink. `FALSE` from inside a user callback or while another call of the library is in flight; nothing changes. |
 | `lnr_list_addresses` | `TRUE` and zero or more `lnr_addr_cb` invocations (empty topic ⇒ no callbacks). `FALSE` + `LNR_ERR_STORE` on DB error. |
 | `lnr_pending_count` | Non-negative depth of this sender’s offline blobs; `0` if none; `-1` on error (then check `lnr_last_error_code`). |
 | `lnr_pending_by_peer` | `TRUE` + zero or more `lnr_pending_cb` rows; `FALSE` + `STORE` on DB error. |
@@ -95,7 +96,7 @@ These channels answer different questions:
 | Peer connect / disconnect / subscribe / unsubscribe (related topics only) | Status callback `LNR_PEER_*` |
 | TCP connect fail / stream close / write flush fail / sender worker panic (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR` (also a queued message whose topic is missing from the peer’s hello-ack: `message #N dropped: its topic is not in the peer's hello-ack`), plus stderr / log hook |
 | Sync enqueue rejected because peer send queue is full | Sync **`LNR_ERR_BUSY`** and status **`LNR_SENDER_BUSY`** (when a status cb is set) |
-| `lnr_delete_client` / `lnr_set_status_cb` called from inside a user callback, or while another call on the same handle is in flight | Sync **`LNR_ERR_INVALID_ARG`** (from a callback) or **`LNR_ERR_BUSY`** (call in flight), no status; nothing is changed. The `LNR_ERR_BUSY` refusal is not written to the log — it is the caller's signal to retry |
+| `lnr_stop` / `lnr_delete_client` / `lnr_set_status_cb` called from inside a user callback; the same three called while another call on the same handle is in flight | Sync **`LNR_ERR_INVALID_ARG`** (from a callback) or **`LNR_ERR_BUSY`** (call in flight), no status; nothing is changed. `lnr_set_log_cb` called from inside a user callback or while another call of the library is in flight is refused the same way, but has no handle for the code: the line goes to the log. The `LNR_ERR_BUSY` refusal of these three is not written to the log — it is the caller's signal to retry |
 | Background store errors on reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, plus stderr / log hook |
 | Background store errors on ack/lookup, `poll.poll` failure, dropped frame (oversized / decode error), or listener worker panic (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, plus stderr / log hook |
 

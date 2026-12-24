@@ -183,7 +183,23 @@ impl ClientRepr {
 
     /// Stop listener/sender threads and unregister from the store. Idempotent.
     /// Keeps [`Client::bound_listen_addr`]; clears [`Client::published_addr`].
+    ///
+    /// Inside a user callback (`receive` / status callback, log callback): refused — `false`,
+    /// `InvalidArg`, nothing changes. The stop joins the worker threads, and the calling
+    /// thread is one of them.
     pub fn stop(&self) -> bool {
+        if crate::status::in_user_callback() {
+            return set_fail(
+                self.client_id,
+                ErrorCode::InvalidArg,
+                "stop is not allowed inside a user callback",
+            );
+        }
+        self.stop_unchecked()
+    }
+
+    /// [`Self::stop`] without the user-callback check: for the drop, which stops anyway.
+    fn stop_unchecked(&self) -> bool {
         let (listener, sender) = {
             let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
             let state = &mut *guard;
@@ -457,7 +473,7 @@ fn unsubscribe_inner(
 
 impl Drop for ClientRepr {
     fn drop(&mut self) {
-        let _ = self.stop();
+        let _ = self.stop_unchecked();
         debug_assert_eq!(
             self.active_calls.load(Ordering::SeqCst),
             0,

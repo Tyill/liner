@@ -106,10 +106,25 @@ pub type LogCbackC = Option<extern "C" fn(message: *const i8, udata: *mut libc::
 pub type AddrCbackC =
     Option<extern "C" fn(addr: *const i8, unique_name: *const i8, udata: *mut libc::c_void)>;
 
+/// Set or clear the global log callback. Pass `NULL` to restore stderr.
+///
+/// Inside a user callback: `FALSE`, `LNR_ERR_INVALID_ARG` (logged), nothing changes. While
+/// any other call of this library is in flight on any thread: `FALSE`, `LNR_ERR_BUSY`
+/// (logged), nothing changes — retry after that call returns.
+///
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_set_log_cb(cb: LogCbackC, udata: *mut libc::c_void) -> bool {
     ffi_catch("lnr_set_log_cb", false, || {
+        // This call is counted too: more than one means another call is in flight.
+        if crate::status::in_user_callback() {
+            print_error!("lnr_set_log_cb is not allowed inside a user callback");
+            return false;
+        }
+        if calls_in_flight() > 1 {
+            print_error!("lnr_set_log_cb: another call of the library is still in flight; retry after it returns");
+            return false;
+        }
         set_log_cb(cb, UData(udata));
         true
     })

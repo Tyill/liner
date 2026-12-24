@@ -1,7 +1,8 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """Regression tests for ``cpp/liner_broker.h`` (test/cpp/wrapper_lifecycle.cpp, compiled here):
-1. A delete the library refuses inside a receive callback keeps the handle and callback state.
+1. A delete the library refuses inside a receive callback keeps the handle and callback state;
+   the stop is refused there as well, so the client keeps running on detached callbacks.
 2. setStatusCallback refused inside a receive callback keeps the current callback.
 3. Move-assignment over such a client keeps the old callback state as well.
 

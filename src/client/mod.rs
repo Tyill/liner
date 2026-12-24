@@ -117,6 +117,29 @@ impl ClientState {
     }
 }
 
+/// Guard of `ClientRepr::state`: the lock, and with it the deferral of the log lines raised
+/// on this thread. The fields drop in order, so the lock goes first and the lines are
+/// delivered after it: a log callback that answers an error with a call on this client
+/// (`client_fail!` logs under this guard) must not meet the lock held.
+struct StateGuard<'a> {
+    lock: std::sync::MutexGuard<'a, ClientState>,
+    _log: crate::log::Deferring,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = ClientState;
+
+    fn deref(&self) -> &ClientState {
+        &self.lock
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ClientState {
+        &mut self.lock
+    }
+}
+
 /// Heap-stable state. `Client` is a thin `Box` wrapper so moving the handle
 /// after `run` does not invalidate references held by background threads or FFI.
 /// All mutable fields live behind interior mutability (`Mutex`) so FFI and
@@ -167,6 +190,10 @@ impl Drop for StopFinishGuard<'_> {
 /// Public client handle. A thin owner of a heap-allocated `ClientRepr`, which keeps
 /// a stable address for background threads and FFI; moving this handle does not
 /// move that state.
+///
+/// Dropping the client inside its own callback (`receive` / status callback, log callback) is
+/// not supported: [`ClientRepr::stop`] is refused there, and the stop that frees the client
+/// would join the calling thread.
 pub struct Client {
     inner: Box<ClientRepr>,
 }
@@ -350,23 +377,26 @@ impl Client {
 }
 
 impl ClientRepr {
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ClientState> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock_state(&self) -> StateGuard<'_> {
+        StateGuard {
+            lock: self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            _log: crate::log::Deferring::enter(),
+        }
     }
 
     /// Wait until any in-flight `stop()` / `run()`-rollback finishes.
     /// Returns `(guard, true)` if the caller is one of the stopping worker threads
     /// (must not wait on `lifecycle_cvar` to avoid deadlocking with `join()`).
-    fn lock_state_wait_stopping(&self) -> (std::sync::MutexGuard<'_, ClientState>, bool) {
+    fn lock_state_wait_stopping(&self) -> (StateGuard<'_>, bool) {
         let mut guard = self.lock_state();
         let me = std::thread::current().id();
         while guard.stopping {
             if guard.worker_threads.contains(&me) {
                 return (guard, true);
             }
-            guard = self
+            guard.lock = self
                 .lifecycle_cvar
-                .wait(guard)
+                .wait(guard.lock)
                 .unwrap_or_else(|e| e.into_inner());
         }
         (guard, false)

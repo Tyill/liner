@@ -54,6 +54,16 @@ pub(super) fn get_live_client(ptr: *mut Client) -> Option<LiveClient<'static>> {
     Some(LiveClient(repr))
 }
 
+/// The state behind a live handle.
+///
+/// # Safety
+/// `ptr` must be a live handle — registered and not yet taken — and stay so while the
+/// returned reference is used.
+pub(super) unsafe fn client_repr<'a>(ptr: *const Client) -> &'a client::ClientRepr {
+    // SAFETY: the caller guarantees the pointee is alive; only a shared reference is formed.
+    unsafe { client::Client::repr(ptr) }
+}
+
 /// Outcome of [`take_live_client`].
 pub(super) enum TakeLive {
     /// The handle is unregistered and owned by the caller.
@@ -97,7 +107,31 @@ pub(super) fn panic_payload_str(payload: &(dyn std::any::Any + Send)) -> &str {
     }
 }
 
+/// Calls of this library in flight on all threads, one per [`ffi_catch`] / [`ffi_catch_client`].
+static CALLS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn calls_in_flight() -> usize {
+    CALLS_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Counts the current call in [`CALLS_IN_FLIGHT`] until dropped, on return and on unwind.
+struct CallInFlight;
+
+impl CallInFlight {
+    fn enter() -> Self {
+        CALLS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for CallInFlight {
+    fn drop(&mut self) {
+        CALLS_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub(super) fn ffi_catch<T, F: FnOnce() -> T>(op: &str, default: T, f: F) -> T {
+    let _call = CallInFlight::enter();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(payload) => {
@@ -114,6 +148,7 @@ pub(super) unsafe fn ffi_catch_client<T, F: FnOnce() -> T>(
     default: T,
     f: F,
 ) -> T {
+    let _call = CallInFlight::enter();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(payload) => {

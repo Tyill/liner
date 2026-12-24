@@ -2,11 +2,14 @@
 
 #include "../include/liner.h"
 
+#include <algorithm>
+#include <chrono>
 #include <string>
 #include <functional>
 #include <memory>
 #include <cstddef>
 #include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -49,9 +52,13 @@ public:
       }
       return *this;
   }
-  // Deletes the client. When the library refuses (inside a user callback, or while another
-  // call on the handle is in flight) the client is stopped right away; its handle and callback
-  // state stay alive until a later LinerBroker is destroyed or overwritten and retries.
+  // Deletes the client: waits up to 2 seconds while the library answers `LNR_ERR_BUSY` (another
+  // call on the handle is in flight). When the delete is still refused (from inside a user
+  // callback, or because that call outlasted the wait), the client is stopped and its callbacks
+  // are cleared at once — except from inside a callback, where the library refuses the stop as
+  // well and the client keeps running until the handle is released. Its handle and callback
+  // state stay alive until a later LinerBroker is destroyed or overwritten and retries; nothing
+  // is delivered to a destroyed object.
   ~LinerBroker(){
       releaseHandle(m_hClient, std::move(m_state));
   }
@@ -87,9 +94,14 @@ public:
       return true;
   }
 
+  /// Stop listener/sender; `clear*` and `run` are allowed again afterwards.
+  /// Not allowed from inside a user callback (also one of another client): the library answers
+  /// `LNR_ERR_INVALID_ARG`, the call returns `false` and the client keeps running. While another
+  /// call on the same handle is in flight the library answers `LNR_ERR_BUSY`: the call waits and
+  /// retries for up to 2 seconds, then returns `false` and keeps the client running.
   bool stop(){
       if (m_hClient){
-          return lnr_stop(m_hClient);
+          return stopRetryingBusy(m_hClient, std::chrono::steady_clock::now() + busyWait());
       }
       return false;
   }
@@ -248,10 +260,24 @@ public:
         if (!handle){
             return;
         }
-        if (lnr_delete_client(handle)){
+        const std::chrono::steady_clock::time_point deadline =
+            std::chrono::steady_clock::now() + busyWait();
+        if (deleteRetryingBusy(handle, deadline)){
             return;
         }
-        lnr_stop(handle);
+        // `LNR_ERR_INVALID_ARG`: called from inside a user callback, where the library refuses
+        // the stop as well — the client keeps running until the deferred delete.
+        if (lnr_last_error_code(handle) != LNR_ERR_INVALID_ARG){
+            // A wait of its own: the delete above may have used the whole of its own.
+            stopRetryingBusy(handle, std::chrono::steady_clock::now() + busyWait());
+        }
+        // Nothing may reach the callbacks of a destroyed object from here on.
+        if (lnr_is_running(handle) && state){
+            std::lock_guard<std::mutex> recvLock(state->recvMtx);
+            state->receiveCBack = nullptr;
+            std::lock_guard<std::mutex> statusLock(state->statusMtx);
+            state->statusCBack = nullptr;
+        }
         std::lock_guard<std::mutex> lock(deferredMutex());
         deferredDeletes().push_back(DeferredDelete{handle, std::move(state)});
     }
@@ -265,7 +291,8 @@ public:
         // Deleted without the lock held: `lnr_delete_client` may report to the user's log
         // callback, which is free to destroy other LinerBroker objects.
         for (std::size_t i = 0; i < pending.size();){
-            if (lnr_delete_client(pending[i].handle)){
+            if (deleteRetryingBusy(pending[i].handle,
+                                   std::chrono::steady_clock::now() + busyWait())){
                 pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(i));
             } else {
                 ++i;
@@ -282,6 +309,38 @@ public:
         lnr_hClient handle;
         std::unique_ptr<CallbackState> state;
     };
+    /// How long one call keeps retrying while the library answers `LNR_ERR_BUSY`.
+    static std::chrono::milliseconds busyWait(){
+        return std::chrono::milliseconds(2000);
+    }
+    /// Calls `fn(handle)`; while the library answers `LNR_ERR_BUSY` (another call on the handle
+    /// is in flight) sleeps and retries, not past `deadline`. `ERR_BUSY` is never raised inside
+    /// a user callback, so the wait holds no callback.
+    template <typename Fn>
+    static bool retryWhileBusy(lnr_hClient handle, Fn fn, std::chrono::steady_clock::time_point deadline){
+        std::chrono::milliseconds pause(1);
+        while (true) {
+            if (fn(handle)){
+                return true;
+            }
+            if (lnr_last_error_code(handle) != LNR_ERR_BUSY){
+                return false;
+            }
+            const std::chrono::steady_clock::duration remaining =
+                deadline - std::chrono::steady_clock::now();
+            if (remaining <= std::chrono::steady_clock::duration::zero()){
+                return false;
+            }
+            std::this_thread::sleep_for(pause < remaining ? pause : remaining);
+            pause = std::min(pause * 2, std::chrono::milliseconds(50));
+        }
+    }
+    static bool deleteRetryingBusy(lnr_hClient handle, std::chrono::steady_clock::time_point deadline){
+        return retryWhileBusy(handle, [](lnr_hClient h) { return lnr_delete_client(h); }, deadline);
+    }
+    static bool stopRetryingBusy(lnr_hClient handle, std::chrono::steady_clock::time_point deadline){
+        return retryWhileBusy(handle, [](lnr_hClient h) { return lnr_stop(h); }, deadline);
+    }
     // Never destroyed: a handle that is still refused at process exit keeps its callback state.
     static std::vector<DeferredDelete>& deferredDeletes(){
         static std::vector<DeferredDelete>* list = new std::vector<DeferredDelete>();

@@ -62,13 +62,22 @@ void onStatusNew(int, const std::string&, const std::string&, const std::string&
 
 void onRecvNoop(const std::string&, const std::string&, const std::string&) {}
 
+std::atomic<bool> g_blockEntered{false};
+std::atomic<bool> g_blockReleased{false};
+
+// Scene 4: keeps the listener thread inside its callback until the test lets it go.
+void onRecvBlock(const std::string&, const std::string&, const std::string&) {
+    g_blockEntered = true;
+    waitUntil([] { return g_blockReleased.load(); }, 30000);
+}
+
 void onRecvDestroy(const std::string&, const std::string&, const std::string&) {
     if (g_received.fetch_add(1) + 1 != 1) {
         return;
     }
     LinerBroker* doomed = g_doomed;
     g_doomed = nullptr;
-    delete doomed;  // lnr_delete_client is refused here
+    delete doomed;  // lnr_delete_client and lnr_stop are refused here: the client keeps running
     g_destroyed = true;
 }
 
@@ -117,7 +126,7 @@ int main(int argc, char** argv) {
         sleepMs(200);
         snd.sendTo("wrap_t1", "m2");
         sleepMs(500);
-        check(g_received.load() == 1, "1: the refused client is stopped, nothing is delivered after the destructor");
+        check(g_received.load() == 1, "1: nothing is delivered after the destructor");
         check(LinerBroker::deferredDeleteCount() == 1, "1: the refused handle and its callback state are kept");
         snd.stop();
         {
@@ -177,6 +186,36 @@ int main(int argc, char** argv) {
         check(LinerBroker::deferredDeleteCount() == 0, "3: the deferred delete completed outside the callback");
         delete g_target;
         g_target = nullptr;
+        snd.stop();
+    }
+
+    // 4) stop() while another call on the same handle is in flight. The receive callback of
+    //    the listener blocks, so the stop() that gets the library first waits in the join of
+    //    the listener thread; the second one is answered LNR_ERR_BUSY by the library until
+    //    then. The wrapper retries, so both return true. Without the retry the second stop()
+    //    returns false at once.
+    {
+        LinerBroker lis = LinerBroker::createSqlite("wrap_lis4", "wrap_t4", "127.0.0.1:0", db);
+        LinerBroker snd = LinerBroker::createSqlite("wrap_snd4", "wrap_t4_s", "127.0.0.1:0", db);
+        std::atomic<int> first{-1};   // 1: stopped, 0: refused, -1: the call has not returned
+        std::atomic<int> second{-1};
+        g_blockEntered = false;
+        g_blockReleased = false;
+        check(lis.run(&onRecvBlock), "4: listener started");
+        check(snd.run(&onRecvNoop), "4: sender started");
+        check(snd.sendTo("wrap_t4", "m"), "4: message sent");
+        check(waitUntil([] { return g_blockEntered.load(); }, 5000), "4: receive callback started");
+
+        std::thread stopFirst([&] { first = lis.stop() ? 1 : 0; });
+        std::thread stopSecond([&] { second = lis.stop() ? 1 : 0; });
+        sleepMs(300);
+        const bool bothWait = first.load() == -1 && second.load() == -1;
+        g_blockReleased = true;
+        stopFirst.join();
+        stopSecond.join();
+        check(bothWait, "4: the second stop() waited while another call was in flight");
+        check(first.load() == 1 && second.load() == 1 && !lis.isRunning(),
+              "4: both stop() calls succeeded once the call in flight returned");
         snd.stop();
     }
 

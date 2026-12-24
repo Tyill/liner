@@ -3847,12 +3847,14 @@ fn concurrent_stop_waits_for_active_receive_cb() {
 
 #[cfg(feature = "sqlite")]
 #[test]
-fn reentrant_stop_from_receive_cb_with_external_stop_no_deadlock() {
+fn stop_from_receive_cb_is_refused_inside_the_callback() {
     struct Ctx {
-        client: *const ClientRepr,
+        client: *const Client,
         entered: (Mutex<bool>, Condvar),
         go_stop: (Mutex<bool>, Condvar),
         cb_stop_ok: AtomicBool,
+        /// `is_running()` right after the refused stop inside the callback.
+        cb_running_after: AtomicBool,
     }
     unsafe impl Sync for Ctx {}
 
@@ -3883,6 +3885,8 @@ fn reentrant_stop_from_receive_cb_with_external_stop_no_deadlock() {
         let client = unsafe { &*ctx.client };
         let ok = client.stop();
         ctx.cb_stop_ok.store(ok, Ordering::SeqCst);
+        ctx.cb_running_after
+            .store(client.is_running(), Ordering::SeqCst);
     }
 
     let _run_lock = client_run_test_lock();
@@ -3900,10 +3904,11 @@ fn reentrant_stop_from_receive_cb_with_external_stop_no_deadlock() {
     let send = Client::new_sqlite(&format!("rstop_s_{pid}"), &topic_s, "127.0.0.1:0", db)
         .expect("send");
     let ctx = Box::new(Ctx {
-        client: std::ptr::from_ref(&*recv),
+        client: std::ptr::from_ref(&recv),
         entered: (Mutex::new(false), Condvar::new()),
         go_stop: (Mutex::new(false), Condvar::new()),
         cb_stop_ok: AtomicBool::new(false),
+        cb_running_after: AtomicBool::new(false),
     });
 
     assert!(recv.run(
@@ -3924,28 +3929,33 @@ fn reentrant_stop_from_receive_cb_with_external_stop_no_deadlock() {
         }
     }
 
-    let (ext_tx, ext_rx) = std::sync::mpsc::channel();
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            let ok = recv.stop();
-            let _ = ext_tx.send(ok);
-        });
-        std::thread::sleep(Duration::from_millis(40));
-        {
-            let (lock, cv) = &ctx.go_stop;
-            *lock.lock().unwrap() = true;
-            cv.notify_all();
-        }
-        let ext_ok = ext_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("external stop deadlocked with reentrant stop");
-        assert!(ext_ok);
-    });
-    assert!(ctx.cb_stop_ok.load(Ordering::SeqCst));
+    {
+        let (lock, cv) = &ctx.go_stop;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while recv.is_running() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        recv.is_running(),
+        "a stop refused inside receive_cb must leave the client running"
+    );
+    assert!(
+        !ctx.cb_stop_ok.load(Ordering::SeqCst),
+        "stop is refused inside a user callback"
+    );
+    assert!(
+        ctx.cb_running_after.load(Ordering::SeqCst),
+        "the client keeps running after the refused stop"
+    );
+    assert!(recv.stop(), "a stop from outside the callback works");
+    assert!(!recv.is_running());
 
     drop(send);
     drop(recv);
-    drop(ctx);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

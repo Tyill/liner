@@ -501,6 +501,14 @@ pub unsafe extern "C" fn lnr_list_peer_addrs(
 
 /// Stop the client (unregister + join threads). Idempotent.
 ///
+/// Inside a user callback (`lnr_receive_cb`, `lnr_status_cb`, log callback, or the callback
+/// of `lnr_list_addresses` / `lnr_pending_by_peer` / `lnr_list_peer_addrs`): `FALSE`, `LNR_ERR_INVALID_ARG`, nothing
+/// changes. Like `lnr_delete_client` and `lnr_set_status_cb`, `lnr_stop` is not allowed
+/// there: call it outside any callback.
+///
+/// While another call on the same handle is in flight: `FALSE`, `LNR_ERR_BUSY`, nothing
+/// changes — retry after that call returns.
+///
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_stop(client: *mut Client) -> bool {
@@ -508,6 +516,17 @@ pub unsafe extern "C" fn lnr_stop(client: *mut Client) -> bool {
         let Some(client) = get_live_client(client) else {
             return false;
         };
+        if crate::status::in_user_callback() {
+            client.set_ffi_invalid_arg("lnr_stop is not allowed inside a user callback");
+            return false;
+        }
+        // `client` is this call's own guard: more than one means another call is in flight.
+        if client.in_flight_calls() > 1 {
+            client.set_ffi_busy(
+                "lnr_stop: another call on this client is still in flight; retry after it returns",
+            );
+            return false;
+        }
         client.stop()
     })
 }

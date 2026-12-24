@@ -1,6 +1,8 @@
 //! Process-global error log sink (optional). Default remains stderr via `eprintln!`.
 
 use crate::UData;
+use std::ffi::CString;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub type LogCbackIntern =
@@ -32,24 +34,94 @@ thread_local! {
     static IN_LOG_CB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// `true` from entering the log callback until the last line queued meanwhile is delivered:
+/// the callback is process-global and never runs on two threads at once.
+static IN_LOG_CB_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Lines raised on other threads while the callback was running or the flag was held.
+/// Drained by the thread that holds the flag; no thread ever waits for another.
+static PENDING_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Takes the process-global "callback is running" flag, shared by all threads.
+/// `None` while another thread holds it: the caller queues its line instead.
+struct LogCbFlag;
+
+impl LogCbFlag {
+    fn enter() -> Option<Self> {
+        IN_LOG_CB_RUNNING
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for LogCbFlag {
+    fn drop(&mut self) {
+        IN_LOG_CB_RUNNING.store(false, Ordering::Release);
+    }
+}
+
 struct LogCbGuard;
 
 impl LogCbGuard {
-    fn try_enter() -> Option<Self> {
-        IN_LOG_CB.with(|flag| {
-            if flag.get() {
-                None
-            } else {
-                flag.set(true);
-                Some(Self)
-            }
-        })
+    fn enter() -> Self {
+        IN_LOG_CB.with(|flag| flag.set(true));
+        Self
     }
+}
+
+fn in_log_cb() -> bool {
+    IN_LOG_CB.with(|flag| flag.get())
 }
 
 impl Drop for LogCbGuard {
     fn drop(&mut self) {
         IN_LOG_CB.with(|flag| flag.set(false));
+    }
+}
+
+thread_local! {
+    static DEFERRAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DEFERRED_LINES: std::cell::RefCell<std::collections::VecDeque<String>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn deferral_depth() -> usize {
+    DEFERRAL_DEPTH.with(|depth| depth.get())
+}
+
+/// Defers the log lines raised on the current thread until dropped, and delivers them then,
+/// oldest first. For code that logs while holding a lock the log callback may need itself:
+/// a hook that answers an error with a call on the client must not meet the client's own
+/// `state` lock. The last guard of a thread delivers.
+pub struct Deferring;
+
+impl Deferring {
+    pub fn enter() -> Self {
+        DEFERRAL_DEPTH.with(|depth| depth.set(depth.get() + 1));
+        Self
+    }
+}
+
+impl Drop for Deferring {
+    fn drop(&mut self) {
+        let outermost = DEFERRAL_DEPTH.with(|depth| {
+            let remaining = depth.get().saturating_sub(1);
+            depth.set(remaining);
+            remaining == 0
+        });
+        if !outermost {
+            return;
+        }
+        // The queue leaves the thread storage before the first line goes to the hook: the hook
+        // may enter a nested `Deferring` (the client state lock), whose drop is then the
+        // outermost one and would deliver the rest of this queue from inside the hook, to
+        // stderr. One at a time: a line the hook itself raises goes through `emit_error_line`,
+        // which sees no deferral anymore.
+        let lines = DEFERRED_LINES.with(|lines| std::mem::take(&mut *lines.borrow_mut()));
+        for line in lines {
+            emit_error_line(&line);
+        }
     }
 }
 
@@ -61,30 +133,115 @@ pub fn set_log_cb(cb: Option<LogCbackIntern>, udata: UData) {
 }
 
 /// Emit an error line: hook if set, otherwise `eprintln!`.
+///
+/// The hook runs on the calling thread, unless another thread is inside it: then this thread
+/// queues the line and goes on, and that thread delivers it once its call returns. Lines
+/// raised on a thread that defers its logs ([`Deferring`]) wait for the end of that.
 pub fn emit_error_line(line: &str) {
-    let (cb, udata) = {
-        let sink = log_sink().lock().unwrap_or_else(|e| e.into_inner());
-        (sink.cb, sink.udata.0)
+    if deferral_depth() != 0 {
+        DEFERRED_LINES.with(|lines| lines.borrow_mut().push_back(line.to_owned()));
+        return;
+    }
+    if current_callback().is_none() {
+        eprintln!("{}", line);
+        return;
+    }
+    // Raised inside the hook on this thread. Delivered after the hook, the line would start a
+    // new call for every line the hook itself logs: so this one goes to stderr instead.
+    if in_log_cb() {
+        eprintln!("{}", line);
+        return;
+    }
+    // Another thread holds the flag: this thread neither calls the hook nor waits.
+    let Some(flag) = LogCbFlag::enter() else {
+        defer_line(line);
+        return;
     };
-    if let Some(cb) = cb {
-        if let Some(_guard) = LogCbGuard::try_enter() {
-            if let Ok(c) = std::ffi::CString::new(line) {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let _in_user_cb = crate::status::enter_user_callback();
-                    cb(c.as_ptr(), udata);
-                })) {
-                    Ok(()) => return,
-                    Err(payload) => {
-                        let detail = crate::status::panic_payload_message(payload.as_ref());
-                        eprintln!("liner: panic in log callback: {}", detail);
-                        eprintln!("{}", line);
-                        return;
-                    }
+    deliver_line(line);
+    drain_pending(flag);
+}
+
+/// The user's hook as registered at this moment.
+fn current_callback() -> Option<(LogCbackIntern, *mut libc::c_void)> {
+    let sink = log_sink().lock().unwrap_or_else(|e| e.into_inner());
+    sink.cb.map(|cb| (cb, sink.udata.0))
+}
+
+/// Calls the user's hook once, with the hook registered at this moment. A panic inside it is
+/// reported to stderr and does not reach the caller.
+fn deliver_line(line: &str) {
+    let Some((cb, udata)) = current_callback() else {
+        // The hook was cleared while the line waited: the default sink.
+        eprintln!("{}", line);
+        return;
+    };
+    let delivered = match CString::new(line) {
+        Ok(c) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _in_user_cb = crate::status::enter_user_callback();
+                let _in_log_cb = LogCbGuard::enter();
+                cb(c.as_ptr(), udata);
+            })) {
+                Ok(()) => true,
+                Err(payload) => {
+                    let detail = crate::status::panic_payload_message(payload.as_ref());
+                    eprintln!("liner: panic in log callback: {}", detail);
+                    false
                 }
             }
         }
+        Err(_) => false,
+    };
+    if !delivered {
+        eprintln!("{}", line);
     }
-    eprintln!("{}", line);
+}
+
+/// Another thread holds the flag: keep the line for the drain.
+fn defer_line(line: &str) {
+    pending_lines()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(line.to_owned());
+    // The holder may have released the flag between our attempt and the push. Take it over,
+    // otherwise this line would wait for the next emit on any thread.
+    if let Some(flag) = LogCbFlag::enter() {
+        drain_pending(flag);
+    }
+}
+
+/// Delivers what other threads queued while the flag was held. The thread keeps the flag, so
+/// a line raised meanwhile is queued again and picked up by the next iteration.
+fn drain_pending(flag: LogCbFlag) {
+    let mut flag = flag;
+    loop {
+        let batch = std::mem::take(&mut *pending_lines().lock().unwrap_or_else(|e| e.into_inner()));
+        if batch.is_empty() {
+            // Nothing queued. Release the flag, then look once more: a line pushed in between
+            // by a thread that saw the flag taken must not wait for the next emit.
+            drop(flag);
+            let is_empty = pending_lines()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if is_empty {
+                return;
+            }
+            let Some(again) = LogCbFlag::enter() else {
+                // Another thread took it over and drains.
+                return;
+            };
+            flag = again;
+            continue;
+        }
+        for line in batch {
+            deliver_line(&line);
+        }
+    }
+}
+
+fn pending_lines() -> &'static Mutex<Vec<String>> {
+    &PENDING_LINES
 }
 
 #[cfg(test)]
@@ -141,6 +298,300 @@ mod tests {
         emit_error_line("probe line");
         assert_eq!(inside.load(Ordering::SeqCst), 1, "log callback must run inside the user-callback flag");
         assert!(!crate::status::in_user_callback(), "flag must be cleared after the callback returns");
+    }
+
+    /// A burst of lines from several threads, then silence: every line reaches the hook,
+    /// including one queued while the holder was already draining.
+    #[test]
+    fn log_burst_then_quiet_leaves_no_line_queued() {
+        const THREADS: usize = 8;
+        const LINES: usize = 200;
+        const ROUNDS: usize = 500;
+
+        let _lock = test_log_hook_lock();
+        let _restore = RestoreLogCb;
+
+        let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        extern "C" fn count_hook(msg: *const i8, udata: *mut libc::c_void) {
+            let line = unsafe { std::ffi::CStr::from_ptr(msg) }
+                .to_bytes()
+                .get(..10)
+                .map_or(false, |prefix| prefix == b"own-burst-");
+            if line {
+                unsafe { &*(udata as *const AtomicUsize) }.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        set_log_cb(
+            Some(count_hook),
+            UData(std::sync::Arc::as_ptr(&counter) as *mut libc::c_void),
+        );
+
+        let total = THREADS * LINES;
+        let mut stuck: Vec<(usize, usize)> = Vec::new();
+        for round in 0..ROUNDS {
+            counter.store(0, Ordering::SeqCst);
+            std::thread::scope(|s| {
+                for t in 0..THREADS {
+                    s.spawn(move || {
+                        for i in 0..LINES {
+                            emit_error_line(&format!("own-burst-{round}-{t}-{i}"));
+                        }
+                    });
+                }
+            });
+            // No line is emitted here: a queued line is delivered by the drain alone.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+            while counter.load(Ordering::SeqCst) < total && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_micros(250));
+            }
+            let got = counter.load(Ordering::SeqCst);
+            if got < total {
+                stuck.push((round, got));
+                if stuck.len() == 5 {
+                    break;
+                }
+            }
+        }
+        assert!(
+            stuck.is_empty(),
+            "rounds (round, delivered of {total}) with lines left in the queue: {stuck:?}"
+        );
+    }
+
+    /// A line raised while the thread defers its logs reaches the hook after the deferral
+    /// ends, and in order.
+    #[test]
+    fn log_lines_raised_under_deferring_are_delivered_after_it() {
+        let _lock = test_log_hook_lock();
+        let _restore = RestoreLogCb;
+
+        let seen = Mutex::new(Vec::<String>::new());
+        extern "C" fn record_cb(msg: *const i8, udata: *mut libc::c_void) {
+            let line = unsafe { std::ffi::CStr::from_ptr(msg) }
+                .to_str()
+                .unwrap_or_default()
+                .to_owned();
+            if line.starts_with("own-deferred-") {
+                unsafe { &*(udata as *mut Mutex<Vec<String>> )}
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(line);
+            }
+        }
+        set_log_cb(
+            Some(record_cb),
+            UData(&seen as *const Mutex<Vec<String>> as *mut libc::c_void),
+        );
+
+        emit_error_line("own-deferred-before");
+        {
+            let _outer = Deferring::enter();
+            emit_error_line("own-deferred-1");
+            {
+                let _inner = Deferring::enter();
+                emit_error_line("own-deferred-2");
+            }
+            assert!(
+                seen.lock().unwrap_or_else(|e| e.into_inner()).len() == 1,
+                "nothing is delivered while the deferral is on"
+            );
+        }
+        emit_error_line("own-deferred-after");
+        let lines = seen.lock().unwrap_or_else(|e| e.into_inner());
+        let tail: Vec<&str> = lines
+            .iter()
+            .map(|l| l.rsplit('-').next().unwrap_or_default())
+            .collect();
+        assert_eq!(tail, ["before", "1", "2", "after"]);
+    }
+
+    /// The hook called for the first deferred line may itself defer its logs (the client state
+    /// lock does): that nested deferral must not take the remaining lines of the outer one.
+    #[test]
+    fn log_hook_called_for_a_deferred_line_does_not_take_the_remaining_lines() {
+        let _lock = test_log_hook_lock();
+        let _restore = RestoreLogCb;
+
+        let seen = Mutex::new(Vec::<String>::new());
+        extern "C" fn nested_deferring_cb(msg: *const i8, udata: *mut libc::c_void) {
+            let line = unsafe { std::ffi::CStr::from_ptr(msg) }
+                .to_str()
+                .unwrap_or_default()
+                .to_owned();
+            if !line.starts_with("own-nested-") {
+                return;
+            }
+            let nested = line == "own-nested-1";
+            unsafe { &*(udata as *mut Mutex<Vec<String>>) }
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(line);
+            if nested {
+                let _state_lock = Deferring::enter();
+                emit_error_line("raised by the hook under a lock");
+            }
+        }
+        set_log_cb(
+            Some(nested_deferring_cb),
+            UData(&seen as *const Mutex<Vec<String>> as *mut libc::c_void),
+        );
+
+        {
+            let _outer = Deferring::enter();
+            emit_error_line("own-nested-1");
+            emit_error_line("own-nested-2");
+        }
+        let lines = seen.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            lines.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["own-nested-1", "own-nested-2"],
+            "every deferred line must reach the hook after the nested deferral"
+        );
+    }
+
+    #[test]
+    fn log_lines_of_other_threads_wait_for_the_running_log_cb() {
+        use std::sync::Arc;
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        struct Gate {
+            entered: (Mutex<bool>, Condvar),
+            release: (Mutex<bool>, Condvar),
+            passed: AtomicBool,
+        }
+        struct Probe {
+            gate: Gate,
+            /// Thread of each delivered line, in delivery order.
+            calls: Mutex<Vec<(String, std::thread::ThreadId)>>,
+        }
+
+        /// The first line stays inside the hook until the test lets it go. Lines of other
+        /// tests arrive here too while the hook is installed: only the test's own are recorded.
+        extern "C" fn gating_cb(msg: *const i8, udata: *mut libc::c_void) {
+            let probe = unsafe { &*(udata as *const Probe) };
+            let line = unsafe { std::ffi::CStr::from_ptr(msg) }
+                .to_str()
+                .unwrap_or_default()
+                .to_owned();
+            if !line.starts_with("own-") {
+                return;
+            }
+            probe
+                .calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((line, std::thread::current().id()));
+            if !probe.gate.passed.swap(true, Ordering::SeqCst) {
+                let (lock, cv) = &probe.gate.entered;
+                *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
+                let (lock, cv) = &probe.gate.release;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while !*g {
+                    let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                    g = ng;
+                    if res.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        /// Raises a line on a new thread; the channel reports that the call returned.
+        fn emit_on_thread(_probe: &Arc<Probe>, line: &'static str) -> std::sync::mpsc::Receiver<()> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                emit_error_line(line);
+                let _ = tx.send(());
+            });
+            rx
+        }
+
+        let _lock = test_log_hook_lock();
+        let _restore = RestoreLogCb;
+
+        let probe = Arc::new(Probe {
+            gate: Gate {
+                entered: (Mutex::new(false), Condvar::new()),
+                release: (Mutex::new(false), Condvar::new()),
+                passed: AtomicBool::new(false),
+            },
+            calls: Mutex::new(Vec::new()),
+        });
+        set_log_cb(
+            Some(gating_cb),
+            UData(Arc::as_ptr(&probe) as *mut libc::c_void),
+        );
+        let wait = Duration::from_secs(5);
+
+        // The hook runs on another thread and stays inside its first call.
+        let holder_done = emit_on_thread(&probe, "own-first");
+        {
+            let (lock, cv) = &probe.gate.entered;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, wait).unwrap();
+                g = ng;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            assert!(*g, "the hook did not start");
+        }
+
+        // Lines raised on other threads meanwhile: their threads do not wait for the hook.
+        let queued: Vec<_> = ["own-1", "own-2", "own-3"]
+            .iter()
+            .map(|line| emit_on_thread(&probe, line))
+            .collect();
+        for done in &queued {
+            done.recv_timeout(wait)
+                .expect("a thread raising a line must not wait for the running hook");
+        }
+        {
+            let calls = probe.calls.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(
+                calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+                ["own-first"],
+                "lines of other threads wait until the hook returns"
+            );
+        }
+
+        {
+            let (lock, cv) = &probe.gate.release;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        holder_done
+            .recv_timeout(wait)
+            .expect("the hook must return once released");
+        {
+            let calls = probe.calls.lock().unwrap_or_else(|e| e.into_inner());
+            let holder = calls[0].1;
+            assert_eq!(calls.len(), 4, "every queued line is delivered, once");
+            assert!(
+                calls.iter().all(|c| c.1 == holder),
+                "the thread that ran the hook delivers what was queued meanwhile"
+            );
+            let mut late: Vec<_> = calls[1..].iter().map(|c| c.0.as_str()).collect();
+            late.sort_unstable();
+            assert_eq!(late, ["own-1", "own-2", "own-3"]);
+        }
+
+        // The flag is released: the hook runs again on the thread that raises the line.
+        emit_on_thread(&probe, "own-late")
+            .recv_timeout(wait)
+            .expect("a line raised after the hook returned is delivered right away");
+        {
+            let calls = probe.calls.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(calls.len(), 5);
+            assert_eq!(calls[4].0, "own-late");
+            assert_ne!(
+                calls[4].1, calls[0].1,
+                "the flag must be released after the drain"
+            );
+        }
     }
 
     #[test]

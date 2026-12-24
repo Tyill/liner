@@ -158,15 +158,15 @@ impl Liner {
     }
 
     pub fn list_addresses(&mut self, topic: &str) -> Option<Vec<(String, String)>> {
-        unsafe { (*self.hclient).list_addresses(topic) }
+        unsafe { client_repr(self.hclient).list_addresses(topic) }
     }
 
     pub fn pending_count(&mut self) -> Option<u64> {
-        unsafe { (*self.hclient).pending_count() }
+        unsafe { client_repr(self.hclient).pending_count() }
     }
 
     pub fn pending_by_peer(&mut self) -> Option<Vec<(String, String, String, u64)>> {
-        unsafe { (*self.hclient).pending_by_peer() }
+        unsafe { client_repr(self.hclient).pending_by_peer() }
     }
 
     /// Address published to the store instead of the bind string. `None` clears.
@@ -203,9 +203,18 @@ impl Liner {
     /// Peer addresses saved by [`Liner::add_peer_addr`] for this client's `unique_name`
     /// in any process. `None` when the store fails.
     pub fn list_peer_addrs(&mut self) -> Option<Vec<String>> {
-        unsafe { (*self.hclient).list_peer_addrs() }
+        unsafe { client_repr(self.hclient).list_peer_addrs() }
     }
 
+    /// Stops the client.
+    ///
+    /// Inside a user callback (`receive` / status callback, log callback) returns `false`
+    /// with `LNR_ERR_INVALID_ARG` and changes nothing: like `lnr_delete_client` and
+    /// `lnr_set_status_cb`, the stop is not allowed there — call it outside any callback.
+    ///
+    /// While another call on the handle is in flight returns `false` with `LNR_ERR_BUSY` and
+    /// changes nothing: [`Liner::stop`] takes `&mut self`, so this needs a call made through
+    /// the C API on the same handle.
     pub fn stop(&mut self) -> bool {
         unsafe { lnr_stop(self.hclient) }
     }
@@ -290,16 +299,16 @@ impl Liner {
     /// After a successful [`Liner::run`], the resolved bind address (e.g. when `localhost` used port `0`).
     /// Kept after [`Liner::stop`].
     pub fn bound_listen_addr(&self) -> Option<String> {
-        unsafe { (*self.hclient).bound_listen_addr() }
+        unsafe { client_repr(self.hclient).bound_listen_addr() }
     }
 
     /// Catalog address while registered; `None` after stop.
     pub fn published_addr(&self) -> Option<String> {
-        unsafe { (*self.hclient).published_addr() }
+        unsafe { client_repr(self.hclient).published_addr() }
     }
 
     pub fn advertise_addr(&self) -> Option<String> {
-        unsafe { (*self.hclient).advertise_addr() }
+        unsafe { client_repr(self.hclient).advertise_addr() }
     }
 }
 
@@ -309,7 +318,7 @@ impl Drop for Liner {
     /// alive until the callback returns (e.g. `stop` it and drop it elsewhere).
     ///
     /// On a refusal the client stays alive with trampolines pointing at `self.callbacks`, so
-    /// the client is stopped and the callbacks are leaked rather than freed under it.
+    /// the callbacks are leaked rather than freed under it.
     fn drop(&mut self) {
         unsafe {
             if lnr_delete_client(self.hclient) {

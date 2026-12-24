@@ -49,17 +49,30 @@ extern "C" fn log_hook_sets_flag(msg: *const i8, udata: *mut libc::c_void) {
     }
 }
 
+/// `lnr_set_log_cb` is refused while any call of the library is in flight on any thread, and
+/// the tests of the parallel suite make such calls: waits for a quiet moment, then installs.
+unsafe fn set_log_cb_when_quiet(cb: super::callbacks::LogCbackC, udata: *mut libc::c_void) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if super::handles::calls_in_flight() == 0 && lnr_set_log_cb(cb, udata) {
+            return true;
+        }
+        assert!(std::time::Instant::now() < deadline, "lnr_set_log_cb was not accepted in time");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn log_hook_receives_print_error_from_null_client() {
     let _lock = crate::log::test_log_hook_lock();
     let seen = AtomicBool::new(false);
     unsafe {
-        assert!(lnr_set_log_cb(
+        assert!(set_log_cb_when_quiet(
             Some(log_hook_sets_flag),
             &seen as *const AtomicBool as *mut libc::c_void,
         ));
         assert!(!lnr_delete_client(ptr::null_mut()));
-        assert!(lnr_set_log_cb(None, ptr::null_mut()));
+        assert!(set_log_cb_when_quiet(None, ptr::null_mut()));
     }
     assert!(seen.load(Ordering::SeqCst));
 }
@@ -450,11 +463,449 @@ fn ffi_delete_client_and_set_status_cb_are_refused_while_a_call_is_in_flight() {
     }
 }
 
+/// `lnr_stop` inside a user callback (the enumeration callback of `lnr_list_addresses`, the
+/// log hook raised inside one, `receive_cb`) is refused with `LNR_ERR_INVALID_ARG` and
+/// changes nothing: the client keeps running until it is stopped after the callback has
+/// returned. `lnr_set_log_cb` is refused there too, and while any call of the library is in
+/// flight on another thread. While another call on the handle is in flight, a stop from
+/// outside a callback is refused with `LNR_ERR_BUSY` and changes nothing.
+#[cfg(feature = "sqlite")]
+#[test]
+fn ffi_stop_inside_callbacks_is_refused_and_is_busy_while_a_call_is_in_flight() {
+    use crate::error::ErrorCode;
+    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// Records what `lnr_stop` and `lnr_set_log_cb` returned when made from inside a
+    /// callback. No assertions inside callbacks: a panic in an `extern "C"` function aborts
+    /// the process.
+    struct Probe {
+        handle: usize,
+        stop_res: AtomicI32,
+        last_err: AtomicI32,
+        running_after: AtomicI32,
+        log_cb_res: AtomicI32,
+        calls: AtomicUsize,
+    }
+
+    impl Probe {
+        fn new(handle: *mut Client) -> Self {
+            Self {
+                handle: handle as usize,
+                stop_res: AtomicI32::new(-1),
+                last_err: AtomicI32::new(-1),
+                running_after: AtomicI32::new(-1),
+                log_cb_res: AtomicI32::new(-1),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        /// `lnr_stop` and `lnr_set_log_cb` from inside a user callback.
+        unsafe fn run(&self) {
+            self.calls.fetch_add(1, SeqCst);
+            let handle = self.handle as *mut Client;
+            self.stop_res.store(lnr_stop(handle) as i32, SeqCst);
+            self.last_err.store(lnr_last_error_code(handle), SeqCst);
+            self.running_after.store(lnr_is_running(handle) as i32, SeqCst);
+            self.log_cb_res
+                .store(lnr_set_log_cb(None, std::ptr::null_mut()) as i32, SeqCst);
+        }
+
+        fn assert_refused(&self) {
+            assert!(self.calls.load(SeqCst) >= 1, "callback did not run");
+            assert_eq!(self.stop_res.load(SeqCst), 0, "lnr_stop must be refused inside a callback");
+            assert_eq!(self.last_err.load(SeqCst), ErrorCode::InvalidArg as i32);
+            assert_eq!(
+                self.running_after.load(SeqCst),
+                1,
+                "a refused stop must leave the client running"
+            );
+            assert_eq!(
+                self.log_cb_res.load(SeqCst),
+                0,
+                "lnr_set_log_cb must be refused inside a callback"
+            );
+        }
+    }
+
+    /// Enumeration callback that raises a log line: the hook runs nested inside it.
+    extern "C" fn raising_list_cb(_: *const i8, _: *const i8, _: *mut libc::c_void) {
+        crate::log::emit_error_line("probe: a log line raised inside an enumeration callback");
+    }
+
+    /// The log hook. It is process-global: lines of other tests arrive here too while it is
+    /// installed, so only the line raised by this test inside a user callback counts.
+    extern "C" fn probe_log(msg: *const i8, ud: *mut libc::c_void) {
+        let own = unsafe { std::ffi::CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .contains("probe: a log line raised inside an enumeration callback");
+        if own && crate::status::in_user_callback() {
+            unsafe { (&*(ud as *const Probe)).run() };
+        }
+    }
+
+    extern "C" fn probe_recv(
+        _: *const i8,
+        _: *const i8,
+        _: *const u8,
+        _: usize,
+        ud: *mut libc::c_void,
+    ) {
+        unsafe { (&*(ud as *const Probe)).run() };
+    }
+
+    extern "C" fn noop_recv(
+        _: *const i8,
+        _: *const i8,
+        _: *const u8,
+        _: usize,
+        _: *mut libc::c_void,
+    ) {
+    }
+
+    /// Keeps one `lnr_list_addresses` call in flight until the test releases it.
+    struct Held {
+        entered: (Mutex<bool>, Condvar),
+        release: (Mutex<bool>, Condvar),
+    }
+
+    extern "C" fn holding_list_cb(_: *const i8, _: *const i8, ud: *mut libc::c_void) {
+        let held = unsafe { &*(ud as *const Held) };
+        {
+            let (lock, cv) = &held.entered;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        let (lock, cv) = &held.release;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*g {
+            let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+            g = ng;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    /// Puts the process-global hook back even when the test fails.
+    struct ClearLogCb;
+
+    impl Drop for ClearLogCb {
+        fn drop(&mut self) {
+            unsafe { set_log_cb_when_quiet(None, std::ptr::null_mut()) };
+        }
+    }
+
+    /// Waits for the library to answer a call that it refuses `LNR_ERR_BUSY` while a callback
+    /// has not returned.
+    fn settles(mut try_call: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if try_call() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    let db_path = std::env::temp_dir().join(format!(
+        "liner_ffi_stop_cb_{}_{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+    let host_c = CString::new("127.0.0.1:0").unwrap();
+
+    // A) Enumeration callback of lnr_list_addresses, with the log hook raised inside it.
+    unsafe {
+        let n1 = CString::new("cb_stop_list").unwrap();
+        let t1 = CString::new("cb_stop_list_t").unwrap();
+        let c1 = lnr_new_client_sqlite(n1.as_ptr(), t1.as_ptr(), host_c.as_ptr(), db_c.as_ptr());
+        assert_ne!(c1, std::ptr::null_mut(), "client must be created");
+        assert!(lnr_run(c1, Some(noop_recv), std::ptr::null_mut()));
+
+        let probe = Probe::new(c1);
+        let ud = (&probe as *const Probe) as *mut libc::c_void;
+        // The hook is process-global: under the test lock, and for one call only.
+        let _hook_lock = crate::log::test_log_hook_lock();
+        let clear = ClearLogCb;
+        assert!(set_log_cb_when_quiet(Some(probe_log), ud));
+        assert!(lnr_list_addresses(
+            c1,
+            t1.as_ptr(),
+            Some(raising_list_cb),
+            std::ptr::null_mut()
+        ));
+        // A thread of another test may be inside the process-global hook: then this line is
+        // delivered by it once that call returns.
+        assert!(
+            settles(|| probe.calls.load(SeqCst) > 0),
+            "the log hook was not called for the line raised inside the callback"
+        );
+        drop(clear);
+        drop(_hook_lock);
+        probe.assert_refused();
+        assert!(lnr_is_running(c1), "the client keeps running");
+        assert!(lnr_stop(c1), "outside a callback stop works");
+        assert!(!lnr_is_running(c1));
+        assert!(lnr_delete_client(c1), "outside a callback delete works");
+    }
+
+    // B) receive_cb on the listener's receive thread.
+    let nl = CString::new("cb_stop_lis").unwrap();
+    let tl = CString::new("cb_stop_rx_t").unwrap();
+    let lis = unsafe {
+        let lis = lnr_new_client_sqlite(nl.as_ptr(), tl.as_ptr(), host_c.as_ptr(), db_c.as_ptr());
+        assert_ne!(lis, std::ptr::null_mut(), "client must be created");
+        lis
+    };
+    let probe = Probe::new(lis);
+    let ud = (&probe as *const Probe) as *mut libc::c_void;
+    assert!(unsafe { lnr_run(lis, Some(probe_recv), ud) });
+
+    let mut snd = Liner::new_sqlite(
+        "cb_stop_snd",
+        "cb_stop_snd_t",
+        "127.0.0.1:0",
+        db_path.to_str().unwrap(),
+    );
+    assert!(snd.run(Box::new(|_: &str, _: &str, _: &[u8]| {})));
+    assert!(snd.send_to("cb_stop_rx_t", b"probe", false));
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while probe.calls.load(SeqCst) == 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        settles(|| probe.running_after.load(SeqCst) >= 0),
+        "receive_cb did not return in time"
+    );
+    probe.assert_refused();
+    assert!(unsafe { lnr_is_running(lis) }, "the client keeps running");
+    assert!(
+        settles(|| unsafe { lnr_stop(lis) }),
+        "outside a callback stop works"
+    );
+    assert!(!unsafe { lnr_is_running(lis) });
+    assert!(
+        settles(|| unsafe { lnr_delete_client(lis) }),
+        "outside a callback delete works"
+    );
+    drop(snd);
+
+    // C) Another call is in flight on another thread.
+    let (c3, t3) = unsafe {
+        let n3 = CString::new("cb_stop_held").unwrap();
+        let t3 = CString::new("cb_stop_held_t").unwrap();
+        let c3 = lnr_new_client_sqlite(n3.as_ptr(), t3.as_ptr(), host_c.as_ptr(), db_c.as_ptr());
+        assert_ne!(c3, std::ptr::null_mut(), "client must be created");
+        assert!(lnr_run(c3, Some(noop_recv), std::ptr::null_mut()));
+        (c3, t3)
+    };
+    let held = Held {
+        entered: (Mutex::new(false), Condvar::new()),
+        release: (Mutex::new(false), Condvar::new()),
+    };
+    let c3_addr = c3 as usize;
+    let refused = std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            unsafe {
+                lnr_list_addresses(
+                    c3_addr as *mut Client,
+                    t3.as_ptr(),
+                    Some(holding_list_cb),
+                    (&held as *const Held) as *mut libc::c_void,
+                )
+            }
+        });
+        {
+            let (lock, cv) = &held.entered;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(5)).unwrap();
+                g = ng;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            assert!(*g, "lnr_list_addresses did not reach its callback");
+        }
+        let stop_res = unsafe { lnr_stop(c3) } as i32;
+        let last_err = unsafe { lnr_last_error_code(c3) };
+        let running = unsafe { lnr_is_running(c3) };
+        let log_cb_res = unsafe { lnr_set_log_cb(None, std::ptr::null_mut()) } as i32;
+        {
+            let (lock, cv) = &held.release;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        (stop_res, last_err, running, log_cb_res, worker.join().is_ok())
+    });
+    assert_eq!(
+        refused.0, 0,
+        "lnr_stop must be refused while another call is in flight"
+    );
+    assert_eq!(refused.1, ErrorCode::Busy as i32);
+    assert!(refused.2, "a refused stop must leave the client running");
+    assert_eq!(
+        refused.3, 0,
+        "lnr_set_log_cb must be refused while a call of the library is in flight"
+    );
+    assert!(refused.4, "lnr_list_addresses must return");
+    assert!(
+        unsafe { lnr_stop(c3) },
+        "after that call returned, stop works"
+    );
+    assert!(!unsafe { lnr_is_running(c3) });
+    assert!(unsafe { lnr_delete_client(c3) });
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
+/// A log line raised by a failed call while the client state is locked (`client_fail!`) is
+/// delivered after the lock is released: the log hook can call back into the same client.
+/// From inside the hook a stop is refused like from any other user callback.
+#[cfg(feature = "sqlite")]
+#[test]
+fn log_hook_raised_under_the_client_state_lock_can_call_back_into_the_client() {
+    use crate::error::ErrorCode;
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// What the hook did while it was armed. No assertions inside it: a panic in an
+    /// `extern "C"` function aborts the process.
+    struct Probe {
+        liner: *mut Liner,
+        armed: AtomicBool,
+        lines: Mutex<Vec<String>>,
+        done: AtomicBool,
+        stop: AtomicI32,
+        running_after: AtomicI32,
+        err_after: AtomicI32,
+    }
+    unsafe impl Sync for Probe {}
+
+    extern "C" fn probe_log(msg: *const i8, ud: *mut libc::c_void) {
+        let probe = unsafe { &*(ud as *const Probe) };
+        if !probe.armed.load(SeqCst) {
+            return;
+        }
+        let line = unsafe { std::ffi::CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned();
+        // The hook is process-global: lines of other tests arrive here too while it is armed.
+        if !line.contains("you can't add_peer_addr") {
+            return;
+        }
+        probe.lines.lock().unwrap_or_else(|e| e.into_inner()).push(line);
+        unsafe {
+            let liner = &mut *probe.liner;
+            // Each of them takes the client state lock.
+            let _ = liner.pending_count();
+            let _ = liner.bound_listen_addr();
+            let _ = liner.send_to("t_x", b"x", false);
+            probe.stop.store(liner.stop() as i32, SeqCst);
+            let handle = liner.hclient;
+            probe.err_after.store(lnr_last_error_code(handle), SeqCst);
+            probe.running_after.store(lnr_is_running(handle) as i32, SeqCst);
+        }
+        probe.done.store(true, SeqCst);
+    }
+
+    /// Puts the process-global hook back even when the test fails.
+    struct ClearLogCb;
+
+    impl Drop for ClearLogCb {
+        fn drop(&mut self) {
+            unsafe { set_log_cb_when_quiet(None, std::ptr::null_mut()) };
+        }
+    }
+
+    let db_path = std::env::temp_dir().join(format!(
+        "liner_logcb_getter_{}_{}.db",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut liner = Liner::new_sqlite("logcb_getter", "t_x", "127.0.0.1:0", db_path.to_str().unwrap());
+    assert!(liner.run(Box::new(|_: &str, _: &str, _: &[u8]| {})));
+    let handle = liner.hclient;
+
+    let probe = Probe {
+        liner: (&mut liner as *mut Liner),
+        armed: AtomicBool::new(false),
+        lines: Mutex::new(Vec::new()),
+        done: AtomicBool::new(false),
+        stop: AtomicI32::new(-1),
+        running_after: AtomicI32::new(-1),
+        err_after: AtomicI32::new(-1),
+    };
+    let ud = (&probe as *const Probe) as *mut libc::c_void;
+    // The hook is process-global: under the test lock.
+    let _hook_lock = crate::log::test_log_hook_lock();
+    let clear = ClearLogCb;
+    assert!(unsafe { set_log_cb_when_quiet(Some(probe_log), ud) });
+
+    // The failing call runs on a thread of its own: a deadlock in the hook fails the wait
+    // below instead of hanging the test.
+    probe.armed.store(true, SeqCst);
+    let liner_addr = &mut liner as *mut Liner as usize;
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    std::thread::spawn(move || {
+        // SAFETY: the wrapper outlives this thread; the test thread only reads its handle.
+        let ok = unsafe { (&mut *(liner_addr as *mut Liner)).add_peer_addr("") };
+        let _ = tx.send(ok);
+    });
+    let ok = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the call must return: its log line is not delivered under the client state lock");
+    probe.armed.store(false, SeqCst);
+    assert!(!ok, "an empty peer address is rejected");
+    // A thread of another test may be inside the process-global hook: then this line is
+    // delivered by it once that call returns.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !probe.done.load(SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(clear);
+    drop(_hook_lock);
+
+    assert!(
+        probe.done.load(SeqCst),
+        "the hook was called for the line of the failed call and returned"
+    );
+    assert!(
+        !probe.lines.lock().unwrap_or_else(|e| e.into_inner()).is_empty(),
+        "the failed call raises a log line"
+    );
+    assert_eq!(probe.stop.load(SeqCst), 0, "stop is refused inside the log hook");
+    assert_eq!(probe.err_after.load(SeqCst), ErrorCode::InvalidArg as i32);
+    assert_eq!(
+        probe.running_after.load(SeqCst),
+        1,
+        "a refused stop must leave the client running"
+    );
+    assert!(unsafe { lnr_is_running(handle) }, "the client keeps running");
+    drop(liner);
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
 fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
     use crate::error::ErrorCode;
-    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::SeqCst};
     use std::time::{Duration, Instant};
 
     /// Records what the two forbidden calls returned when made from inside a callback.
@@ -465,16 +916,36 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         set_cb_res: AtomicI32,
         last_err: AtomicI32,
         calls: AtomicUsize,
+        /// Whether `lnr_set_log_cb` is tried from the callback too: only where no call of the
+        /// library is in flight there, i.e. a receive or status callback on a library thread.
+        probe_log_cb: bool,
+        log_cb_res: AtomicI32,
+        /// The attempt saw no other call of the library in flight right before and after it:
+        /// then only the callback can be the reason of a refusal.
+        log_cb_quiet: AtomicBool,
+        /// Attempts made, and the other calls in flight right before and after the last one.
+        log_cb_attempts: AtomicUsize,
+        log_cb_others_before: AtomicUsize,
+        log_cb_others_after: AtomicUsize,
+        /// The callback has returned from `run`: its refusals are all recorded by then.
+        done: AtomicBool,
     }
 
     impl Probe {
-        fn new(handle: *mut Client) -> Self {
+        fn new(handle: *mut Client, probe_log_cb: bool) -> Self {
             Self {
                 handle,
                 delete_res: AtomicI32::new(-1),
                 set_cb_res: AtomicI32::new(-1),
                 last_err: AtomicI32::new(0),
                 calls: AtomicUsize::new(0),
+                probe_log_cb,
+                log_cb_res: AtomicI32::new(-1),
+                log_cb_quiet: AtomicBool::new(false),
+                log_cb_attempts: AtomicUsize::new(0),
+                log_cb_others_before: AtomicUsize::new(0),
+                log_cb_others_after: AtomicUsize::new(0),
+                done: AtomicBool::new(false),
             }
         }
 
@@ -487,6 +958,44 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
                 .store(lnr_last_error_code(self.handle), SeqCst);
             self.set_cb_res
                 .store(lnr_set_status_cb(self.handle, None, std::ptr::null_mut()) as i32, SeqCst);
+            if self.probe_log_cb {
+                self.try_log_cb();
+            }
+            self.done.store(true, SeqCst);
+        }
+
+        /// `lnr_set_log_cb` has no handle: a refusal is told by `FALSE` alone, and the library
+        /// refuses for as long as any other call of the library is in flight — which the tests
+        /// running in parallel make happen. So it is tried again until no other call was in
+        /// flight right before and after the attempt.
+        unsafe fn try_log_cb(&self) {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let others_before = super::handles::calls_in_flight();
+                let res = lnr_set_log_cb(None, std::ptr::null_mut()) as i32;
+                let others_after = super::handles::calls_in_flight();
+                self.log_cb_res.store(res, SeqCst);
+                self.log_cb_others_before.store(others_before, SeqCst);
+                self.log_cb_others_after.store(others_after, SeqCst);
+                self.log_cb_attempts.fetch_add(1, SeqCst);
+                let quiet = others_before == 0 && others_after == 0;
+                self.log_cb_quiet.store(quiet, SeqCst);
+                if res != 0 || quiet || Instant::now() >= deadline {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        /// Waits for the callback to return from `run`: a callback on a library thread is
+        /// raised while a call of the test thread is still in flight, and `run` may wait for
+        /// the library to get quiet.
+        fn wait_done(&self) {
+            let deadline = Instant::now() + Duration::from_secs(3) + Duration::from_secs(3);
+            while !self.done.load(SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(self.done.load(SeqCst), "the callback did not return in time");
         }
 
         fn assert_refused(&self) {
@@ -495,6 +1004,34 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
             assert_eq!(self.set_cb_res.load(SeqCst), 0, "lnr_set_status_cb must be refused");
             assert_eq!(self.last_err.load(SeqCst), ErrorCode::InvalidArg as i32);
         }
+
+        fn assert_log_cb_refused(&self) {
+            assert!(
+                self.log_cb_quiet.load(SeqCst),
+                "no attempt saw the library without another call in flight: \
+                 attempts {}, others before/after the last one: {}/{}, lnr_set_log_cb returned {}",
+                self.log_cb_attempts.load(SeqCst),
+                self.log_cb_others_before.load(SeqCst),
+                self.log_cb_others_after.load(SeqCst),
+                self.log_cb_res.load(SeqCst)
+            );
+            assert_eq!(
+                self.log_cb_res.load(SeqCst),
+                0,
+                "lnr_set_log_cb must be refused inside a callback"
+            );
+        }
+    }
+
+    extern "C" fn probe_pending(
+        _: *const i8,
+        _: *const i8,
+        _: *const i8,
+        _: i64,
+        ud: *mut libc::c_void,
+    ) {
+        let probe = unsafe { &*(ud as *const Probe) };
+        unsafe { probe.run() };
     }
 
     extern "C" fn noop_recv(
@@ -562,7 +1099,7 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         assert!(!c1.is_null());
         assert!(lnr_run(c1, Some(noop_recv), std::ptr::null_mut()));
 
-        let probe = Probe::new(c1);
+        let probe = Probe::new(c1, false);
         let ud = (&probe as *const Probe) as *mut libc::c_void;
         assert!(lnr_list_addresses(c1, t1.as_ptr(), Some(probe_list), ud));
         probe.assert_refused();
@@ -590,7 +1127,7 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         );
         assert!(!lis.is_null() && !snd.is_null());
 
-        let probe = Probe::new(lis);
+        let probe = Probe::new(lis, true);
         let ud = (&probe as *const Probe) as *mut libc::c_void;
         assert!(lnr_run(lis, Some(probe_recv), ud));
         assert!(lnr_run(snd, Some(noop_recv), std::ptr::null_mut()));
@@ -604,6 +1141,10 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
             false
         ));
         wait_calls(&probe);
+        // No call of the library is in flight on the receive thread: the refusal of
+        // `lnr_set_log_cb` there is the ban, not the in-flight check.
+        probe.wait_done();
+        probe.assert_log_cb_refused();
         assert!(lnr_is_running(lis), "refused delete must leave the client running");
         assert!(lnr_delete_client(lis));
         assert!(lnr_delete_client(snd));
@@ -629,7 +1170,7 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         );
         assert!(!lis.is_null() && !snd.is_null());
 
-        let probe = Probe::new(snd);
+        let probe = Probe::new(snd, true);
         let ud = (&probe as *const Probe) as *mut libc::c_void;
         assert!(lnr_set_status_cb(snd, Some(probe_status), ud));
         assert!(lnr_run(lis, Some(noop_recv), std::ptr::null_mut()));
@@ -645,6 +1186,9 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         ));
         assert!(lnr_stop(lis));
         wait_calls(&probe);
+        // No call of the library is in flight on the sender's background thread either.
+        probe.wait_done();
+        probe.assert_log_cb_refused();
         assert!(lnr_is_running(snd), "refused delete must leave the client running");
         assert!(lnr_delete_client(snd));
         assert!(lnr_delete_client(lis));
@@ -656,7 +1200,7 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         struct Unhook;
         impl Drop for Unhook {
             fn drop(&mut self) {
-                unsafe { lnr_set_log_cb(None, std::ptr::null_mut()) };
+                unsafe { set_log_cb_when_quiet(None, std::ptr::null_mut()) };
             }
         }
         extern "C" fn probe_log(msg: *const i8, ud: *mut libc::c_void) {
@@ -681,9 +1225,9 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
             );
             assert!(!c.is_null());
             assert!(lnr_run(c, Some(noop_recv), std::ptr::null_mut()));
-            let probe = Probe::new(c);
+            let probe = Probe::new(c, false);
             let ud = (&probe as *const Probe) as *mut libc::c_void;
-            assert!(lnr_set_log_cb(Some(probe_log), ud));
+            assert!(set_log_cb_when_quiet(Some(probe_log), ud));
             crate::log::emit_error_line("log-probe");
             probe.assert_refused();
             assert!(lnr_is_running(c), "refused delete must leave the client running");
@@ -691,18 +1235,79 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         }
     }
 
+    // E) Enumeration callback of lnr_list_peer_addrs.
+    unsafe {
+        let n = CString::new("refuse_peers").unwrap();
+        let t = CString::new("refuse_peers_t").unwrap();
+        let addr = CString::new("127.0.0.1:1").unwrap();
+        let c = lnr_new_client_sqlite(n.as_ptr(), t.as_ptr(), host_c.as_ptr(), db_c.as_ptr());
+        assert!(!c.is_null());
+        assert!(lnr_add_peer_addr(c, addr.as_ptr()), "a peer address is saved before run");
+        assert!(lnr_run(c, Some(noop_recv), std::ptr::null_mut()));
+
+        let probe = Probe::new(c, false);
+        let ud = (&probe as *const Probe) as *mut libc::c_void;
+        assert!(lnr_list_peer_addrs(c, Some(probe_list), ud));
+        probe.assert_refused();
+        assert!(lnr_is_running(c), "refused delete must leave the client running");
+        assert!(lnr_delete_client(c), "outside a callback delete works");
+    }
+
+    // F) Enumeration callback of lnr_pending_by_peer: the stopped sender has an offline queue.
+    unsafe {
+        let nl = CString::new("refuse_pd_lis").unwrap();
+        let tl = CString::new("refuse_pd_t").unwrap();
+        let ns = CString::new("refuse_pd_snd").unwrap();
+        let ts = CString::new("refuse_pd_snd_t").unwrap();
+        let lis = lnr_new_client_sqlite(nl.as_ptr(), tl.as_ptr(), host_c.as_ptr(), db_c.as_ptr());
+        let snd = lnr_new_client_sqlite(ns.as_ptr(), ts.as_ptr(), host_c.as_ptr(), db_c.as_ptr());
+        assert!(!lis.is_null() && !snd.is_null());
+        assert!(lnr_run(lis, Some(noop_recv), std::ptr::null_mut()));
+        assert!(lnr_run(snd, Some(noop_recv), std::ptr::null_mut()));
+
+        let payload = b"offline";
+        assert!(lnr_send_to(
+            snd,
+            tl.as_ptr(),
+            payload.as_ptr(),
+            payload.len(),
+            true
+        ));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(lnr_stop(lis));
+        // The route to the peer is known, the peer is down: the at-least-once message waits,
+        // and the stop flushes it into the store.
+        assert!(lnr_send_to(
+            snd,
+            tl.as_ptr(),
+            payload.as_ptr(),
+            payload.len(),
+            true
+        ));
+        assert!(lnr_stop(snd));
+
+        let probe = Probe::new(snd, false);
+        let ud = (&probe as *const Probe) as *mut libc::c_void;
+        assert!(lnr_pending_by_peer(snd, Some(probe_pending), ud));
+        probe.assert_refused();
+        assert!(lnr_delete_client(snd), "outside a callback delete works");
+        assert!(lnr_delete_client(lis));
+    }
+
     let _ = std::fs::remove_file(&db_path);
 }
 
-/// The Rust wrapper inside its own `receive` callback: the library refuses both the status
-/// callback change and the delete behind `Drop`, so the callbacks must stay alive.
+/// The Rust wrapper dropped inside its own `receive` callback: the delete and the stop are
+/// refused there, so the client keeps running and the callbacks are leaked, not freed under
+/// the callback. The status callback change is still refused there. From outside the callback
+/// the client is stopped and deleted by hand.
 #[cfg(feature = "sqlite")]
 #[test]
 // The slot crosses threads only inside `SharedLiner`, whose unsafe impls are explained below.
 #[allow(clippy::arc_with_non_send_sync)]
-fn liner_wrapper_inside_own_callback_keeps_status_cb_and_leaks_callbacks() {
+fn liner_wrapper_dropped_inside_own_callback_leaks_its_callbacks_and_keeps_the_client_running() {
     use std::sync::atomic::Ordering::SeqCst;
-    use std::sync::atomic::{AtomicI32, AtomicUsize};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -745,6 +1350,8 @@ fn liner_wrapper_inside_own_callback_keeps_status_cb_and_leaks_callbacks() {
     let set_result = Arc::new(AtomicI32::new(-1));
     let handle_out = Arc::new(AtomicUsize::new(0));
     let called = Arc::new(AtomicBool::new(false));
+    // Whether both callbacks were still alive when the drop from the callback had returned.
+    let alive_after_drop = Arc::new(AtomicBool::new(false));
 
     let mut lis = Liner::new_sqlite("wrap_lis", "wrap_t", host, db);
     {
@@ -761,12 +1368,13 @@ fn liner_wrapper_inside_own_callback_keeps_status_cb_and_leaks_callbacks() {
         let set_result = Arc::clone(&set_result);
         let handle_out = Arc::clone(&handle_out);
         let called = Arc::clone(&called);
+        let alive_after_drop = Arc::clone(&alive_after_drop);
+        let recv_alive = Arc::clone(&recv_dropped.0);
+        let status_alive = Arc::clone(&status_dropped.0);
         assert!(lis.run(Box::new(move |_: &str, _: &str, _: &[u8]| {
             let _ = &flag;
             called.store(true, SeqCst);
-            // Both are refused by the library inside the receive callback: the change leaves
-            // the status callback in place, and dropping the wrapper must not free the
-            // callbacks the still registered client points at.
+            // The status callback change is refused by the library inside a callback.
             let taken = shared.with(|slot| {
                 let liner = slot.as_mut().expect("the wrapper must be in the slot");
                 handle_out.store(liner.hclient as usize, SeqCst);
@@ -774,6 +1382,10 @@ fn liner_wrapper_inside_own_callback_keeps_status_cb_and_leaks_callbacks() {
                 slot.take()
             });
             drop(taken);
+            alive_after_drop.store(
+                !recv_alive.load(SeqCst) && !status_alive.load(SeqCst),
+                SeqCst,
+            );
         })));
     }
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(lis);
@@ -790,37 +1402,28 @@ fn liner_wrapper_inside_own_callback_keeps_status_cb_and_leaks_callbacks() {
 
     let handle = handle_out.load(SeqCst) as *mut Client;
     assert!(!handle.is_null());
-    // The refused drop stops the client from inside the callback: wait for that to finish.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while unsafe { lnr_is_running(handle) } && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-
+    drop(snd);
     assert_eq!(set_result.load(SeqCst), 0, "set_status_callback must be refused inside a callback");
     assert!(
-        !recv_dropped.0.load(SeqCst) && !status_dropped.0.load(SeqCst),
-        "callbacks must outlive the refused drop"
+        alive_after_drop.load(SeqCst),
+        "the callbacks must not be freed under the callback that dropped the wrapper"
     );
-    // `called` is set before the callback returns: until it has returned, the call is still
-    // in flight and the library answers `LNR_ERR_BUSY` (11). Retry until the callback is over.
+    // Inside the callback both the delete and the stop of the dropped wrapper are refused:
+    // the client keeps running. It is stopped and deleted from outside; the callbacks stay
+    // leaked — nothing frees them, and nothing points at them any more.
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut deleted = false;
-    while !(deleted) && Instant::now() < deadline {
-        unsafe {
-            assert!(!lnr_is_running(handle), "the refused drop must leave the client stopped");
-            deleted = lnr_delete_client(handle);
-        }
-        if !deleted {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    while !unsafe { lnr_stop(handle) } && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(deleted, "outside a callback delete works");
-    // The refused drop keeps the callbacks alive for the still registered client; they belong
-    // to the wrapper, not to the handle, so the later delete does not free them either.
+    assert!(
+        !unsafe { lnr_is_running(handle) },
+        "stopped from outside the callback, the wrapper dropped inside it leaves a stopped client"
+    );
+    assert!(unsafe { lnr_delete_client(handle) });
     assert!(
         !recv_dropped.0.load(SeqCst) && !status_dropped.0.load(SeqCst),
-        "the leaked callbacks stay alive after the delete"
+        "the callbacks of a wrapper dropped inside its callback are leaked, not freed"
     );
-    drop(snd);
+
     let _ = std::fs::remove_file(&db_path);
 }

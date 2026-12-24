@@ -28,7 +28,8 @@ Error <file>:<line>: <message>
 
 - Hook **один на процесс**, не на клиент. Демоны обычно ставят его один раз при старте.
 - Повторный вызов `lnr_set_log_cb` **заменяет** предыдущий колбэк и userdata.
-- `lnr_set_log_cb` всегда возвращает **`TRUE`** при корректном вызове (установка или сброс).
+- `lnr_set_log_cb` возвращает **`TRUE`** при корректном вызове (установка или сброс).
+- `lnr_set_log_cb` запрещён внутри пользовательского колбэка и пока на любом потоке не завершился другой вызов библиотеки: он вернёт **`FALSE`** и сохранит прежний хук; строка отказа идёт в журнал. Лог-колбэк, который выполняется на потоке библиотеки вне всякого вызова библиотеки, таким вызовом не считается: `lnr_set_log_cb` с другого потока пока он выполняется не отказывает, поэтому держите `udata` прежнего хука валидным до конца начавшихся вызовов.
 - Повторные логи ошибок, вызванные изнутри самого лог-колбэка в том же потоке, обходят колбэк и пишутся напрямую в `stderr` (защита от бесконечной рекурсии). Rust-колбэки с ABI `extern "C"` **не должны паниковать**: начиная с `rustc >= 1.81` раскрутка паники через границу `extern "C"` аварийно завершает процесс ещё до внешнего `catch_unwind`.
 - Есть публичный снимок **`lnr_last_error_message`** / `Client::last_error_message` с **голой** строкой деталей (без префикса `Error file:line:`). Пустая строка при `LNR_OK`. Возвращаемый C-указатель валиден до следующего вызова `lnr_last_error_message` **на том же потоке**. В stderr / log hook по-прежнему пишется строка с префиксом.
 
@@ -51,7 +52,7 @@ Error <file>:<line>: <message>
 | 8 | `LNR_ERR_INVALID_ARG` | Некорректный advertise-адрес; пустой send payload; или send с payload, у которого несжатое кадрированное тело превысило бы `max_message_size` |
 | 9 | `LNR_ERR_CLEAR_WHILE_RUNNING` | `clear_stored_messages` / `clear_addresses_of_topic` во время running. |
 | 10 | `LNR_ERR_STARTUP` | Сбой старта listener после TCP bind и регистрации в каталоге (mio poll/register/waker или `get_topic_key`). |
-| 11 | `LNR_ERR_BUSY` | In-memory очередь sender на пира заполнена (`max_send_queue`). Также `lnr_delete_client` / `lnr_set_status_cb`, вызванные, пока на том же хэндле идёт другой вызов: повторите после возврата того вызова. |
+| 11 | `LNR_ERR_BUSY` | In-memory очередь sender на пира заполнена (`max_send_queue`). Также `lnr_stop`, `lnr_delete_client` и `lnr_set_status_cb`, вызванные, пока на том же хэндле идёт другой вызов: повторите после возврата того вызова. |
 | 12 | `LNR_ERR_INTERNAL` | Внутренняя ошибка (например, паника Rust, перехваченная на границе C FFI). |
 
 **Доступ**
@@ -71,12 +72,12 @@ Error <file>:<line>: <message>
 | `lnr_new_client_sqlite` | `NULL` при тех же правилах для указателей/пустых строк или **ошибке открытия SQLite**. |
 | `lnr_new_client_postgres` | `NULL` при сбое (нужна сборка с фичей **`postgres`**): null/некорректные указатели, пустые строки или ошибки **подключения / схемы PostgreSQL** |
 | `lnr_run` | `TRUE`, если старт прошёл или клиент уже running (`LNR_OK`). `FALSE` + `LNR_ERR_BIND` / `LNR_ERR_STORE` при сбое bind или регистрации. `FALSE` + **`LNR_ERR_STARTUP`**, если после bind не удалось поднять listener (без паники). |
-| `lnr_stop` | `TRUE` (идемпотентно). Очищает `published_addr`, сохраняет `bound_listen_addr`. Ставит `LNR_OK`. |
+| `lnr_stop` | `TRUE` (идемпотентно) вне пользовательского колбэка, `FALSE` внутри него (`LNR_ERR_INVALID_ARG`). Очищает `published_addr`, сохраняет `bound_listen_addr`. Ставит `LNR_OK`. |
 | `lnr_set_advertise_addr` | `TRUE` до `run` (включая сброс через `NULL`/`""`). `FALSE` + `LNR_ERR_ALREADY_RUNNING` во время running; `FALSE` + `LNR_ERR_INVALID_ARG` при плохом адресе. |
 | `lnr_last_error_code` | Код последнего sync-вызова для этого клиента; для null handle — `LNR_OK`. |
 | `lnr_last_error_message` | Голая строка деталей; пустая при `LNR_OK`; `NULL` при невалидном handle. Указатель валиден до следующего вызова `lnr_last_error_message` на том же потоке. |
 | `lnr_version` | Статическая строка `"x.y.z"` из слинкованного крейта. |
-| `lnr_set_log_cb` | Всегда `TRUE`; ставит или сбрасывает (`cb == NULL`) глобальный sink ошибок. |
+| `lnr_set_log_cb` | `TRUE`: ставит или сбрасывает (`cb == NULL`) глобальный sink ошибок. `FALSE` из пользовательского колбэка или пока не завершился другой вызов библиотеки; ничего не меняется. |
 | `lnr_list_addresses` | `TRUE` и ноль или более вызовов `lnr_addr_cb` (пустой топик ⇒ без колбэков). `FALSE` + `LNR_ERR_STORE` при ошибке БД. |
 | `lnr_pending_count` | Неотрицательная глубина офлайн-блобов этого sender; `0` если пусто; `-1` при ошибке (тогда смотрите `lnr_last_error_code`). |
 | `lnr_pending_by_peer` | `TRUE` + ноль или более вызовов `lnr_pending_cb`; `FALSE` + `LNR_ERR_STORE` при ошибке БД. |
@@ -95,7 +96,7 @@ Error <file>:<line>: <message>
 | Peer connect / disconnect / subscribe / unsubscribe (только связанные топики) | Status callback `LNR_PEER_*` |
 | Сбой TCP connect / закрытие потока / flush / паника рабочего потока (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR` (в том числе сообщение из очереди, топика которого нет в hello-ack пира: `message #N dropped: its topic is not in the peer's hello-ack`), плюс stderr / log hook |
 | Синхронная постановка в очередь отклонена из-за переполнения очереди пира | Синхронный **`LNR_ERR_BUSY`** и статус **`LNR_SENDER_BUSY`** (если установлен status callback) |
-| `lnr_delete_client` / `lnr_set_status_cb` вызваны из пользовательского колбэка или пока на том же хэндле идёт другой вызов | Синхронный **`LNR_ERR_INVALID_ARG`** (из колбэка) или **`LNR_ERR_BUSY`** (вызов в полёте), без статуса; ничего не меняется. Отказ с `LNR_ERR_BUSY` в журнал не пишется — это сигнал вызывающему повторить |
+| `lnr_stop` / `lnr_delete_client` / `lnr_set_status_cb` вызваны из пользовательского колбэка; те же три — пока на том же хэндле идёт другой вызов | Синхронный **`LNR_ERR_INVALID_ARG`** (из колбэка) или **`LNR_ERR_BUSY`** (вызов в полёте), без статуса; ничего не меняется. `lnr_set_log_cb` из колбэка или пока не завершился другой вызов библиотеки отказывает так же, но у него нет хэндла для кода — строка отказа идёт в журнал. Отказ с `LNR_ERR_BUSY` у этих трёх в журнал не пишется — это сигнал вызывающему повторить |
 | Фоновые ошибки хранилища на reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, плюс stderr / log hook |
 | Фоновые ошибки хранилища на ack/lookup, сбой `poll.poll`, отброшенный кадр (превышен лимит / ошибка декодирования) или паника рабочего потока (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, плюс stderr / log hook |
 
