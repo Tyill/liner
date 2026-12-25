@@ -249,11 +249,33 @@ impl Message{
     /// socket took all of it, so it is built apart from any stream. `None` when the mempool is
     /// poisoned.
     pub fn wire_frame(&self, mempool: &Arc<Mutex<Mempool>>, keys: Option<(i32, i32)>) -> Option<Vec<u8>>{
+        let mut frame = Vec::with_capacity(std::mem::size_of::<u32>() + self.mem_alloc_length);
+        if self.append_wire_frame(mempool, keys, &mut frame) {
+            Some(frame)
+        } else {
+            None
+        }
+    }
+
+    /// Appends the framed message bytes (length prefix + payload, with optional peer wire keys)
+    /// directly onto `out`, reusing its allocation. Returns `false` if the mempool is poisoned.
+    pub fn append_wire_frame(
+        &self,
+        mempool: &Arc<Mutex<Mempool>>,
+        keys: Option<(i32, i32)>,
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let Ok(mp) = mempool.lock() else {
+            return false;
+        };
         let prefix_len = std::mem::size_of::<u32>();
-        let mut frame: Vec<u8> = vec![0; prefix_len + self.mem_alloc_length];
-        frame[..prefix_len].copy_from_slice(&(self.mem_alloc_length as u32).to_be_bytes());
-        let body = &mut frame[prefix_len..];
-        let mp = mempool.lock().ok()?;
+        let start = out.len();
+        let total = prefix_len + self.mem_alloc_length;
+        out.reserve(total);
+        out.extend_from_slice(&(self.mem_alloc_length as u32).to_be_bytes());
+        let body_start = start + prefix_len;
+        out.resize(start + total, 0);
+        let body = &mut out[body_start..];
         mp.read_data(self.mem_alloc_pos, body);
         drop(mp);
         if let Some((connection_key, listener_topic_key)) = keys {
@@ -264,7 +286,7 @@ impl Message{
             body[topic_key_pos..topic_key_pos + key_len]
                 .copy_from_slice(&listener_topic_key.to_be_bytes());
         }
-        Some(frame)
+        true
     }
 
     pub fn wire_body_len(&self) -> usize {

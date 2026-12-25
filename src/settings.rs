@@ -8,6 +8,8 @@ pub const INTERNAL_CHANNEL_TOPIC: &str = "__#internal_channel";
 pub const LISTENER_RECEIVE_FLUSH_BATCH: usize = 100;
 pub const BYTESTREAM_READ_BUFFER_SIZE: usize = 8 * 1024;
 pub const BYTESTREAM_WRITE_BUFFER_SIZE: usize = 8 * 1024;
+/// Coalescing threshold for outbound frames on a sender TCP stream before flushing to the socket.
+pub const WRITE_BUFFER_CAPACITY: usize = 64 * 1024;
 /// Default max framed message size (also initial value of [`max_message_size`]).
 pub const BYTESTREAM_MAX_MESSAGE_SIZE: usize = 1024 * 1024 * 1024;
 pub const EPOLL_LISTEN_EVENTS_COUNT: usize = 128;

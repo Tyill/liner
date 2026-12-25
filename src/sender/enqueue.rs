@@ -93,7 +93,7 @@ impl Sender {
     
     pub(super) fn send_mess_notify(&mut self, mess: Message, ix: usize, cap: usize) -> EnqueueResult {
         let mut mess_lock = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = mess_lock.get_mut(ix) {
+        let was_empty = if let Some(slot) = mess_lock.get_mut(ix) {
             let unacked = self
                 .unacked_counts
                 .get(ix)
@@ -105,9 +105,12 @@ impl Sender {
                 return EnqueueResult::Busy;
             }
             if let Some(mbuff) = slot.as_mut() {
+                let empty = mbuff.is_empty();
                 mbuff.push(mess);
+                empty
             } else {
                 *slot = Some(vec![mess]);
+                true
             }
         } else {
             print_error!(&format!(
@@ -116,9 +119,11 @@ impl Sender {
             ));
             drop(mess); // Drop → free_inner
             return EnqueueResult::Fail;
-        }
+        };
         drop(mess_lock);
-        self.ctx.wake();
+        if was_empty {
+            self.ctx.wake();
+        }
         EnqueueResult::Ok
     }
      
