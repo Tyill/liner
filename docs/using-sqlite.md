@@ -46,7 +46,7 @@ If **each process has its own `.sqlite` file**, the catalogs are not shared, so 
 | Python | `Client.add_peer_addr(addr: str) -> bool` |
 | C++ | `bool LinerBroker::addPeerAddr(const std::string& addr)` |
 
-**The list is saved — configure a peer once.** `add_peer_addr` writes the address into the client's store under its `unique_name` (table `peer_addr` in SQLite and PostgreSQL, set `lnr_client:{unique_name}:peers` in Redis). Every later client with the same `unique_name`, in this or another process, knows the saved peers by address. They are greeted with hello **only on demand**: when `send_to`, `send_all` or `refresh_address_topic` finds no known address for a topic. At `run()` they are only registered — no hello goes out while every topic has a known address — and no new `add_peer_addr` is needed. A store failure is **`Store`**; `clear_stored_messages` does not touch the list.
+**The list is saved — configure a peer once.** `add_peer_addr` writes the address into the client's store under its `unique_name` (table `peer_addr` in SQLite and PostgreSQL, set `lnr_client:{unique_name}:peers` in Redis). Every later client with the same `unique_name`, in this or another process, knows the saved peers by address. They are greeted with hello **only on demand**: when `send_to`, `send_all` or `refresh_address_topic` finds no known address for a topic. At `run()` they are only registered — no hello goes out while every topic has a known address — and no new `add_peer_addr` is needed. `addr` is `host:port` with a port of `1..=65535` (an IPv6 host in brackets; a host name is resolved when the sender connects, not when it is added) — anything else is **`InvalidArg`**. A store failure is **`Store`**; `clear_stored_messages` does not touch the list.
 
 | Language | Remove one address (before `run()` only) | Read the list (allowed while running) |
 |---|---|---|
@@ -93,9 +93,8 @@ assert!(c.run(Box::new(|_to, _from, _data| { /* … */ })));
 After a successful **`run`**, on **`Liner`** you can call:
 
 - **`bound_listen_addr()`** → `Option<String>` — real bind address if you used port **`0`** (to pass to the peer’s `add_peer_addr`).
-- **`unique_name()`** → `String` — the name this client sends in its hello frame.
 
-The same accessors exist on **`Client`** (`bound_listen_addr` / `unique_name` return `Option<String>` / `&str`).
+**`Client`** has the same accessor and one more: `bound_listen_addr` → `Option<String>`, `unique_name` → `&str` (the name this client sends in its hello frame).
 
 ### C (`include/liner.h`)
 
@@ -120,7 +119,7 @@ BOOL ok = lnr_run(c, my_receive_cb, my_udata);
 
 The repository includes end-to-end tests that use **two different SQLite files** and **`send_to`**: each side knows the other **only by its address** (`add_peer_addr` before `run`), while names, topics and keys come from the hello-ack. Use them as the canonical recipe.
 
-- **Location:** [`src/client.rs`](../src/client.rs), tests **`isolated_sqlite_two_clients_via_peer_addr`** and **`isolated_sqlite_peer_up_after_sender_run`**.
+- **Location:** [`src/client/tests.rs`](../src/client/tests.rs), tests **`isolated_sqlite_two_clients_via_peer_addr`** and **`isolated_sqlite_peer_up_after_sender_run`**.
 - **Run:** `cargo test isolated_sqlite_` (selects both tests).
 
 **Steps (mirror of `isolated_sqlite_two_clients_via_peer_addr`):**

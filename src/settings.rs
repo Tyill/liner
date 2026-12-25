@@ -3,7 +3,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// Reserved topic for broker-internal events (client connect/disconnect, subscribe/unsubscribe).
 pub const INTERNAL_CHANNEL_TOPIC: &str = "__#internal_channel";
 
-pub const WRITE_BUFFER_CAPASITY: usize = 64 * 1024;
 /// Flush read messages to the receive thread (and wake it) every N messages so
 /// a large burst does not delay delivery until the whole stream drain finishes.
 pub const LISTENER_RECEIVE_FLUSH_BATCH: usize = 100;
@@ -24,9 +23,6 @@ pub const SENDER_CONNECT_TIMEOUT_MS: u64 = 1000;             //1s
 pub const UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS: u64 = 1000;    //1s
 pub const BYTESTREAM_WOULD_BLOCK_TIMEOUT_MS: u64 = 10*1000;  //10sec
 pub const SENDER_THREAD_WAIT_TIMEOUT_MS: u64 = 100;
-/// On sender stop: how long an in-flight write may finish before its socket is cut
-/// (and again after the cut, before giving up on it).
-pub const SENDER_CLOSE_WAIT_MS: u64 = 1000;
 pub const LISTENER_THREAD_WAIT_TIMEOUT_MS: u64 = 100;
 /// Timeout for incoming TCP connections in `AwaitingHello` before closing them.
 pub const LISTENER_HANDSHAKE_TIMEOUT_MS: u64 = 10 * 1000; // 10s
@@ -48,8 +44,6 @@ pub const SENDER_PONG_TIMEOUT_MS: u64 = 3 * 1000; // 3s
 /// thread is not held meanwhile: the rest of the ack goes out on writability.
 pub const HELLO_ACK_WRITE_TIMEOUT_MS: u64 = 2 * 1000; // 2s
 
-/// Backoff when the sender loop has no writable work (avoids tight lock contention).
-pub const SENDER_THREAD_IDLE_BACKOFF_MS: u64 = 1;
 /// Default zstd threshold (also initial value of [`compress_threshold`]).
 pub const MIN_SIZE_DATA_FOR_COMPRESS_BYTE: usize = 1024*1024;
 pub const DATA_COMPRESS_LEVEL: i32 = 0; // A level of `0` uses zstd's default (currently `3`).

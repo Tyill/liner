@@ -2,7 +2,6 @@ from __future__ import absolute_import
 import atexit
 import ctypes
 import threading
-import time
 import weakref
 from typing import Union
 
@@ -25,6 +24,8 @@ _PENDING_CB_TYPE = ctypes.CFUNCTYPE(
 _live_lock = threading.Lock()
 _live_clients = weakref.WeakSet()
 _deferred_handles = []
+# Handle values (`hClient_.value`) whose deferred record a thread is deleting right now.
+_deleting_handles = set()
 _active_cb_depths = {}
 
 
@@ -54,35 +55,37 @@ def _cb_is_active(h_val) -> bool:
 
 
 def _drain_deferred_handles():
+    """One ``lnr_delete_client`` attempt, without retries, per handle put away by ``close()``.
+
+    A handle refused again stays in ``_deferred_handles`` with the trampolines the library may
+    still call, until the next ``close()`` of any client or interpreter exit.
+    """
     lib = lib_
     if lib is None:
         return
     ready = []
     with _live_lock:
-        if not _deferred_handles:
-            return
-        remaining = []
         for entry in _deferred_handles:
-            h = entry[0]
-            h_val = h.value if isinstance(h, ctypes.c_void_p) else h
-            if _active_cb_depths.get(h_val, 0) > 0:
-                remaining.append(entry)
-            else:
+            h_val = entry[0].value if isinstance(entry[0], ctypes.c_void_p) else entry[0]
+            # From inside a callback of the handle the library refuses the delete; a handle
+            # another thread is deleting is left to that thread.
+            if _active_cb_depths.get(h_val, 0) == 0 and h_val not in _deleting_handles:
+                _deleting_handles.add(h_val)
                 ready.append(entry)
-        _deferred_handles[:] = remaining
-    kept = []
-    for entry in ready:
-        try:
-            deleted = bool(lib.lnr_delete_client(entry[0]))
-        except Exception:
-            deleted = False
-        if not deleted:
-            # Refused again (another call on the handle is still in flight): the client stays
-            # alive, so the callback objects it may still invoke stay alive with it.
-            kept.append(entry)
-    if kept:
+    try:
+        for entry in ready:
+            try:
+                deleted = bool(lib.lnr_delete_client(entry[0]))
+            except Exception:
+                deleted = False
+            if deleted:
+                with _live_lock:
+                    _deferred_handles[:] = [kept for kept in _deferred_handles if kept is not entry]
+    finally:
         with _live_lock:
-            _deferred_handles.extend(kept)
+            _deleting_handles.difference_update(
+                entry[0].value if isinstance(entry[0], ctypes.c_void_p) else entry[0]
+                for entry in ready)
 
 # Status callback kinds (match include/liner.h)
 PEER_CONNECTED = 1
@@ -110,8 +113,29 @@ ERR_STARTUP = 10
 ERR_BUSY = 11
 ERR_INTERNAL = 12
 
-# How long ``set_status_callback`` keeps retrying while the library answers ``ERR_BUSY``.
-_STATUS_CB_WAIT_SEC = 2.0
+
+class _CbLockHeldBy:
+    """Takes ``client._cb_lock`` and marks the current thread as its owner while held.
+
+    A log callback raised by the library call made under that lock may close the client on this
+    very thread: ``close()`` sees the mark and does not wait for the lock, which it holds itself.
+    """
+
+    def __init__(self, client):
+        self._client = client
+
+    def __enter__(self):
+        self._client._cb_lock.acquire()
+        # Only the thread that holds the lock is its owner. A thread that merely waits for it
+        # must not carry the mark: the holder's close() from a log callback would then take
+        # the lock for foreign and wait for the one it holds itself.
+        self._client._cb_owner_ = threading.get_ident()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self._client._cb_owner_ = None
+        self._client._cb_lock.release()
+        return False
 
 def version() -> str:
     if not lib_:
@@ -120,7 +144,11 @@ def version() -> str:
     return raw.decode("utf-8") if raw else ""
 
 def set_log_callback(log_cback):
-    """Process-global log callback: ``fn(message: str)``. Pass ``None`` to restore stderr."""
+    """Process-global log callback: ``fn(message: str)``. Pass ``None`` to restore stderr.
+
+    Not allowed inside a user callback and while another call of the library is in flight:
+    returns ``False`` and keeps the current hook.
+    """
     global lib_, _logCBack
     if not lib_:
         raise Exception('lib not load')
@@ -430,7 +458,7 @@ class Client:
 
         :param receive_cback: def func(to: str, from: str, data: bytes)
         """
-        with self._cb_lock:
+        with _CbLockHeldBy(self):
             h = self.hClient_
             if not h:
                 return False
@@ -440,10 +468,16 @@ class Client:
                 return True
 
             h_val = h.value
+            # Cleared by close() and by a later run(). Inside a callback the library refuses both
+            # the delete and the stop, so the trampolines of a closed client stay called until a
+            # later close() releases it: from then on they must not reach the user's callback.
+            alive = [True]
 
             def c_rcb(to: ctypes.c_char_p, from_: ctypes.c_char_p, data: ctypes.c_void_p, dlen: ctypes.c_size_t, udata: ctypes.c_void_p):
                 _cb_enter(h_val)
                 try:
+                    if not alive[0]:
+                        return
                     payload = ctypes.string_at(data, dlen)
                     receive_cback(to.decode("utf-8"), from_.decode("utf-8"), payload)
                 finally:
@@ -452,10 +486,30 @@ class Client:
             old_cb = self.recvCBack_
             new_cb = _RECV_CB_TYPE(c_rcb)
             res = bool(lib_.lnr_run(h, ctypes.cast(new_cb, ctypes.c_void_p), ctypes.c_void_p(0)))
-            if res:
+            # A log callback raised by lnr_run may have closed this client on this thread.
+            if res and getattr(self, "hClient_", None) is h:
                 if old_cb is not None:
                     self._retiredRecvCBacks.append(old_cb)
+                old_alive = getattr(self, "_recvAlive_", None)
+                if old_alive is not None:
+                    old_alive[0] = False
+                self._recvAlive_ = alive
                 self.recvCBack_ = new_cb
+            elif res:
+                # lnr_run succeeded, but a log callback it raised closed the client on this
+                # very thread: the library keeps calling the trampoline until the deferred
+                # delete, and it must not reach the user's callback from now on.
+                alive[0] = False
+                with _live_lock:
+                    # `close()` put the handle away with the trampolines that were retired
+                    # before this one existed: it goes to that record too, or it is collected
+                    # with this object while the handle still runs it.
+                    for entry in _deferred_handles:
+                        if entry[0] is h:
+                            entry[3].append(new_cb)
+                            break
+                    else:
+                        self._retiredRecvCBacks.append(new_cb)
             return res
 
     def set_status_callback(self, status_cback)->bool:
@@ -463,32 +517,38 @@ class Client:
 
         Pass ``None`` to clear. Peer events are filtered to related topics (sent/subscribed/refreshed).
         Kind constants: module-level ``PEER_CONNECTED`` .. ``SENDER_BUSY``.
-        Not allowed from inside a callback: returns ``False`` and keeps the current callback.
-        While another call on this client is in flight on another thread the library refuses
-        the change (``ERR_BUSY``): the call waits and retries for up to 2 seconds, then
-        returns ``False`` and keeps the current callback.
+        Not allowed from inside a user callback (receive, status or log callback): returns
+        ``False`` and keeps the current callback.
+        One call, no wait: while another call on this client is in flight on another thread
+        the library refuses the change at once (``ERR_BUSY``) and the call returns ``False``,
+        like for ``ERR_INVALID_ARG``; the current callback is kept and the new one never called.
         A status raised while this callback is running on the same thread (for example a
         ``send_to`` from it that hits a full queue) goes to the error log, not to this callback.
         """
-        with self._cb_lock:
+        with _CbLockHeldBy(self):
             h = self.hClient_
             if not h:
                 return False
             if status_cback is None:
                 old_cb = self.statusCBack_
-                res = self._set_status_cb_with_retry(ctypes.c_void_p(0))
-                if res:
+                res = bool(lib_.lnr_set_status_cb(h, ctypes.c_void_p(0), ctypes.c_void_p(0)))
+                # A log callback raised by the library may have closed this client on this thread.
+                if res and getattr(self, "hClient_", None) is h:
                     if old_cb is not None:
                         self._retiredStatusCBacks.append(old_cb)
                     self.statusCBack_ = None
                 return res
 
             h_val = h.value
+            # See run(): cleared by close() and by a later set_status_callback().
+            alive = [True]
 
             def c_scb(kind: ctypes.c_int, topic: ctypes.c_char_p, peer: ctypes.c_char_p,
                       message: ctypes.c_char_p, udata: ctypes.c_void_p):
                 _cb_enter(h_val)
                 try:
+                    if not alive[0]:
+                        return
                     t = topic.decode("utf-8") if topic else ""
                     p = peer.decode("utf-8") if peer else ""
                     m = message.decode("utf-8") if message else ""
@@ -498,31 +558,18 @@ class Client:
 
             old_cb = self.statusCBack_
             new_cb = _STATUS_CB_TYPE(c_scb)
-            res = self._set_status_cb_with_retry(ctypes.cast(new_cb, ctypes.c_void_p))
-            if res:
+            # Refused (``ERR_INVALID_ARG`` / ``ERR_BUSY``): ``new_cb`` is dropped here, unused.
+            res = bool(lib_.lnr_set_status_cb(h, ctypes.cast(new_cb, ctypes.c_void_p), ctypes.c_void_p(0)))
+            # A log callback raised by the library may have closed this client on this thread.
+            if res and getattr(self, "hClient_", None) is h:
                 if old_cb is not None:
                     self._retiredStatusCBacks.append(old_cb)
+                old_alive = getattr(self, "_statusAlive_", None)
+                if old_alive is not None:
+                    old_alive[0] = False
+                self._statusAlive_ = alive
                 self.statusCBack_ = new_cb
             return res
-
-    def _set_status_cb_with_retry(self, cb: ctypes.c_void_p) -> bool:
-        """``lnr_set_status_cb`` retried while the library answers ``ERR_BUSY``.
-
-        ``ERR_BUSY`` means another call on this client is in flight on another thread; it is
-        not raised inside a callback, so sleeping here holds no callback. The library does not
-        log a refused attempt: it is visible here as ``ERR_BUSY`` only.
-        """
-        deadline = time.monotonic() + _STATUS_CB_WAIT_SEC
-        pause = 0.001
-        while True:
-            res = bool(lib_.lnr_set_status_cb(self.hClient_, cb, ctypes.c_void_p(0)))
-            if res or self.last_error_code() != ERR_BUSY:
-                return res
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            time.sleep(min(pause, remaining))
-            pause = min(pause * 2, 0.05)
 
     def last_error_code(self) -> int:
         """Last sync API error code (``OK`` / ``ERR_*``). Detail text via stderr / log callback / ``last_error_message``."""
@@ -597,7 +644,8 @@ class Client:
         with hello, and their topics become routable.
         Call before ``run``.
 
-        Fails with ``ERR_ALREADY_RUNNING`` while running; empty or longer than 64 bytes - ``ERR_INVALID_ARG``;
+        Fails with ``ERR_ALREADY_RUNNING`` while running; empty, longer than 64 bytes or not a
+        ``host:port`` with a port of 1..=65535 (the host is not resolved here) - ``ERR_INVALID_ARG``;
         a store failure - ``ERR_STORE``.
         """
         return bool(lib_.lnr_add_peer_addr(self.hClient_, addr.encode("utf-8")))
@@ -623,7 +671,14 @@ class Client:
         return out
 
     def stop(self)->bool:
-        """Stop listener/sender and unregister (idempotent). Allows ``clear_*`` / ``run`` again."""
+        """Stop listener/sender and unregister (idempotent). Allows ``clear_*`` / ``run`` again.
+
+        Not allowed from inside a user callback (also one of another client): returns ``False``
+        (``ERR_INVALID_ARG``) and the client keeps running.
+        One call, no wait: while another call on this client is in flight on another thread
+        the library refuses (``ERR_BUSY``) and the call returns ``False`` at once, like for
+        ``ERR_INVALID_ARG``.
+        """
         h = self.hClient_
         if not h:
             return False
@@ -690,13 +745,20 @@ class Client:
     def close(self):
         """Stop the client and free its handle.
 
-        Do not call concurrently with other methods of the same client: the library
-        refuses the delete inside a user callback and while another call on the handle is in
-        flight. In both cases the client is stopped before ``close()`` returns, and the handle
-        (with its callbacks) is released by a later ``close()`` of any client.
+        Do not call concurrently with other methods of the same client. The library refuses
+        the delete inside a user callback and while another call on the handle is in flight
+        (``ERR_BUSY``): no wait and no retry. A refused handle is tried once more by a later
+        ``close()`` of any client or at interpreter exit; until then its client keeps running,
+        but the callbacks of the closed object are not called anymore. Its trampolines stay
+        alive with it.
         """
         lock = getattr(self, "_cb_lock", None)
-        if lock is not None:
+        # A log callback raised on the thread that holds `_cb_lock` (inside `run()` or
+        # `set_status_callback()`) may close the client: waiting for the lock there would never
+        # return, and the library cannot delete a client whose call is still on the stack.
+        held_here = (lock is not None
+                     and getattr(self, "_cb_owner_", None) == threading.get_ident())
+        if lock is not None and not held_here:
             with lock:
                 h = getattr(self, "hClient_", None)
                 self.hClient_ = None
@@ -719,16 +781,25 @@ class Client:
             retired_status = list(getattr(self, "_retiredStatusCBacks", ()))
             self.recvCBack_ = None
             self.statusCBack_ = None
+            if hasattr(self, "_retiredRecvCBacks"):
+                self._retiredRecvCBacks.clear()
+            if hasattr(self, "_retiredStatusCBacks"):
+                self._retiredStatusCBacks.clear()
+        # Until the deferred delete the library may keep calling the trampolines of a closed
+        # client: from here on they must not reach the user's callbacks.
+        for alive in (getattr(self, "_recvAlive_", None), getattr(self, "_statusAlive_", None)):
+            if alive is not None:
+                alive[0] = False
+        self._recvAlive_ = None
+        self._statusAlive_ = None
         if h and lib_ is not None:
             h_val = h.value if isinstance(h, ctypes.c_void_p) else h
-            # The library refuses lnr_delete_client inside a user callback and while another call
-            # on the handle is in flight. Either way the client must not outlive close(): stop it
-            # now (allowed in both cases) and delete the handle once the library accepts.
-            if _cb_is_active(h_val) or not lib_.lnr_delete_client(h):
-                try:
-                    lib_.lnr_stop(h)
-                except Exception:
-                    pass
+            # The delete is refused inside a callback of this client (it is on the stack) and,
+            # on the thread that raised a log callback, for as long as that library call runs:
+            # not tried there. Refused once, the handle waits for the next `close()`.
+            deletable = not _cb_is_active(h_val) and not held_here
+            deleted = deletable and bool(lib_.lnr_delete_client(h))
+            if not deleted:
                 with _live_lock:
                     _deferred_handles.append((h, recv_cb, status_cb, retired_recv, retired_status))
                 return

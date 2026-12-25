@@ -2,7 +2,7 @@
 
 ## Stability of symbols and layout
 
-The C surface is defined by **`include/liner.h`** and **`#[no_mangle] pub extern "C"`** entry points in the Rust crate (see `src/lib.rs`). **`lnr_hClient`** is an **opaque pointer** to the Rust `Client`; its internal layout is **not** part of the C contract, so changes inside `Client` do not by themselves break the pointer ABI.
+The C surface is defined by **`include/liner.h`** and **`#[no_mangle] pub extern "C"`** entry points in the Rust crate (see `src/api/ffi.rs`). **`lnr_hClient`** is an **opaque pointer** to the Rust `Client`; its internal layout is **not** part of the C contract, so changes inside `Client` do not by themselves break the pointer ABI.
 
 The project **does not currently publish a separate ABI stability policy** (for example “patch-only symbol compatibility”). **Semantic versioning of the Rust crate** (`Cargo.toml` / crates.io) tracks the **library as a whole**, not a formally tested C ABI matrix. In practice:
 

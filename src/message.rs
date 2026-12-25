@@ -238,22 +238,33 @@ impl Message{
     pub fn to_stream_with_keys<T>(&self, mempool: &Arc<Mutex<Mempool>>, stream: &mut T,
                                    connection_key: i32, listener_topic_key: i32) -> bool
         where T: Write{
+        match self.wire_frame(mempool, Some((connection_key, listener_topic_key))){
+            Some(frame) => stream.write_all(&frame).is_ok(),
+            None => false,
+        }
+    }
+
+    /// The framed message as bytes, what [`Self::to_stream_with_keys`] writes: the length
+    /// prefix, then the payload copied out of the mempool. The writer keeps a frame until the
+    /// socket took all of it, so it is built apart from any stream. `None` when the mempool is
+    /// poisoned.
+    pub fn wire_frame(&self, mempool: &Arc<Mutex<Mempool>>, keys: Option<(i32, i32)>) -> Option<Vec<u8>>{
         let prefix_len = std::mem::size_of::<u32>();
         let mut frame: Vec<u8> = vec![0; prefix_len + self.mem_alloc_length];
         frame[..prefix_len].copy_from_slice(&(self.mem_alloc_length as u32).to_be_bytes());
         let body = &mut frame[prefix_len..];
-        let Ok(mp) = mempool.lock() else{
-            return false;
-        };
+        let mp = mempool.lock().ok()?;
         mp.read_data(self.mem_alloc_pos, body);
         drop(mp);
-        let key_len = std::mem::size_of::<i32>();
-        body[CONNECTION_KEY_POS..CONNECTION_KEY_POS + key_len]
-            .copy_from_slice(&connection_key.to_be_bytes());
-        let topic_key_pos = CONNECTION_KEY_POS + key_len;
-        body[topic_key_pos..topic_key_pos + key_len]
-            .copy_from_slice(&listener_topic_key.to_be_bytes());
-        stream.write_all(&frame).is_ok()
+        if let Some((connection_key, listener_topic_key)) = keys {
+            let key_len = std::mem::size_of::<i32>();
+            body[CONNECTION_KEY_POS..CONNECTION_KEY_POS + key_len]
+                .copy_from_slice(&connection_key.to_be_bytes());
+            let topic_key_pos = CONNECTION_KEY_POS + key_len;
+            body[topic_key_pos..topic_key_pos + key_len]
+                .copy_from_slice(&listener_topic_key.to_be_bytes());
+        }
+        Some(frame)
     }
 
     pub fn wire_body_len(&self) -> usize {

@@ -3,8 +3,11 @@
 """Regression tests for python/liner.py:
 1.4: concurrent set_status_callback(cb) / set_status_callback(None) without ctypes races.
 2.5: dropping a running Client without calling close() (__del__ / atexit) does not SIGSEGV.
-3. A delete the library refuses keeps the handle and its callbacks until it is accepted.
-4. set_status_callback retried while the library answers ERR_BUSY, and refused inside a callback.
+3. A delete the library refuses keeps the handle and its callbacks until it is accepted; a
+   drain from another thread does not duplicate the entry.
+4. set_status_callback and stop refused at once with ERR_BUSY, and inside a callback.
+5. close() from a log callback on the thread of a successful run(): the deferred handle keeps
+   its receive trampoline alive, with a drain of another thread overlapping the end of run().
 """
 
 from __future__ import annotations
@@ -202,7 +205,9 @@ assert len(liner._deferred_handles) >= 1, "expected deferred handle after GC ins
 snd1.close()
 assert len(liner._deferred_handles) == 0, "deferred handles should drain on next close()"
 
-# 2) Explicit client.close() inside receive_cback (must stop client even before deferred drain)
+# 2) Explicit client.close() inside receive_cback: the delete and the stop are refused there, so
+#    the handle is deferred and the client keeps running; the closed object must not deliver
+#    anymore even before the handle is released
 done2 = threading.Event()
 calls2 = [0]
 lis2 = liner.Client.new_sqlite("py_close_rx_lis", "t_close_rx", "127.0.0.1:0", {db_path!r})
@@ -214,15 +219,17 @@ def on_recv2(_to, _from, data):
     done2.set()
 
 assert lis2.run(on_recv2)
+h2 = lis2.hClient_  # the handle stays alive in the deferred list until the next close()
 assert snd2.run(lambda _t, _f, _d: None)
 assert snd2.send_to("t_close_rx", bytearray(b"m1"), False)
 assert done2.wait(timeout=3.0), "on_recv2 not called"
-time.sleep(0.1)
 assert len(liner._deferred_handles) >= 1, "expected deferred handle after close() inside callback"
-# Client must already be stopped before deferred handle is drained; a follow-up send must not invoke on_recv2.
+# The stop is refused inside the callback as well: the client keeps running, but on detached
+# callbacks, so a follow-up send must not invoke the closed object's callback.
+assert liner.lib_.lnr_is_running(h2), "the client keeps running until the deferred delete"
 snd2.send_to("t_close_rx", bytearray(b"m2"), False)
 time.sleep(0.2)
-assert calls2[0] == 1, f"expected lis2 stopped on reentrant close(), got {{calls2[0]}} callbacks"
+assert calls2[0] == 1, f"expected no delivery to a closed object, got {{calls2[0]}} callbacks"
 snd2.close()
 assert len(liner._deferred_handles) == 0
 
@@ -309,8 +316,8 @@ assert len(liner._deferred_handles) == 0, "deferred handle should drain after ca
         cleanup()
 
 
-def test_refused_delete_and_busy_retry_in_subprocess(lib_path: Path) -> None:
-    """Refusals of the library that the wrapper has to honour: a refused delete, a busy ``lnr_set_status_cb``."""
+def test_refused_delete_and_busy_refusal_in_subprocess(lib_path: Path) -> None:
+    """Refusals of the library that the wrapper has to honour: a refused delete, a busy ``lnr_set_status_cb``; no wait, no retry."""
     db_path, cleanup = temp_shared_db("liner_py_refused_")
     try:
         child_code = f"""
@@ -357,7 +364,26 @@ def is_running(h):
     return bool(lib.lnr_is_running(ctypes.c_void_p(h)))
 
 
-# 1) close() while another call on the handle is in flight: the library refuses the delete.
+
+# 1) close() while another call on the handle is in flight: the library answers ERR_BUSY to
+#    the delete. No wait and no retry: the handle is put away at once and tried again by the
+#    next close() of any client; until then the client keeps running.
+lis1a, snd1a = new_pair("refused1a", lambda _t, _f, _d: None)
+h1a = lis1a.hClient_.value
+released1a, t1a = hold_call(h1a, b"t_refused1a")
+t0 = time.monotonic()
+lis1a.close()
+elapsed = time.monotonic() - t0
+assert lis1a.hClient_ is None
+assert elapsed < 0.3, elapsed
+assert is_running(h1a), "the client keeps running until the deferred delete"
+assert len(liner._deferred_handles) == 1, "a delete refused with ERR_BUSY is not retried: the handle is put away"
+released1a.set()
+t1a.join(timeout=5.0)
+snd1a.close()  # the next close() of any client tries the delete again
+assert len(liner._deferred_handles) == 0, "handle must be released once the call has returned"
+assert not is_running(h1a)
+# 1b) The closed object delivers nothing while its handle waits.
 calls = []
 done1 = threading.Event()
 lis1, snd1 = new_pair("refused1", lambda _t, _f, d: (calls.append(d), done1.set()))
@@ -366,7 +392,7 @@ h1 = lis1.hClient_.value
 released1, t1 = hold_call(h1, b"t_refused1")
 lis1.close()
 assert lis1.hClient_ is None
-assert not is_running(h1), "close() must stop the client when the delete is refused"
+assert is_running(h1), "the client keeps running until the deferred delete"
 assert len(liner._deferred_handles) == 1, "refused handle must be deferred"
 snd1.send_to("t_refused1", bytearray(b"after-close"), False)
 time.sleep(0.3)
@@ -377,9 +403,11 @@ released1.set()
 t1.join(timeout=5.0)
 liner._drain_deferred_handles()
 assert len(liner._deferred_handles) == 0, "handle must be released once the call has returned"
+assert not is_running(h1)
 snd1.close()
 
-# 2) set_status_callback while another call on the handle is in flight: retried until it returns.
+# 2) set_status_callback and stop while another call on the handle is in flight: False at once,
+#    ERR_BUSY, one attempt, the current callback is kept.
 lis2, snd2 = new_pair("busy", lambda _t, _f, _d: None)
 h2 = snd2.hClient_.value
 on_old = lambda _k, _t, _p, _m: None
@@ -389,31 +417,27 @@ attempts = []
 real_set_status_cb = lib.lnr_set_status_cb
 lib.lnr_set_status_cb = lambda *a: (attempts.append(1), real_set_status_cb(*a))[1]
 released2, t2 = hold_call(h2, b"t_busy")
-threading.Timer(0.5, released2.set).start()
+before2 = snd2.statusCBack_
 t0 = time.monotonic()
-assert snd2.set_status_callback(on_new), "set_status_callback must succeed once the call returns"
+assert snd2.set_status_callback(on_new) is False
 elapsed = time.monotonic() - t0
-t2.join(timeout=5.0)
-assert 0.3 <= elapsed < 2.0, elapsed
-assert len(attempts) >= 2, "the busy branch was not exercised"
+assert snd2.last_error_code() == liner.ERR_BUSY
+assert snd2.statusCBack_ is before2, "a refused change must keep the current callback"
+assert elapsed < 0.3, elapsed
+assert len(attempts) == 1, "a refused change is not retried"
+t0 = time.monotonic()
+assert snd2.stop() is False
+assert snd2.last_error_code() == liner.ERR_BUSY
+assert time.monotonic() - t0 < 0.3, "a refused stop is not retried"
+assert is_running(h2), "the client keeps running"
 busy_lines = [l for l in logs if "in flight" in l]
 assert not busy_lines, "a refused attempt must not be logged: %r" % busy_lines[:3]
-
-# 3) The call outlasts the retry window: False, ERR_BUSY, the current callback is kept.
-old_wait = liner._STATUS_CB_WAIT_SEC
-liner._STATUS_CB_WAIT_SEC = 1.0
-released3, t3 = hold_call(h2, b"t_busy")
-before3 = snd2.statusCBack_
-t0 = time.monotonic()
-assert snd2.set_status_callback(None) is False
-assert snd2.last_error_code() == liner.ERR_BUSY
-assert snd2.statusCBack_ is before3, "a failed change must keep the current callback"
-assert time.monotonic() - t0 >= 0.8
-released3.set()
-t3.join(timeout=5.0)
-liner._STATUS_CB_WAIT_SEC = old_wait
+released2.set()
+t2.join(timeout=5.0)
 lib.lnr_set_status_cb = real_set_status_cb
-assert snd2.set_status_callback(None)
+assert snd2.set_status_callback(on_new)
+assert snd2.stop()
+assert snd2.run(lambda _t, _f, _d: None)
 
 # 4) set_status_callback from inside a receive callback: False, the current callback is kept.
 done4 = threading.Event()
@@ -454,6 +478,356 @@ assert not liner._deferred_handles
         cleanup()
 
 
+def test_close_from_log_callback_on_run_thread_in_subprocess(lib_path) -> int:
+    """close() from a log callback raised on the thread of run() must not deadlock.
+
+    run() holds the wrapper's callback lock across lnr_run, so waiting for that lock in the
+    callback would never return; the library cannot delete a client whose call is on the stack.
+    """
+    db_path, cleanup = temp_shared_db("liner_py_closelog_")
+    try:
+        child_code = f"""
+import socket, sys, time
+sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
+import liner
+
+liner.loadLib({str(lib_path)!r})
+busy = socket.socket()
+busy.bind(("127.0.0.1", 0))
+busy.listen(1)
+state = {{"closed": False}}
+
+
+def on_log(message):
+    c = state.get("c")
+    if c is not None and not state["closed"]:
+        state["closed"] = True
+        c.close()  # on the run() thread, which holds the wrapper's callback lock
+
+
+liner.set_log_callback(on_log)
+state["c"] = liner.Client.new_sqlite("B", "t_b", "127.0.0.1:%d" % busy.getsockname()[1], {db_path!r})
+c = state["c"]
+started = time.monotonic()
+ok = c.run(lambda *_: None)
+elapsed = time.monotonic() - started
+liner.set_log_callback(None)
+busy.close()
+assert state["closed"], "the log callback was not raised"
+assert not ok, "run() must fail on a busy port"
+assert c.hClient_ is None, "close() from the log callback must take the handle"
+assert elapsed < 5.0, "close() from the log callback blocked"
+assert len(liner._deferred_handles) == 1, "the handle must wait for a later close()"
+c.close()
+assert len(liner._deferred_handles) == 0, "the later close() must release the handle"
+print("closed from the log callback in %.3fs" % elapsed)
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        assert proc.returncode == 0, (
+            f"subprocess failed rc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    finally:
+        cleanup()
+    return 0
+
+
+def test_close_from_log_callback_on_successful_run_in_subprocess(lib_path) -> int:
+    """close() from a log callback raised on the thread of a run() that succeeds.
+
+    The client keeps running under a deferred handle. The trampoline given to lnr_run is
+    referenced by the wrapper only: when the closed Client died where the library refuses the
+    delete (inside another callback), a later message called the freed trampoline (SIGSEGV).
+    The trampoline must live as long as the deferred handle.
+    """
+    db_path, cleanup = temp_shared_db("liner_py_closelog_ok_")
+    try:
+        child_code = f"""
+import gc, socket, sqlite3, sys, time
+sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
+import liner
+
+liner.loadLib({str(lib_path)!r})
+liner.Client.new_sqlite("dummy", "t_dummy", "127.0.0.1:0", {db_path!r}).close()
+# A stored listener of the client points to a closed port: run() reports the failed route in
+# the log on its own thread and succeeds.
+probe = socket.socket()
+probe.bind(("127.0.0.1", 0))
+dead_port = probe.getsockname()[1]
+probe.close()
+sql = sqlite3.connect({db_path!r})
+sql.execute(
+    "INSERT INTO sender_listener (sender_key, addr, listener_topic, client_name) VALUES (?, ?, ?, '')",
+    ("victim:t_victim", "127.0.0.1:%d" % dead_port, "t_x"),
+)
+sql.commit()
+sql.close()
+box = []
+
+
+def on_recv_other(topic, peer, data):
+    del box[:]  # the closed client dies here: the library refuses its delete
+    gc.collect()
+
+
+# Every new client drains the deferred handles: these two come before the victim.
+other = liner.Client.new_sqlite("other", "t_other", "127.0.0.1:0", {db_path!r})
+assert other.run(on_recv_other)
+snd = liner.Client.new_sqlite("snd", "t_snd", "127.0.0.1:0", {db_path!r})
+assert snd.run(lambda *_: None)
+state = [None, False]  # the client, "closed"
+
+
+def on_log(message):
+    c = state[0]
+    if c is not None and not state[1]:
+        state[1] = True
+        c.close()  # on the run() thread, before lnr_run returns
+
+
+liner.set_log_callback(on_log)
+c = liner.Client.new_sqlite("victim", "t_victim", "127.0.0.1:0", {db_path!r})
+state[0] = c
+ok = c.run(lambda *_: None)
+state[0] = None
+liner.set_log_callback(None)
+assert state[1], "the log callback was not raised"
+assert ok, "run() must succeed"
+assert c.hClient_ is None, "close() from the log callback must take the handle"
+assert len(liner._deferred_handles) == 1, "the handle must wait for a later close()"
+box.append(c)
+del c
+time.sleep(0.5)
+assert snd.refresh_address_topic("t_other")
+snd.send_to("t_other", b"go")
+deadline = time.monotonic() + 5
+while box and time.monotonic() < deadline:
+    time.sleep(0.05)
+assert not box, "the closed client was not collected inside the callback"
+assert len(liner._deferred_handles) == 1, "its handle must still wait outside the callback"
+# The running client gets a message: it calls the trampoline of the collected Client.
+assert snd.refresh_address_topic("t_victim")
+snd.send_to("t_victim", b"second")
+time.sleep(0.8)
+other.close()
+assert len(liner._deferred_handles) == 0, "a later close() must release the handle"
+snd.close()
+print("the deferred handle outlived the closed client")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        assert proc.returncode == 0, (
+            f"subprocess failed rc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+        # A call through the freed trampoline is reported on stderr; the process stays alive.
+        for marker in ("Traceback", "SystemError", "Exception ignored"):
+            assert marker not in proc.stderr, f"{marker} in the child:\n{proc.stderr}"
+    finally:
+        cleanup()
+    return 0
+
+
+def test_close_from_log_callback_while_another_thread_waits_for_the_callback_lock_in_subprocess(lib_path) -> int:
+    """close() from a log callback on the thread holding the callback lock, while another
+    thread waits for that lock.
+
+    Only the thread that holds the lock is its owner. A thread that merely waits for it must
+    not carry the owner mark: close() on the real holder would wait for the lock it holds.
+    """
+    db_path, cleanup = temp_shared_db("liner_py_cbwait_")
+    try:
+        child_code = f"""
+import socket, sys, threading, time
+sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
+import liner
+
+liner.loadLib({str(lib_path)!r})
+busy = socket.socket()
+busy.bind(("127.0.0.1", 0))
+busy.listen(1)
+holder = {{"ident": None}}
+state = {{"closed": False, "returned": False}}
+ready = threading.Event()
+go = threading.Event()
+
+
+def on_log(message):
+    # Only the line raised on the thread that holds the callback lock.
+    if state["closed"] or threading.get_ident() != holder["ident"]:
+        return
+    state["closed"] = True
+    c.close()  # on the lock-holding thread, while another thread waits for the lock
+    state["returned"] = True
+
+
+liner.set_log_callback(on_log)
+c = liner.Client.new_sqlite("A", "t_a", "127.0.0.1:1", {db_path!r})
+other = liner.Client.new_sqlite("B", "t_b", "127.0.0.1:%d" % busy.getsockname()[1], {db_path!r})
+
+
+def hold():
+    holder["ident"] = threading.get_ident()
+    with liner._CbLockHeldBy(c):
+        ready.set()
+        go.wait(10)
+        other.run(lambda *_: None)  # busy port: fails and raises a log line on this thread
+
+
+def wait_for_lock():
+    c.set_status_callback(lambda *_: None)
+
+
+h = threading.Thread(target=hold, daemon=True)
+h.start()
+assert ready.wait(5), "the holder did not take the callback lock"
+w = threading.Thread(target=wait_for_lock, daemon=True)
+w.start()
+time.sleep(0.2)  # by now the other thread is blocked on the callback lock
+assert getattr(c, "_cb_owner_", None) == holder["ident"], (
+    "the owner mark must stay with the thread that holds the lock, not with the one waiting for it"
+)
+go.set()
+h.join(10)
+liner.set_log_callback(None)
+assert state["closed"], "the log callback was not raised"
+assert state["returned"], "close() from the log callback did not return: it waited for its own lock"
+assert not h.is_alive(), "the holder thread is still blocked"
+c.close()
+assert c.hClient_ is None
+assert len(liner._deferred_handles) == 0, "the later close() must release the handle"
+print("close() from the log callback returned with another thread waiting for the lock")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        assert proc.returncode == 0, (
+            f"subprocess failed rc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+    finally:
+        cleanup()
+    return 0
+
+
+def test_run_trampoline_kept_when_a_drain_overlaps_run_in_subprocess(lib_path) -> int:
+    """A drain of another thread refused while run() is in flight must keep the deferred record
+    for the trampoline run() adds when it returns.
+
+    close() from a log callback on the run() thread puts the handle away; run() then adds its
+    receive trampoline to that record. The drain used to take the record out of the list for
+    its one lnr_delete_client, so run() did not find it and left the trampoline with the
+    closed object: collected with it, it was called by the running handle (SystemError).
+    """
+    db_path, cleanup = temp_shared_db("liner_py_drainrace_")
+    try:
+        child_code = f"""
+import gc, socket, sqlite3, sys, threading, time, weakref
+sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
+import liner
+
+liner.loadLib({str(lib_path)!r})
+liner.Client.new_sqlite("dummy", "t_dummy", "127.0.0.1:0", {db_path!r}).close()
+# A stored listener of the client points to a closed port: run() reports the failed route in
+# the log on its own thread and succeeds.
+probe = socket.socket()
+probe.bind(("127.0.0.1", 0))
+dead_port = probe.getsockname()[1]
+probe.close()
+sql = sqlite3.connect({db_path!r})
+sql.execute(
+    "INSERT INTO sender_listener (sender_key, addr, listener_topic, client_name) VALUES (?, ?, ?, '')",
+    ("victim:t_victim", "127.0.0.1:%d" % dead_port, "t_x"),
+)
+sql.commit()
+sql.close()
+# The new client drains the deferred handles: the sender comes before the victim.
+snd = liner.Client.new_sqlite("snd", "t_snd", "127.0.0.1:0", {db_path!r})
+assert snd.run(lambda *_: None)
+state = [None, False, None]  # the client, "closed", the result of run()
+drain_refused = threading.Event()
+run_returned = threading.Event()
+real_delete = liner.lib_.lnr_delete_client
+
+
+def hooked_delete(h):
+    # The first attempt goes to the library (refused: run() is in flight). The handle has to
+    # stay deferred until the end of the scenario: the later attempts are refused here.
+    res = False if drain_refused.is_set() else bool(real_delete(h))
+    if not res and not drain_refused.is_set():
+        drain_refused.set()  # the drain got its refusal: let run() return before it goes on
+        run_returned.wait(timeout=5.0)
+    return res
+
+
+def on_log(message):
+    c = state[0]
+    if c is not None and not state[1]:
+        state[1] = True
+        c.close()  # on the run() thread, before lnr_run returns: the handle is put away
+        liner.lib_.lnr_delete_client = hooked_delete
+        threading.Thread(target=liner._drain_deferred_handles, daemon=True).start()
+        assert drain_refused.wait(timeout=5.0), "the drain did not reach lnr_delete_client"
+
+
+liner.set_log_callback(on_log)
+c = liner.Client.new_sqlite("victim", "t_victim", "127.0.0.1:0", {db_path!r})
+state[0] = c
+state[2] = c.run(lambda *_: None)
+run_returned.set()
+time.sleep(0.3)  # the drain has given up: the refusal is final
+liner.set_log_callback(None)
+assert state[1], "the log callback was not raised"
+assert state[2], "run() must succeed"
+assert c.hClient_ is None, "close() from the log callback must take the handle"
+assert len(liner._deferred_handles) == 1, "the handle must wait for a later close()"
+entry = liner._deferred_handles[0]
+assert len(entry[3]) == 1, "the trampoline of run() must be kept with the deferred handle"
+assert not c._retiredRecvCBacks, "no trampoline may stay with the closed client"
+trampoline = weakref.ref(entry[3][0])
+state[0] = None
+del c  # __del__: close() again, the delete is still refused
+del entry
+gc.collect()
+assert trampoline() is not None, "the trampoline was collected with the closed client"
+
+# A message to the running handle calls that trampoline: a freed one is a SystemError.
+assert snd.refresh_address_topic("t_victim")
+assert snd.send_to("t_victim", b"m")
+time.sleep(0.5)
+liner.lib_.lnr_delete_client = real_delete
+snd.close()  # drains the deferred handles: run() has returned, the delete is accepted
+assert not liner._deferred_handles, "a later close() releases the handle once run() has returned"
+print("trampoline kept with the deferred handle")
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        assert proc.returncode == 0, (
+            f"subprocess failed rc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        )
+        assert "SystemError" not in proc.stderr, f"a freed trampoline was called:\n{proc.stderr}"
+    finally:
+        cleanup()
+    return 0
+
+
 def main() -> int:
     lib_path = _resolve_lib_path()
     log(f"using library: {lib_path}")
@@ -463,8 +837,16 @@ def main() -> int:
     log("OK: drop without close (__del__ + atexit)")
     test_reentrant_close_and_gc_in_callbacks_in_subprocess(lib_path)
     log("OK: reentrant close and GC inside callbacks")
-    test_refused_delete_and_busy_retry_in_subprocess(lib_path)
-    log("OK: refused delete and busy set_status_callback")
+    test_close_from_log_callback_on_run_thread_in_subprocess(lib_path)
+    log("OK: close from a log callback on the run() thread")
+    test_close_from_log_callback_on_successful_run_in_subprocess(lib_path)
+    log("OK: close from a log callback on the thread of a successful run()")
+    test_close_from_log_callback_while_another_thread_waits_for_the_callback_lock_in_subprocess(lib_path)
+    log("OK: close from a log callback with another thread waiting for the callback lock")
+    test_run_trampoline_kept_when_a_drain_overlaps_run_in_subprocess(lib_path)
+    log("OK: receive trampoline kept with the deferred handle across a drain during run()")
+    test_refused_delete_and_busy_refusal_in_subprocess(lib_path)
+    log("OK: refused delete and busy set_status_callback, no retry")
     return 0
 
 

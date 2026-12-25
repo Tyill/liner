@@ -123,6 +123,13 @@ LINER_API const char* lnr_last_error_message(lnr_hClient client);
 LINER_API BOOL lnr_run(lnr_hClient client, lnr_receive_cb receive_cb, lnr_uData);
 
 /// Stop listener/sender and unregister from the store (idempotent). Allows `clear_*` / `run` again.
+/// Not allowed inside a user callback (`lnr_receive_cb`, `lnr_status_cb`, log callback, or the
+/// enumeration callbacks of `lnr_list_addresses` / `lnr_pending_by_peer`): returns FALSE, sets
+/// `LNR_ERR_INVALID_ARG` and changes nothing — stop the client from outside any callback.
+/// Outside a callback, while another call on the same handle is in flight, returns FALSE and sets
+/// `LNR_ERR_BUSY` without changing anything: retry after that call returns.
+/// @param lnr_hClient
+/// @return true - ok
 LINER_API BOOL lnr_stop(lnr_hClient client);
 
 /// Whether the client is currently running (`lnr_run` succeeded, not yet stopped, and worker threads are alive).
@@ -182,10 +189,10 @@ LINER_API BOOL lnr_clear_addresses_of_topic(lnr_hClient client);
 
 /// Delete client: unregisters the handle, stops the client and joins its background threads.
 /// Not allowed inside a user callback (`lnr_receive_cb`, `lnr_status_cb`, log callback, or the
-/// enumeration callbacks of `lnr_list_addresses` / `lnr_pending_by_peer`): the call returns FALSE,
-/// sets `LNR_ERR_INVALID_ARG` and changes nothing. To stop from a callback use `lnr_stop`; delete
-/// after the callback returns.
-/// While another call on the same handle is in flight, returns FALSE and sets `LNR_ERR_BUSY`
+/// enumeration callbacks of `lnr_list_addresses` / `lnr_pending_by_peer` / `lnr_list_peer_addrs`): the call returns FALSE,
+/// sets `LNR_ERR_INVALID_ARG` and changes nothing. `lnr_stop` is not allowed there either:
+/// stop and delete the client from outside any callback.
+/// Outside a callback, while another call on the same handle is in flight, returns FALSE and sets `LNR_ERR_BUSY`
 /// without changing anything: retry after that call returns. Once it returns TRUE, no
 /// callback is running, so callbacks and `udata` may be freed.
 /// @param lnr_hClient
@@ -236,9 +243,15 @@ typedef void(*lnr_status_cb)(int kind, const char* topic, const char* peer, cons
 LINER_API BOOL lnr_set_status_cb(lnr_hClient client, lnr_status_cb cb, lnr_uData);
 
 /// Process-global error log callback. Pass `cb == NULL` to restore stderr. Not per-client.
+/// Not allowed inside a user callback and while another call of the library is still in flight:
+/// returns FALSE and keeps the current hook.
 /// Re-entrant error logs emitted from inside `cb` on the same thread bypass `cb` and go to stderr.
+/// Like `lnr_status_cb`, it never runs on two threads at once: while it runs on one thread,
+/// lines raised on other threads are queued and delivered by that thread after `cb` returns,
+/// so `cb` must return promptly and may be called for lines of any thread, in any order.
 /// When changing or clearing `udata`, keep the previous `udata` valid until any
-/// concurrently started callback invocations finish (after `lnr_set_log_cb(NULL, NULL)`).
+/// concurrently started callback invocations finish (after `lnr_set_log_cb(NULL, NULL)`),
+/// including the queued lines delivered after that call.
 /// Rust `extern "C"` callbacks must not unwind/panic (on rustc >= 1.81 a panic across `extern "C"` aborts).
 typedef void(*lnr_log_cb)(const char* message, lnr_uData);
 LINER_API BOOL lnr_set_log_cb(lnr_log_cb cb, lnr_uData);
@@ -278,7 +291,8 @@ LINER_API BOOL lnr_set_advertise_addr(lnr_hClient client, const char* addr);
 /// `lnr_run` registers them: a send or a refresh that finds no known address for a topic greets
 /// them with hello, and their topics become routable.
 /// Call before `lnr_run`. Fails with `LNR_ERR_ALREADY_RUNNING` while running; empty, longer than
-/// 64 bytes or invalid UTF-8 - `LNR_ERR_INVALID_ARG`; a store failure - `LNR_ERR_STORE`.
+/// 64 bytes, invalid UTF-8 or not a `host:port` with a port of 1..=65535 (the host is not
+/// resolved here) - `LNR_ERR_INVALID_ARG`; a store failure - `LNR_ERR_STORE`.
 LINER_API BOOL lnr_add_peer_addr(lnr_hClient client, const char* addr);
 
 /// Remove a peer address saved by `lnr_add_peer_addr`. Returns FALSE without an error code when

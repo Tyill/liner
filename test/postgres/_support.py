@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS topic_addr (
     PRIMARY KEY (topic, addr)
 );
 
+CREATE TABLE IF NOT EXISTS peer_addr (
+    client_name TEXT NOT NULL,
+    addr TEXT NOT NULL,
+    PRIMARY KEY (client_name, addr)
+);
+
 CREATE TABLE IF NOT EXISTS sender_listener (
     sender_key TEXT NOT NULL,
     addr TEXT NOT NULL,
@@ -99,7 +105,7 @@ CREATE INDEX IF NOT EXISTS idx_conn_messages_ck
 
 _TRUNCATE_SQL = """
 TRUNCATE TABLE conn_messages, conn_mess_number, conn_sender, topic_key,
-    conn_key_map, sender_listener, topic_addr;
+    conn_key_map, sender_listener, topic_addr, peer_addr;
 UPDATE seq SET v = 0 WHERE id = 1;
 """
 

@@ -46,7 +46,7 @@
 | Python | `Client.add_peer_addr(addr: str) -> bool` |
 | C++ | `bool LinerBroker::addPeerAddr(const std::string& addr)` |
 
-**Список сохраняется — пир настраивается один раз.** `add_peer_addr` записывает адрес в хранилище клиента под его `unique_name` (таблица `peer_addr` в SQLite и PostgreSQL, set `lnr_client:{unique_name}:peers` в Redis). Каждый следующий клиент с тем же `unique_name` — в этом или другом процессе — знает сохранённых пиров по адресу. Hello им уходит **только по требованию**: когда `send_to`, `send_all` или `refresh_address_topic` не находит у темы известного адреса. На `run()` они лишь регистрируются — пока у каждой темы есть известный адрес, hello никому не шлётся; новый `add_peer_addr` не нужен. Ошибка хранилища — **`Store`**; `clear_stored_messages` список не трогает.
+**Список сохраняется — пир настраивается один раз.** `add_peer_addr` записывает адрес в хранилище клиента под его `unique_name` (таблица `peer_addr` в SQLite и PostgreSQL, set `lnr_client:{unique_name}:peers` в Redis). Каждый следующий клиент с тем же `unique_name` — в этом или другом процессе — знает сохранённых пиров по адресу. Hello им уходит **только по требованию**: когда `send_to`, `send_all` или `refresh_address_topic` не находит у темы известного адреса. На `run()` они лишь регистрируются — пока у каждой темы есть известный адрес, hello никому не шлётся; новый `add_peer_addr` не нужен. Адрес — `host:port` с портом `1..=65535` (IPv6-хост — в квадратных скобках; имя хоста резолвится, когда sender подключается, а не когда адрес добавляют) — всё остальное **`InvalidArg`**. Ошибка хранилища — **`Store`**; `clear_stored_messages` список не трогает.
 
 | Язык | Удалить адрес (только до `run()`) | Прочитать список (можно во время работы) |
 |---|---|---|
@@ -93,9 +93,8 @@ assert!(c.run(Box::new(|_to, _from, _data| { /* … */ })));
 После успешного **`run`** у **`Liner`** можно вызывать:
 
 - **`bound_listen_addr()`** → `Option<String>` — реальный адрес привязки, если использовали порт **`0`** (чтобы передать его в `add_peer_addr` пира).
-- **`unique_name()`** → `String` — имя, которое этот клиент посылает в hello-кадре.
 
-Те же аксессоры есть у **`Client`** (`bound_listen_addr` / `unique_name` возвращают `Option<String>` / `&str`).
+У **`Client`** есть тот же аксессор и ещё один: `bound_listen_addr` → `Option<String>`, `unique_name` → `&str` (имя, которое этот клиент посылает в hello-кадре).
 
 ### C (`include/liner.h`)
 
@@ -120,7 +119,7 @@ BOOL ok = lnr_run(c, my_receive_cb, my_udata);
 
 В репозитории есть сквозные тесты с **двумя разными файлами SQLite** и **`send_to`**: каждая сторона знает о другой **только по адресу** (`add_peer_addr` до `run`), а имена, топики и ключи приходят в hello-ack. Используйте их как канонический рецепт.
 
-- **Место:** [`src/client.rs`](../../src/client.rs), тесты **`isolated_sqlite_two_clients_via_peer_addr`** и **`isolated_sqlite_peer_up_after_sender_run`**.
+- **Место:** [`src/client/tests.rs`](../../src/client/tests.rs), тесты **`isolated_sqlite_two_clients_via_peer_addr`** и **`isolated_sqlite_peer_up_after_sender_run`**.
 - **Запуск:** `cargo test isolated_sqlite_` (выбирает оба теста).
 
 **Шаги (как в `isolated_sqlite_two_clients_via_peer_addr`):**
