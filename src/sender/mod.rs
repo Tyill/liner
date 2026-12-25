@@ -164,8 +164,9 @@ struct WriteStream{
     /// `None` while the slot has no connection. The socket is non-blocking: every write to it
     /// is one step of the sender thread.
     stream: Option<TcpStream>,
-    /// A frame the socket took in part; nothing else is written before its rest is.
-    pending: Option<PendingFrame>,
+    /// Outbound wire buffer for the data socket: coalesces frames up to
+    /// [`settings::WRITE_BUFFER_CAPACITY`] per write and holds any unsent tail on `WouldBlock`.
+    write_buf: WriteBuffer,
     /// At-least-once messages that went back to the store when this connection dropped. The
     /// listener writes its ack on its way down, often after that: the end of the sender thread
     /// takes what the ack covers out of the store again (`ack_stored_messages`).
@@ -204,7 +205,7 @@ impl WriteStream {
             topic: route_topic(""),
             listener_name: String::new(),
             stream: None,
-            pending: None,
+            write_buf: WriteBuffer::default(),
             unacked_stored: false,
             last_send_mess_number: 0,
             last_mess_number: 0,
@@ -221,7 +222,10 @@ impl WriteStream {
         }
     }
     fn sync_unacked_count(&self) {
-        self.unacked_count.store(self.unacked.len(), Ordering::Release);
+        self.unacked_count.store(
+            self.unacked.len() + self.write_buf.message_count(),
+            Ordering::Release,
+        );
     }
     /// Record the listener ACK; returns the unacked messages it covers (caller frees them).
     fn apply_ack(&mut self, last_mess_number: u64) -> Vec<Message> {
@@ -233,13 +237,116 @@ impl WriteStream {
     }
 }
 
-/// A frame (a message, or a ping) that a data socket took only in part: `wire[sent..]` is
-/// still to be written, and it is, before anything else goes to that socket.
-struct PendingFrame {
-    /// The message of the frame; `None` for a ping.
-    mess: Option<Message>,
-    wire: Vec<u8>,
+/// Reusable outbound wire buffer for a non-blocking data socket. Frames are appended into `buf`
+/// and flushed once buffered bytes reach [`settings::WRITE_BUFFER_CAPACITY`] or at the end of a
+/// write step. If the socket returns `WouldBlock`, the unsent tail `buf[sent..]` and the frames
+/// not yet fully written stay here until the socket is writable again.
+#[derive(Default)]
+struct WriteBuffer {
+    buf: Vec<u8>,
     sent: usize,
+    /// `(end_offset_in_buf, mess)` in write order; `None` for a ping frame.
+    /// A frame is completely written once `sent >= end_offset`.
+    frames: VecDeque<(usize, Option<Message>)>,
+}
+
+impl WriteBuffer {
+    fn is_empty(&self) -> bool {
+        self.sent >= self.buf.len() && self.frames.is_empty()
+    }
+
+    fn unsent_len(&self) -> usize {
+        self.buf.len().saturating_sub(self.sent)
+    }
+
+    fn has_messages(&self) -> bool {
+        self.frames.iter().any(|(_, m)| m.is_some())
+    }
+
+    fn message_count(&self) -> usize {
+        self.frames.iter().filter(|(_, m)| m.is_some()).count()
+    }
+
+    fn push_ping_tail(&mut self, wire: &[u8], sent: usize) {
+        self.buf.clear();
+        self.sent = 0;
+        self.buf.extend_from_slice(&wire[sent..]);
+        self.frames.push_back((self.buf.len(), None));
+    }
+
+    fn collect_completed(
+        &mut self,
+        completed: &mut VecDeque<Message>,
+        pong_wait_since: &mut Option<Instant>,
+    ) {
+        while self.frames.front().is_some_and(|(end, _)| *end <= self.sent) {
+            if let Some((_, mess)) = self.frames.pop_front() {
+                match mess {
+                    Some(m) => completed.push_back(m),
+                    None => {
+                        pong_wait_since.get_or_insert_with(Instant::now);
+                    }
+                }
+            }
+        }
+    }
+
+    fn reset_after_drain(&mut self) {
+        self.buf.clear();
+        self.sent = 0;
+        if self.buf.capacity() > settings::WRITE_BUFFER_CAPACITY * 4 {
+            self.buf.shrink_to(settings::WRITE_BUFFER_CAPACITY);
+        }
+    }
+
+    /// Writes `buf[sent..]` to `tcp_stream` until drained (`Ok(true)`) or `WouldBlock` (`Ok(false)`).
+    fn flush(
+        &mut self,
+        tcp_stream: &mut TcpStream,
+        completed: &mut VecDeque<Message>,
+        pong_wait_since: &mut Option<Instant>,
+    ) -> std::io::Result<bool> {
+        while self.sent < self.buf.len() {
+            match tcp_stream.write(&self.buf[self.sent..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WriteZero,
+                        "socket closed",
+                    ));
+                }
+                Ok(len) => {
+                    self.sent += len;
+                    self.collect_completed(completed, pong_wait_since);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => return Ok(false),
+                Err(err) => return Err(err),
+            }
+        }
+        self.collect_completed(completed, pong_wait_since);
+        self.reset_after_drain();
+        Ok(true)
+    }
+
+    fn drain_messages_into(&mut self, dst: &mut VecDeque<Message>) {
+        for (_, mess) in self.frames.drain(..) {
+            if let Some(m) = mess {
+                dst.push_back(m);
+            }
+        }
+        self.reset_after_drain();
+    }
+
+    fn take_messages(&mut self) -> Vec<Message> {
+        let mut out = Vec::with_capacity(self.frames.len());
+        for (_, mess) in self.frames.drain(..) {
+            if let Some(m) = mess {
+                out.push(m);
+            }
+        }
+        self.reset_after_drain();
+        out
+    }
 }
 
 /// Reconnect schedule of one address of the connect queue.
@@ -349,13 +456,13 @@ impl WriteCtx {
     /// Cheap enough to call per send: one flag, and a syscall only when the thread is not
     /// already woken.
     fn wake(&self) {
-        if self.wake_pending.swap(true, Ordering::AcqRel) {
+        if self.wake_pending.swap(true, Ordering::SeqCst) {
             return;
         }
         if let Some(waker) = &self.waker {
             if let Err(err) = waker.wake() {
                 print_error!(&format!("sender waker, {}", err));
-                self.wake_pending.store(false, Ordering::Release);
+                self.wake_pending.store(false, Ordering::SeqCst);
             }
         }
     }

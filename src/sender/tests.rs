@@ -280,7 +280,7 @@ fn write_stream_sends_message_and_clears_queue_for_at_most_once() {
         address: addr.to_string(),
         topic: route_topic("test_topic"),
         listener_name: String::new(),
-        pending: None,
+        write_buf: WriteBuffer::default(),
         unacked_stored: false,
         stream: Some(registered(server)),
         last_send_mess_number: 0,
@@ -352,7 +352,7 @@ fn write_stream_keeps_message_in_queue_for_at_least_once_until_confirmed() {
         address: addr.to_string(),
         topic: route_topic("test_topic"),
         listener_name: String::new(),
-        pending: None,
+        write_buf: WriteBuffer::default(),
         unacked_stored: false,
         stream: Some(registered(server)),
         last_send_mess_number: 0,
@@ -424,7 +424,7 @@ fn max_send_queue_counts_unacked_messages() {
         address: addr.to_string(),
         topic: route_topic("test_topic"),
         listener_name: String::new(),
-        pending: None,
+        write_buf: WriteBuffer::default(),
         unacked_stored: false,
         stream: Some(registered(server)),
         last_send_mess_number: 0,
@@ -498,7 +498,7 @@ fn write_stream_clears_at_least_once_after_confirmed_last_mess_number() {
         address: addr.to_string(),
         topic: route_topic("test_topic"),
         listener_name: String::new(),
-        pending: None,
+        write_buf: WriteBuffer::default(),
         unacked_stored: false,
         stream: Some(registered(server)),
         last_send_mess_number: 0,
@@ -579,7 +579,7 @@ fn write_failure_returns_unacked_to_send_slot_in_order() {
         address: addr.to_string(),
         topic: route_topic("test_topic"),
         listener_name: String::new(),
-        pending: None,
+        write_buf: WriteBuffer::default(),
         unacked_stored: false,
         stream: Some(registered(server)),
         last_send_mess_number: 1,
@@ -1210,7 +1210,7 @@ fn idle_stream_closed_by_peer_requests_close_before_writing() {
         address: addr.to_string(),
         topic: route_topic("test_topic"),
         listener_name: String::new(),
-        pending: None,
+        write_buf: WriteBuffer::default(),
         unacked_stored: false,
         stream: Some(server),
         last_send_mess_number: 1,
@@ -1290,7 +1290,7 @@ fn close_streams_saves_the_frame_a_blocked_write_left_and_the_rest() {
     {
         let s = stream.lock().unwrap();
         assert!(s.is_active, "a frame the socket took in part waits with the connection");
-        assert!(s.pending.is_some());
+        assert!(!s.write_buf.is_empty());
     }
     let slot: Vec<u64> = messages.lock().unwrap()[0]
         .as_ref()
@@ -1305,7 +1305,7 @@ fn close_streams_saves_the_frame_a_blocked_write_left_and_the_rest() {
 
     let s = stream.lock().unwrap();
     assert!(!s.is_active, "nothing is left in flight");
-    assert!(s.pending.is_none(), "the frame in part is void with the connection");
+    assert!(s.write_buf.is_empty(), "the frame in part is void with the connection");
     drop(s);
     let saved = db.lock().unwrap().load_messages_for_sender(&mempool, 5).unwrap();
     let nums: Vec<u64> = saved.iter().map(|m| m.number_mess).collect();
@@ -1368,7 +1368,7 @@ fn check_writable_messages_does_not_panic_on_empty_message_vec() {
         address: "127.0.0.1:0".to_string(),
         topic: route_topic(""),
         listener_name: String::new(),
-        pending: None,
+        write_buf: WriteBuffer::default(),
         unacked_stored: false,
         stream: None,
         last_send_mess_number: 0,
@@ -2133,6 +2133,180 @@ fn append_new_state_emits_store_error_on_corrupt_last_message() {
     assert!(sender.stop().expect("the sender thread").is_ok());
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn write_buffer_coalesces_small_frames_and_resumes_after_would_block() {
+    use std::io::{Read, Write};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut client = StdTcpStream::connect(addr).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+
+    // Fill the loopback socket buffers so the first WriteBuffer flush hits WouldBlock.
+    server.set_nonblocking(true).unwrap();
+    let filler = vec![0xEEu8; 64 * 1024];
+    let mut prefix_len = 0usize;
+    loop {
+        match server.write(&filler) {
+            Ok(0) => break,
+            Ok(n) => prefix_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("filler write failed: {e}"),
+        }
+    }
+
+    let mempool = Arc::new(Mutex::new(Mempool::new()));
+    let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
+    let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
+
+    let mut ws = WriteStream::new();
+    ws.connection_key = 5;
+    ws.address = addr.to_string();
+    ws.stream = Some(TcpStream::from_std(server));
+    ws.has_close_request = false;
+    ws.is_closed = false;
+    let stream = Arc::new(Mutex::new(ws));
+
+    let count = 32usize;
+    let payload = vec![0x5Au8; 4096];
+    let msgs: Vec<Message> = (1..=count as u64)
+        .map(|n| Message::new(mempool.clone(), 5, 7, n, &payload, true).unwrap())
+        .collect();
+    let mut expected = Vec::new();
+    for m in &msgs {
+        assert!(m.append_wire_frame(&mempool, None, &mut expected));
+    }
+    messages.lock().unwrap()[0] = Some(msgs);
+
+    write_step(&stream, &messages, &mempools, &StatusEmitter::new());
+    {
+        let s = stream.lock().unwrap();
+        assert!(s.is_active, "blocked WriteBuffer must leave the stream active");
+        assert!(
+            s.write_buf.message_count() > 1,
+            "multiple small frames must coalesce into WriteBuffer (got {})",
+            s.write_buf.message_count()
+        );
+        assert_eq!(
+            s.unacked_count.load(Ordering::Relaxed),
+            s.unacked.len() + s.write_buf.message_count(),
+            "unacked_count must cover both unacked and buffered at-least-once frames"
+        );
+    }
+    assert!(
+        messages.lock().unwrap()[0].as_ref().is_some_and(|v| !v.is_empty()),
+        "frames past the blocked flush must stay queued in the slot"
+    );
+
+    let expected_len = expected.len();
+    let reader = std::thread::spawn(move || {
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let skipped = std::io::copy(
+            &mut (&mut client).take(prefix_len as u64),
+            &mut std::io::sink(),
+        )
+        .unwrap();
+        assert_eq!(skipped, prefix_len as u64);
+        let mut received = vec![0u8; expected_len];
+        client.read_exact(&mut received).unwrap();
+        received
+    });
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            write_step(&stream, &messages, &mempools, &StatusEmitter::new());
+            let s = stream.lock().unwrap();
+            !s.is_active && messages.lock().unwrap()[0].is_none()
+        }),
+        "write_step did not drain all buffered and queued frames"
+    );
+
+    let received = reader.join().expect("reader thread");
+    assert_eq!(received.len(), expected.len());
+    assert!(received == expected, "wire byte stream mismatch after WouldBlock resume");
+    let s = stream.lock().unwrap();
+    assert!(s.write_buf.is_empty());
+    assert_eq!(s.unacked.len(), count);
+    assert_eq!(s.unacked_count.load(Ordering::Relaxed), count);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn write_buffer_abort_requeues_multiple_buffered_frames_in_order() {
+    use std::io::Write;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _client = StdTcpStream::connect(addr).unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+
+    server.set_nonblocking(true).unwrap();
+    let filler = vec![0xEEu8; 64 * 1024];
+    loop {
+        match server.write(&filler) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("filler write failed: {e}"),
+        }
+    }
+
+    let mempool = Arc::new(Mutex::new(Mempool::new()));
+    let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![None]));
+    let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        crate::store::sqlite::Sqlite::new("sender_write_buf_abort_test", ":memory:").unwrap(),
+    ));
+
+    let mut ws = WriteStream::new();
+    ws.connection_key = 5;
+    ws.address = addr.to_string();
+    ws.stream = Some(TcpStream::from_std(server));
+    ws.has_close_request = false;
+    ws.is_closed = false;
+    let stream = Arc::new(Mutex::new(ws));
+    let streams: WriteStreamList = vec![stream.clone()];
+
+    let count = 32usize;
+    let payload = vec![0xA5u8; 4096];
+    messages.lock().unwrap()[0] = Some(
+        (1..=count as u64)
+            .map(|n| Message::new(mempool.clone(), 5, 7, n, &payload, true).unwrap())
+            .collect(),
+    );
+
+    let mut ctx = test_ctx(db.clone(), messages.clone(), mempools.clone(), StatusEmitter::new());
+    write_step(&stream, &messages, &mempools, &StatusEmitter::new());
+    {
+        let s = stream.lock().unwrap();
+        assert!(s.is_active);
+        assert!(
+            s.write_buf.message_count() > 1,
+            "multiple frames must remain in WriteBuffer on blocked flush (got {})",
+            s.write_buf.message_count()
+        );
+    }
+
+    ctx.addrs_new = Arc::new(Mutex::new(Vec::new()));
+    ctx.slot_connection_keys = Arc::new(Mutex::new(vec![5]));
+    close_streams(&streams, &ctx);
+
+    let s = stream.lock().unwrap();
+    assert!(!s.is_active);
+    assert!(s.write_buf.is_empty());
+    drop(s);
+
+    let saved = db.lock().unwrap().load_messages_for_sender(&mempool, 5).unwrap();
+    let nums: Vec<u64> = saved.iter().map(|m| m.number_mess).collect();
+    assert_eq!(
+        nums,
+        (1..=count as u64).collect::<Vec<_>>(),
+        "abort must persist buffered frames before queued frames in ascending order"
+    );
 }
 
 #[cfg(test)]
