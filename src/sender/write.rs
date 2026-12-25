@@ -705,7 +705,15 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
         }
     }
     let connection_key = addr.connection_key;
-    match ctx.db.lock().unwrap_or_else(|e| e.into_inner()).load_messages_for_sender(&mempool, connection_key){
+    // The store lock is released before the result is handled: the error is reported to
+    // `status_cb` and the log, and both may call back into the store. The lines the store
+    // raises itself are deferred the same way, until the lock is released.
+    let loaded = {
+        let _log = crate::log::Deferring::enter();
+        let mut store = ctx.db.lock().unwrap_or_else(|e| e.into_inner());
+        store.load_messages_for_sender(&mempool, connection_key)
+    };
+    match loaded {
         Ok(mut mess_from_db) => {
             let mut mess_lock = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = mess_lock.get_mut(ix) {
@@ -749,7 +757,12 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
         }
     }
     let mut last_ack_mess_number: u64 = 0;
-    if let Ok(num) = ctx.db.lock().unwrap_or_else(|e| e.into_inner()).get_last_mess_number_for_sender(connection_key){
+    let last_number = ctx
+        .db
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_last_mess_number_for_sender(connection_key);
+    if let Ok(num) = last_number {
         last_ack_mess_number = num;
     }else{
         print_error!(format!("couldn't db.get_last_mess_number_for_sender {}", addr.address));
@@ -1385,11 +1398,17 @@ pub(super) fn check_streams_close(streams: &WriteStreamList, ctx: &WriteCtx){
     }
 }
 
-fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
+pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
                    ix: usize, connection_key: i32, mempools: &Arc<Mutex<MempoolList>>,
                    status_emitter: &StatusEmitter){
     let mut last_send_mess_number: u64 = 0;
-    if let Ok(num) = db.lock().unwrap_or_else(|e| e.into_inner()).get_last_mess_number_for_sender(connection_key){
+    // Both store calls below end their lock before the error is reported: `status_cb` and the
+    // log callback may call back into the store.
+    let last_number = db
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_last_mess_number_for_sender(connection_key);
+    if let Ok(num) = last_number {
         last_send_mess_number = num;
     }else{
         print_error!(format!("couldn't db.get_last_mess_number_for_sender, connection_key {}", connection_key));
@@ -1425,11 +1444,12 @@ fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
     }
 
     if !to_save.is_empty() {
-        if let Err(err) = db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .save_messages_from_sender(&mempool, connection_key, to_save)
-        {
+        let saved = {
+            let _log = crate::log::Deferring::enter();
+            let mut store = db.lock().unwrap_or_else(|e| e.into_inner());
+            store.save_messages_from_sender(&mempool, connection_key, to_save)
+        };
+        if let Err(err) = saved {
             print_error!(&format!(
                 "db.save_messages_from_sender, connection_key {}, err {}",
                 connection_key, err
@@ -1464,7 +1484,13 @@ fn ack_stored_messages(db: &Arc<Mutex<dyn Store>>, mempools: &Arc<Mutex<MempoolL
             return;
         }
     };
-    let stored = db.lock().unwrap_or_else(|e| e.into_inner()).load_messages_for_sender(&mempool, connection_key);
+    // The lines the store raises itself are deferred until its lock is released: the log
+    // callback may call back into the store.
+    let stored = {
+        let _log = crate::log::Deferring::enter();
+        let mut store = db.lock().unwrap_or_else(|e| e.into_inner());
+        store.load_messages_for_sender(&mempool, connection_key)
+    };
     match stored {
         Ok(stored) => save_mess_to_db(stored, db, ix, connection_key, mempools, status_emitter),
         Err(err) => {

@@ -225,6 +225,12 @@ impl StatusEmitter {
             ));
             return;
         }
+        // This thread holds a lock of the client that the callback may need (see `defer`).
+        // Queued here, the status is delivered when the last `Defer` of this thread ends.
+        if self.is_deferred() {
+            self.queue_status(kind, topic, peer, message);
+            return;
+        }
         // Another thread holds the flag: this thread neither calls the callback nor waits.
         let Some(flag) = self.enter_status_cb() else {
             self.defer_status(kind, topic, peer, message);
@@ -280,10 +286,10 @@ impl StatusEmitter {
         self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).cb
     }
 
-    /// Another thread holds the flag: keep the status for the drain.
-    fn defer_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
+    /// Keep the status for whoever holds or takes the "callback is running" flag.
+    fn queue_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
         #[cfg(test)]
-        junction_hooks::before_push(self.hook_key());
+        junction_hooks::before_push(self.key());
         self.shared
             .pending
             .lock()
@@ -294,6 +300,11 @@ impl StatusEmitter {
                 peer: peer.to_owned(),
                 message: message.to_owned(),
             });
+    }
+
+    /// Another thread holds the flag: keep the status for the drain.
+    fn defer_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
+        self.queue_status(kind, topic, peer, message);
         // The holder may have released the flag between our attempt and the push. Take it over,
         // otherwise this status would wait for the next emit on any thread.
         if let Some(flag) = self.enter_status_cb() {
@@ -311,7 +322,7 @@ impl StatusEmitter {
             );
             if batch.is_empty() {
                 #[cfg(test)]
-                junction_hooks::after_empty_take(self.hook_key());
+                junction_hooks::after_empty_take(self.key());
                 // Nothing queued. Release the flag, then look once more: a status pushed in
                 // between by a thread that saw the flag taken must not wait for the next emit.
                 drop(flag);
@@ -337,12 +348,73 @@ impl StatusEmitter {
         }
     }
 
-    /// Test-only: identifies this emitter for `junction_hooks`.
-    #[cfg(test)]
-    fn hook_key(&self) -> usize {
+    /// Identifies this emitter: the address of its shared state. The key of its deferral
+    /// depth, and of the test-only `junction_hooks`.
+    fn key(&self) -> usize {
         Arc::as_ptr(&self.shared) as usize
     }
 
+    /// While the returned guard lives, a status this emitter raises on this thread is queued,
+    /// not delivered: the thread holds a lock of the client (state or store) that the user's
+    /// `status_cb` may need for a call of its own. The end of the outermost guard of this
+    /// emitter delivers the queue.
+    pub fn defer(&self) -> Defer<'_> {
+        DEFER_DEPTH.with(|depth| {
+            *depth.borrow_mut().entry(self.key()).or_insert(0) += 1;
+        });
+        Defer { emitter: self }
+    }
+
+    /// Per emitter, not per thread: another client's status raised on this thread (from the
+    /// log callback of the client that holds the guard) is not delayed by it. That client
+    /// would never drain a queue of its own that nobody delivers to.
+    fn is_deferred(&self) -> bool {
+        DEFER_DEPTH.with(|depth| depth.borrow().get(&self.key()).is_some_and(|n| *n != 0))
+    }
+}
+
+
+/// Ends the deferral of this emitter on this thread. The outermost guard delivers the queued
+/// statuses; the lock that required the deferral is released by then (the guard is dropped
+/// after it). A status queued by another thread in the meantime is delivered with them.
+impl Drop for Defer<'_> {
+    fn drop(&mut self) {
+        let key = self.emitter.key();
+        let outermost = DEFER_DEPTH.with(|depth| {
+            let mut depth = depth.borrow_mut();
+            match depth.get_mut(&key) {
+                Some(remaining) if *remaining > 1 => {
+                    *remaining -= 1;
+                    false
+                }
+                Some(_) => {
+                    depth.remove(&key);
+                    true
+                }
+                None => false,
+            }
+        });
+        if !outermost {
+            return;
+        }
+        if let Some(flag) = self.emitter.enter_status_cb() {
+            self.emitter.drain_pending(flag);
+        }
+    }
+}
+
+thread_local! {
+    /// Deferral depth of this thread, per emitter (`StatusEmitter::key`).
+    static DEFER_DEPTH: std::cell::RefCell<HashMap<usize, usize>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// See [`StatusEmitter::defer`].
+pub struct Defer<'a> {
+    emitter: &'a StatusEmitter,
+}
+
+impl StatusEmitter {
     /// Takes this client's "callback is running" flag, shared by all threads.
     /// `None` while another thread holds it: the caller queues its status instead.
     fn enter_status_cb(&self) -> Option<StatusCbFlag<'_>> {
@@ -378,18 +450,20 @@ fn in_status_cb() -> bool {
 
 /// Keeps [`in_status_cb`] set until dropped, so a status raised on the same thread while the
 /// callback runs goes to the error log instead of starting a new callback after it returns.
-struct StatusCbGuard;
+/// Restores the previous value: the callback of another client can run nested on this thread
+/// (the end of its status deferral, reached from this callback); its return must not report
+/// this callback as ended.
+struct StatusCbGuard(bool);
 
 impl StatusCbGuard {
     fn enter() -> Self {
-        IN_STATUS_CB.with(|flag| flag.set(true));
-        Self
+        Self(IN_STATUS_CB.with(|flag| flag.replace(true)))
     }
 }
 
 impl Drop for StatusCbGuard {
     fn drop(&mut self) {
-        IN_STATUS_CB.with(|flag| flag.set(false));
+        IN_STATUS_CB.with(|flag| flag.set(self.0));
     }
 }
 
@@ -803,7 +877,7 @@ mod tests {
             .expect("status_cb must start on the holder thread");
 
         // From now on the holder pauses at the empty take, before it releases the flag.
-        junction_hooks::arm(Junction::EmptyTake, emitter.hook_key());
+        junction_hooks::arm(Junction::EmptyTake, emitter.key());
         go_tx.send(()).expect("the holder waits for the answer");
         junction_hooks::wait_paused(Junction::EmptyTake);
         // The holder: the queue is empty, the flag is still held.
@@ -850,7 +924,7 @@ mod tests {
 
         // The queuing thread saw the flag taken (the holder is inside status_cb) and pauses
         // before the push.
-        junction_hooks::arm(Junction::BeforePush, emitter.hook_key());
+        junction_hooks::arm(Junction::BeforePush, emitter.key());
         let queuer_emitter = emitter.clone();
         let queuer = std::thread::spawn(move || queuer_emitter.emit(2, "topic", "peer", "message"));
         junction_hooks::wait_paused(Junction::BeforePush);

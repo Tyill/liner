@@ -1453,6 +1453,168 @@ fn ping_between_data_frames_is_answered_with_the_same_frame() {
     );
 }
 
+/// The store errors of the listener reach the log callback after the store lock is released:
+/// a getter of the client called from the callback (`pending_count` and the like) takes the
+/// same lock, and held by the thread that reports the error it is never released.
+#[cfg(feature = "sqlite")]
+#[test]
+fn listener_store_errors_reach_log_cb_without_the_store_lock() {
+    use crate::store::sqlite::Sqlite;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct RestoreLogCb;
+    impl Drop for RestoreLogCb {
+        fn drop(&mut self) {
+            crate::log::set_log_cb(None, crate::UData::null());
+        }
+    }
+
+    static STORE_FREE: AtomicBool = AtomicBool::new(true);
+    static LOG_LINES: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn lock_store_from_log_cb(_msg: *const i8, udata: *mut libc::c_void) {
+        let db = unsafe { &*(udata as *const Arc<Mutex<dyn Store>>) };
+        LOG_LINES.fetch_add(1, Ordering::SeqCst);
+        if db.try_lock().is_err() {
+            STORE_FREE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    let _hook_lock = crate::log::test_log_hook_lock();
+    let _restore = RestoreLogCb;
+
+    let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "liner_log_cb_lock_{}_{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("store.db");
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        Sqlite::new("log_cb_lock_test", db_path.to_str().unwrap()).unwrap(),
+    ));
+    let db_ptr = crate::UData((&db as *const Arc<Mutex<dyn Store>>) as *mut libc::c_void);
+    crate::log::set_log_cb(Some(lock_store_from_log_cb), db_ptr);
+    let ctx = ReadCtx {
+        peers: Arc::new(Mutex::new(Vec::new())),
+        db: db.clone(),
+        receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
+        internal_topic_key: Arc::new(AtomicI32::new(-1)),
+        listener_topic: Arc::new(Mutex::new(HashMap::new())),
+        status_emitter: StatusEmitter::new(),
+    };
+    let lines = |step: &str| {
+        assert!(
+            STORE_FREE.load(Ordering::SeqCst),
+            "log_cb ran while the thread reporting the store error held the store lock ({step})"
+        );
+    };
+
+    // The stored ack cannot be written.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("DROP TABLE conn_mess_number", [])
+        .unwrap();
+    let slot = PeerSlot::new(42);
+    {
+        let mut s = slot.state.lock().unwrap();
+        s.sender_topic = topic_cstring("s");
+        s.last_mess_num = 7;
+        s.last_mess_num_saved = 5;
+    }
+    let peers: PeerList = Arc::new(Mutex::new(vec![slot]));
+    let open = Arc::new(AtomicBool::new(false));
+    update_last_mess_number(&peers, &db, &ctx.status_emitter, &open);
+    lines("update_last_mess_number");
+
+    // The stored ack cannot be read at the start of a session.
+    let mut cursor = 0;
+    assert!(matches!(
+        start_session(&PeerSlot::new(43), &mut cursor, &ctx),
+        SessionStart::StoreError
+    ));
+    lines("start_session");
+
+    // The sender cannot be registered by its hello.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch("DROP TABLE conn_sender")
+        .unwrap();
+    let mut h = Harness::from_ctx(ctx);
+    let _peer = connect_and_send(h.addr(), 43, 1);
+    h.pump_until(|h| h.conns.seq == 1 && h.conns.map.is_empty());
+    lines("attach");
+    assert!(
+        LOG_LINES.load(Ordering::SeqCst) >= 3,
+        "the three store errors were not logged ({})",
+        LOG_LINES.load(Ordering::SeqCst)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn update_last_mess_number_reports_a_store_error_without_the_store_lock() {
+    use std::sync::atomic::AtomicBool;
+    use crate::store::sqlite::Sqlite;
+
+    static STORE_FREE: AtomicBool = AtomicBool::new(false);
+
+    // What a getter of the client does from `status_cb` (`pending_count` and the like): it
+    // takes the store lock. Held by the thread that reports the error, it is never released.
+    extern "C" fn lock_store_from_status_cb(
+        _kind: libc::c_int,
+        _topic: *const libc::c_char,
+        _peer: *const libc::c_char,
+        _message: *const libc::c_char,
+        udata: *mut libc::c_void,
+    ) {
+        let db = unsafe { &*(udata as *const Arc<Mutex<dyn Store>>) };
+        STORE_FREE.store(db.try_lock().is_ok(), Ordering::SeqCst);
+    }
+
+    let db_path = std::env::temp_dir().join(format!(
+        "liner_status_lock_test_{}.sqlite",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&db_path);
+    let db_str = db_path.to_str().unwrap().to_string();
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        Sqlite::new("status_lock_test", &db_str).unwrap(),
+    ));
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("DROP TABLE conn_mess_number", []).unwrap();
+    }
+
+    let slot = PeerSlot::new(42);
+    {
+        let mut s = slot.state.lock().unwrap();
+        s.sender_topic = topic_cstring("s");
+        s.last_mess_num = 7;
+        s.last_mess_num_saved = 5;
+    }
+    let peers: PeerList = Arc::new(Mutex::new(vec![slot]));
+
+    let emitter = StatusEmitter::new();
+    emitter.set_callback(
+        Some(lock_store_from_status_cb),
+        UData(&db as *const Arc<Mutex<dyn Store>> as *mut libc::c_void),
+    );
+
+    let open = Arc::new(AtomicBool::new(false));
+    update_last_mess_number(&peers, &db, &emitter, &open);
+    assert!(
+        STORE_FREE.load(Ordering::SeqCst),
+        "status_cb ran while the thread reporting the store error held the store lock"
+    );
+
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(format!("{}-wal", db_str));
+    let _ = std::fs::remove_file(format!("{}-shm", db_str));
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
 fn update_last_mess_number_skips_status_callback_when_closed() {
@@ -2429,3 +2591,155 @@ pub fn test_force_listener_new_error() -> ForceListenerNewErrorGuard {
     FORCE_LISTENER_NEW_ERR.with(|flag| flag.set(true));
     ForceListenerNewErrorGuard
 }
+#[cfg(feature = "sqlite")]
+#[test]
+/// A store error of the listener paths that write to the store reaches `log_cb` after the
+/// store lock with no status deferral left on the thread: a status the log callback raises
+/// is delivered at once, from inside the log callback, not queued for a deferral that may
+/// belong to a thread which never drains it.
+fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
+    use crate::store::sqlite::Sqlite;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    struct RestoreLogCb;
+    impl Drop for RestoreLogCb {
+        fn drop(&mut self) {
+            crate::log::set_log_cb(None, crate::UData::null());
+        }
+    }
+
+    struct Ctx {
+        emitter: StatusEmitter,
+        in_log: AtomicBool,
+        log_calls: AtomicUsize,
+        status_total: AtomicUsize,
+        status_during_log: AtomicUsize,
+    }
+    unsafe impl Sync for Ctx {}
+
+    extern "C" fn on_status(
+        kind: libc::c_int,
+        _topic: *const libc::c_char,
+        _peer: *const libc::c_char,
+        _message: *const libc::c_char,
+        udata: *mut libc::c_void,
+    ) {
+        if kind != 999 {
+            return;
+        }
+        let ctx = unsafe { &*(udata as *const Ctx) };
+        ctx.status_total.fetch_add(1, Ordering::SeqCst);
+        if ctx.in_log.load(Ordering::SeqCst) {
+            ctx.status_during_log.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    extern "C" fn on_log(_msg: *const i8, udata: *mut libc::c_void) {
+        let ctx = unsafe { &*(udata as *const Ctx) };
+        ctx.log_calls.fetch_add(1, Ordering::SeqCst);
+        ctx.in_log.store(true, Ordering::SeqCst);
+        ctx.emitter.emit(999, "probe4", "", "raised_from_log_cb");
+        ctx.in_log.store(false, Ordering::SeqCst);
+    }
+
+    let _hook_lock = crate::log::test_log_hook_lock();
+    let _restore = RestoreLogCb;
+
+    let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("liner_probe4_{}_{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("store.db");
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        Sqlite::new("probe4_test", db_path.to_str().unwrap()).unwrap(),
+    ));
+
+    let emitter = StatusEmitter::new();
+    let state = Box::new(Ctx {
+        emitter: emitter.clone(),
+        in_log: AtomicBool::new(false),
+        log_calls: AtomicUsize::new(0),
+        status_total: AtomicUsize::new(0),
+        status_during_log: AtomicUsize::new(0),
+    });
+    let udata_ptr = (&*state as *const Ctx) as *mut libc::c_void;
+    emitter.set_callback(Some(on_status), UData(udata_ptr));
+    crate::log::set_log_cb(Some(on_log), UData(udata_ptr));
+
+    let read_ctx = ReadCtx {
+        peers: Arc::new(Mutex::new(Vec::new())),
+        db: db.clone(),
+        receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
+        internal_topic_key: Arc::new(AtomicI32::new(-1)),
+        listener_topic: Arc::new(Mutex::new(HashMap::new())),
+        status_emitter: emitter.clone(),
+    };
+
+    let check_step = |step: &str, prev_logs: usize, prev_total: usize, prev_during: usize| {
+        let d_logs = state.log_calls.load(Ordering::SeqCst) - prev_logs;
+        let d_total = state.status_total.load(Ordering::SeqCst) - prev_total;
+        let d_during = state.status_during_log.load(Ordering::SeqCst) - prev_during;
+        assert!(d_logs >= 1, "{step}: log_cb was not invoked");
+        assert_eq!(
+            d_during, d_total,
+            "{step}: every status raised in log_cb is delivered at once, inside it"
+        );
+        assert!(d_total >= 1, "{step}: status raised in log_cb was never delivered");
+    };
+
+    // 1. update_last_mess_number
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("DROP TABLE conn_mess_number", [])
+        .unwrap();
+    let slot = PeerSlot::new(42);
+    {
+        let mut s = slot.state.lock().unwrap();
+        s.sender_topic = topic_cstring("s");
+        s.last_mess_num = 7;
+        s.last_mess_num_saved = 5;
+    }
+    let peers: PeerList = Arc::new(Mutex::new(vec![slot]));
+    let open = Arc::new(AtomicBool::new(false));
+    let (pl, pt, pd) = (
+        state.log_calls.load(Ordering::SeqCst),
+        state.status_total.load(Ordering::SeqCst),
+        state.status_during_log.load(Ordering::SeqCst),
+    );
+    update_last_mess_number(&peers, &db, &read_ctx.status_emitter, &open);
+    check_step("update_last_mess_number", pl, pt, pd);
+
+    // 2. start_session
+    let (pl, pt, pd) = (
+        state.log_calls.load(Ordering::SeqCst),
+        state.status_total.load(Ordering::SeqCst),
+        state.status_during_log.load(Ordering::SeqCst),
+    );
+    let mut cursor = 0;
+    assert!(matches!(
+        start_session(&PeerSlot::new(43), &mut cursor, &read_ctx),
+        SessionStart::StoreError
+    ));
+    check_step("start_session", pl, pt, pd);
+
+    // 3. attach
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch("DROP TABLE conn_sender")
+        .unwrap();
+    let (pl, pt, pd) = (
+        state.log_calls.load(Ordering::SeqCst),
+        state.status_total.load(Ordering::SeqCst),
+        state.status_during_log.load(Ordering::SeqCst),
+    );
+    let mut h = Harness::from_ctx(read_ctx);
+    let _peer = connect_and_send(h.addr(), 43, 1);
+    h.pump_until(|h| h.conns.seq == 1 && h.conns.map.is_empty());
+    check_step("attach", pl, pt, pd);
+
+    crate::log::set_log_cb(None, crate::UData::null());
+    emitter.set_callback(None, UData::null());
+    drop(h);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

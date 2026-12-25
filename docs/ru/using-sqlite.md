@@ -93,9 +93,8 @@ assert!(c.run(Box::new(|_to, _from, _data| { /* … */ })));
 После успешного **`run`** у **`Liner`** можно вызывать:
 
 - **`bound_listen_addr()`** → `Option<String>` — реальный адрес привязки, если использовали порт **`0`** (чтобы передать его в `add_peer_addr` пира).
-- **`unique_name()`** → `String` — имя, которое этот клиент посылает в hello-кадре.
 
-Те же аксессоры есть у **`Client`** (`bound_listen_addr` / `unique_name` возвращают `Option<String>` / `&str`).
+У **`Client`** есть тот же аксессор и ещё один: `bound_listen_addr` → `Option<String>`, `unique_name` → `&str` (имя, которое этот клиент посылает в hello-кадре).
 
 ### C (`include/liner.h`)
 

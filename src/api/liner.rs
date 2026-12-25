@@ -127,9 +127,9 @@ impl Liner {
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn set_log_callback(cb: Option<extern "C" fn(*const i8, *mut libc::c_void)>, udata: *mut libc::c_void) {
+    pub fn set_log_callback(cb: Option<extern "C" fn(*const i8, *mut libc::c_void)>, udata: *mut libc::c_void) -> bool {
         unsafe {
-            lnr_set_log_cb(cb, udata);
+            lnr_set_log_cb(cb, udata)
         }
     }
 

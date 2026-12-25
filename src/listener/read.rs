@@ -8,11 +8,19 @@ impl Slots {
     /// `None` when the store fails: a key that cannot be registered is not trusted, and a store
     /// failing here fails again in `start_session` right after.
     pub(super) fn attach(&mut self, hello: &Hello, ctx: &ReadCtx) -> Option<(Arc<PeerSlot>, SessionStart)> {
-        let connection_key = {
-            let mut db = ctx.db.lock().unwrap_or_else(|e| e.into_inner());
-            match db.register_sender_hello(hello.name(), hello.topic(), hello.addr()) {
-                Ok(key) => key,
-                Err(err) => {
+        // The store error is reported once the store lock is released: the log callback may
+        // call back into the store, and so may the `status_cb` raised by the log callback.
+        // The status deferral ends here for the same reason: it is not held while `log_cb` runs.
+        let registered = {
+            let _defer = ctx.status_emitter.defer();
+            ctx.db
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .register_sender_hello(hello.name(), hello.topic(), hello.addr())
+        };
+        let connection_key = match registered {
+            Ok(key) => key,
+            Err(err) => {
                     print_error!(&format!("couldn't register sender {}: {}", hello.name(), err));
                     if ctx.status_emitter.is_enabled() {
                         let err_s = err.to_string();
@@ -26,7 +34,6 @@ impl Slots {
                     }
                     return None;
                 }
-            }
         };
         let entry = self.entries.entry(connection_key).or_insert_with(|| {
             let slot = PeerSlot::new(connection_key);
@@ -159,6 +166,12 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
 /// queued messages are dropped and batches already taken by the receive thread no longer move
 /// the ack.
 pub(super) fn start_session(slot: &PeerSlot, cursor: &mut u64, ctx: &ReadCtx) -> SessionStart {
+    // The log lines raised under the store lock (a store error, a reset) are delivered
+    // after it is released: the log callback may call back into the store. The guards are
+    // dropped in reverse order, so the log lines go last: `log_cb` does not run inside the
+    // status deferral, and a status it raises is delivered at once.
+    let _log = crate::log::Deferring::enter();
+    let _defer = ctx.status_emitter.defer();
     // Lock order: db, then slot.state. The db stays locked through the compare: an ack
     // written in between would otherwise look like a reset.
     let mut db = ctx.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -232,27 +245,31 @@ pub(super) fn update_last_mess_number(peers: &PeerList,
     }
     // (slot, epoch, written ack or `None` when the store was reset under us)
     let mut succeeded: Vec<(Arc<PeerSlot>, u64, Option<u64>)> = Vec::with_capacity(updates.len());
+    // Store errors, reported after the store lock is released with no status deferral left on
+    // this thread: the log callback may call back into the store, and a status it raises is
+    // delivered at once.
+    let mut failed: Vec<(Arc<PeerSlot>, Arc<CString>, String)> = Vec::new();
     {
         let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
         for (slot, saved, last_mess_num, epoch, sender_topic) in updates {
             let connection_key = slot.connection_key;
             match db.set_last_mess_number_from_listener(connection_key, saved, last_mess_num) {
                 Ok(written) => succeeded.push((slot, epoch, written.then_some(last_mess_num))),
-                Err(err) => {
-                    print_error!(&format!("couldn't db.set_last_mess_number: {}", err));
-                    if !is_close.load(Ordering::Acquire) && status_emitter.is_enabled() {
-                        let ck = connection_key.to_string();
-                        let err_s = err.to_string();
-                        status_emitter.emit_msg(
-                            LNR_LISTENER_STORE_ERROR,
-                            sender_topic.to_str().unwrap_or(""),
-                            "",
-                            StatusMsg::SetLastMessNumberFromListener,
-                            &[&ck, &err_s],
-                        );
-                    }
-                }
+                Err(err) => failed.push((slot, sender_topic, err.to_string())),
             }
+        }
+    }
+    for (slot, sender_topic, err_s) in failed {
+        print_error!(&format!("couldn't db.set_last_mess_number: {}", err_s));
+        if !is_close.load(Ordering::Acquire) && status_emitter.is_enabled() {
+            let ck = slot.connection_key.to_string();
+            status_emitter.emit_msg(
+                LNR_LISTENER_STORE_ERROR,
+                sender_topic.to_str().unwrap_or(""),
+                "",
+                StatusMsg::SetLastMessNumberFromListener,
+                &[&ck, &err_s],
+            );
         }
     }
     for (slot, epoch, written) in succeeded {

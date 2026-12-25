@@ -35,6 +35,102 @@ fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     false
 }
 
+/// The store errors of `save_mess_to_db` reach `status_cb` and the log callback after the
+/// store lock is released: a getter of the client called from either callback (`pending_count`
+/// and the like) takes the same lock.
+#[cfg(feature = "sqlite")]
+#[test]
+fn save_mess_to_db_reports_store_errors_without_the_store_lock() {
+    struct RestoreLogCb;
+    impl Drop for RestoreLogCb {
+        fn drop(&mut self) {
+            crate::log::set_log_cb(None, crate::UData::null());
+        }
+    }
+
+    static STORE_FREE: AtomicBool = AtomicBool::new(true);
+    static STATUSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static LOG_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn note(lock: std::sync::TryLockResult<std::sync::MutexGuard<'_, dyn Store>>) {
+        if lock.is_err() {
+            STORE_FREE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    extern "C" fn lock_store_from_status_cb(
+        _kind: i32,
+        _topic: *const i8,
+        _peer: *const i8,
+        _message: *const i8,
+        udata: *mut libc::c_void,
+    ) {
+        let db = unsafe { &*(udata as *const Arc<Mutex<dyn Store>>) };
+        STATUSES.fetch_add(1, Ordering::SeqCst);
+        note(db.try_lock());
+    }
+
+    extern "C" fn lock_store_from_log_cb(_msg: *const i8, udata: *mut libc::c_void) {
+        let db = unsafe { &*(udata as *const Arc<Mutex<dyn Store>>) };
+        LOG_LINES.fetch_add(1, Ordering::SeqCst);
+        note(db.try_lock());
+    }
+
+    let _hook_lock = crate::log::test_log_hook_lock();
+    let _restore = RestoreLogCb;
+
+    let pid = std::process::id();
+    let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let db_path = std::env::temp_dir().join(format!("liner_save_mess_lock_{pid}_{nanos}.sqlite"));
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        crate::store::sqlite::Sqlite::new("save_mess_lock_test", db_path.to_str().unwrap())
+            .unwrap(),
+    ));
+    let mempool = Arc::new(Mutex::new(Mempool::new()));
+    let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
+    let emitter = StatusEmitter::new();
+    let db_ptr = || {
+        crate::UData((&db as *const Arc<Mutex<dyn Store>>) as *mut libc::c_void)
+    };
+    emitter.set_callback(Some(lock_store_from_status_cb), db_ptr());
+    crate::log::set_log_cb(Some(lock_store_from_log_cb), db_ptr());
+    let save = || {
+        let mess = vec![Message::new(mempool.clone(), 5, 7, 1, b"store me", true).unwrap()];
+        super::write::save_mess_to_db(mess, &db, 0, 5, &mempools, &emitter);
+    };
+
+    // The stored ack cannot be read: reported, the save itself goes on.
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute("DROP TABLE conn_mess_number", [])
+        .unwrap();
+    save();
+    assert_eq!(STATUSES.load(Ordering::SeqCst), 1, "the unreadable ack is not reported");
+    assert!(
+        LOG_LINES.load(Ordering::SeqCst) >= 1,
+        "the unreadable ack is not logged"
+    );
+    assert!(
+        STORE_FREE.load(Ordering::SeqCst),
+        "a callback ran while the thread reporting the store error held the store lock"
+    );
+
+    // The save fails (the ack is still unreadable: two reports this time).
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch("DROP TABLE conn_messages")
+        .unwrap();
+    save();
+    assert_eq!(STATUSES.load(Ordering::SeqCst), 3, "the failed save is not reported");
+    assert!(LOG_LINES.load(Ordering::SeqCst) >= 3, "the failed save is not logged");
+    assert!(
+        STORE_FREE.load(Ordering::SeqCst),
+        "a callback ran while the thread reporting the store error held the store lock"
+    );
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
 /// A slot that lost its connection while it waited for room in the socket buffer keeps no
 /// writability interest. With the stale flag the next connection of the slot is taken for
 /// already registered for writing and creeps until something else wakes the poll
@@ -1507,7 +1603,7 @@ fn thread_retries_after_a_hello_timeout() {
         thread::sleep(Duration::from_millis(2));
     }
     stop.store(true, Ordering::Release);
-    drop(peer.join().unwrap());
+    let _ = peer.join().unwrap();
     assert!(sender.stop().expect("the sender thread").is_ok());
     assert!(
         stamps.len() >= 3,

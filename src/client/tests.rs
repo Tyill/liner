@@ -3904,6 +3904,393 @@ fn concurrent_stop_waits_for_active_receive_cb() {
 
 #[cfg(feature = "sqlite")]
 #[test]
+/// A log line raised under the state lock of a client reaches `log_cb` after the lock and
+/// after the status deferral of that client ended: a status the log callback raises, on the
+/// same client or on another one, is delivered at once. With a deferral shared by the whole
+/// thread, the status of the other client was queued for a thread that never delivers it.
+fn status_raised_by_log_cb_under_a_state_lock_is_delivered_at_once() {
+    use std::sync::atomic::AtomicUsize;
+    struct RestoreLogCb;
+    impl Drop for RestoreLogCb {
+        fn drop(&mut self) {
+            crate::log::set_log_cb(None, UData::null());
+        }
+    }
+
+    struct Ctx {
+        guarded: *const Client,
+        other: *const Client,
+        own_statuses: AtomicUsize,
+        other_statuses: AtomicUsize,
+        /// Both statuses were delivered before the log callback returned.
+        at_once: AtomicBool,
+    }
+    // The clients are not run: only their emitters are used.
+    unsafe impl Sync for Ctx {}
+
+    extern "C" fn status_counter(
+        _kind: i32,
+        _topic: *const libc::c_char,
+        _peer: *const libc::c_char,
+        _message: *const libc::c_char,
+        udata: *mut libc::c_void,
+    ) {
+        unsafe { &*(udata as *const AtomicUsize) }.fetch_add(1, Ordering::SeqCst);
+    }
+
+    extern "C" fn emit_from_log_cb(_msg: *const i8, udata: *mut libc::c_void) {
+        let ctx = unsafe { &*(udata as *const Ctx) };
+        unsafe {
+            (*ctx.guarded).inner.status_emitter.emit(0, "t", "", "from log_cb: guarded");
+            (*ctx.other).inner.status_emitter.emit(0, "t", "", "from log_cb: other");
+        }
+        ctx.at_once.store(
+            ctx.own_statuses.load(Ordering::SeqCst) == 1
+                && ctx.other_statuses.load(Ordering::SeqCst) == 1,
+            Ordering::SeqCst,
+        );
+    }
+
+    let _hook_lock = crate::log::test_log_hook_lock();
+    let _run_lock = client_run_test_lock();
+    let _restore = RestoreLogCb;
+
+    let pid = std::process::id();
+    let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("liner_log_cb_status_{pid}_{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("shared.sqlite");
+    let db = db.to_str().unwrap();
+    let guarded = Client::new_sqlite(&format!("lstat_g_{pid}_{nanos}"), "lstat_g", "127.0.0.1:0", db)
+        .expect("guarded");
+    let other = Client::new_sqlite(&format!("lstat_o_{pid}_{nanos}"), "lstat_o", "127.0.0.1:0", db)
+        .expect("other");
+    let ctx = Box::new(Ctx {
+        guarded: std::ptr::from_ref(&guarded),
+        other: std::ptr::from_ref(&other),
+        own_statuses: AtomicUsize::new(0),
+        other_statuses: AtomicUsize::new(0),
+        at_once: AtomicBool::new(false),
+    });
+    for (client, counter) in [(&guarded, &ctx.own_statuses), (&other, &ctx.other_statuses)] {
+        assert!(client.set_status_cb(
+            Some(status_counter),
+            UData(counter as *const AtomicUsize as *mut libc::c_void)
+        ));
+    }
+    crate::log::set_log_cb(
+        Some(emit_from_log_cb),
+        UData((&*ctx as *const Ctx) as *mut libc::c_void),
+    );
+
+    {
+        let _state = guarded.inner.lock_state();
+        crate::log::emit_error_line("under the state lock");
+        assert_eq!(
+            ctx.own_statuses.load(Ordering::SeqCst) + ctx.other_statuses.load(Ordering::SeqCst),
+            0,
+            "the log callback ran while the state lock was held"
+        );
+    }
+    assert!(
+        ctx.at_once.load(Ordering::SeqCst),
+        "a status raised by log_cb was not delivered at once (own {}, other {})",
+        ctx.own_statuses.load(Ordering::SeqCst),
+        ctx.other_statuses.load(Ordering::SeqCst)
+    );
+
+    drop(ctx);
+    drop(other);
+    drop(guarded);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The store error of a connect (`load_messages_for_sender`) reaches `status_cb` and the log
+/// callback after the store lock is released: a getter of the client called from the callback
+/// (`pending_count`) returns at once instead of waiting for the lock of the thread that
+/// reports the error.
+#[cfg(feature = "sqlite")]
+#[test]
+fn store_error_of_connect_reaches_callbacks_without_the_store_lock() {
+    use std::sync::atomic::AtomicUsize;
+    struct RestoreLogCb;
+    impl Drop for RestoreLogCb {
+        fn drop(&mut self) {
+            crate::log::set_log_cb(None, UData::null());
+        }
+    }
+
+    static DELIVERED: AtomicBool = AtomicBool::new(false);
+    static STATUSES: AtomicUsize = AtomicUsize::new(0);
+    static STORE_FREE: AtomicBool = AtomicBool::new(false);
+    static LOG_LINES: AtomicUsize = AtomicUsize::new(0);
+    static LOG_STORE_FREE: AtomicBool = AtomicBool::new(true);
+
+    extern "C" fn recv_flag(
+        _to: *const i8,
+        _from: *const i8,
+        _data: *const u8,
+        _size: usize,
+        _udata: *mut libc::c_void,
+    ) {
+        DELIVERED.store(true, Ordering::SeqCst);
+    }
+
+    // What a getter of the client does from `status_cb`: `pending_count` takes the store
+    // lock. Called on this thread, it would never return while the lock is held here; the
+    // thread only checks that the lock is free.
+    extern "C" fn on_status(
+        kind: i32,
+        _topic: *const libc::c_char,
+        _peer: *const libc::c_char,
+        message: *const libc::c_char,
+        udata: *mut libc::c_void,
+    ) {
+        if kind != crate::status::LNR_SENDER_STORE_ERROR {
+            return;
+        }
+        let message = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
+        if !message.contains("load_messages_for_sender") {
+            return;
+        }
+        STATUSES.fetch_add(1, Ordering::SeqCst);
+        let client = unsafe { &*(udata as *const Client) };
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = client.pending_count();
+            let _ = done_tx.send(());
+        });
+        STORE_FREE.store(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            Ordering::SeqCst,
+        );
+    }
+
+    extern "C" fn on_log_line(msg: *const i8, udata: *mut libc::c_void) {
+        // Any line counts: the ones the store raises while it holds its own lock are checked
+        // like the one the sender raises after it.
+        let _line = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy();
+        LOG_LINES.fetch_add(1, Ordering::SeqCst);
+        let db = unsafe { &*(udata as *const Arc<Mutex<dyn Store>>) };
+        // Held by another thread, the lock comes free at once; held by this one, never.
+        let mut free = false;
+        for _ in 0..100 {
+            if db.try_lock().is_ok() {
+                free = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if !free {
+            LOG_STORE_FREE.store(false, Ordering::SeqCst);
+        }
+    }
+
+    let _hook_lock = crate::log::test_log_hook_lock();
+    let _run_lock = client_run_test_lock();
+    let _restore = RestoreLogCb;
+    let pid = std::process::id();
+    let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("liner_connect_status_{pid}_{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("shared.sqlite");
+    let db = db.to_str().unwrap();
+    let topic_r = format!("cstat_r_{pid}_{nanos}");
+
+    let recv = Client::new_sqlite(&format!("cstat_r_{pid}"), &topic_r, "127.0.0.1:0", db)
+        .expect("recv");
+    let send = Client::new_sqlite(
+        &format!("cstat_s_{pid}"),
+        &format!("cstat_s_{pid}_{nanos}"),
+        "127.0.0.1:0",
+        db,
+    )
+    .expect("send");
+    assert!(send.set_status_cb(
+        Some(on_status),
+        UData(std::ptr::from_ref(&send) as *mut libc::c_void)
+    ));
+    let store: &Arc<Mutex<dyn Store>> = &send.inner.db;
+    crate::log::set_log_cb(Some(on_log_line), UData(std::ptr::from_ref(store) as *mut libc::c_void));
+    assert!(recv.run(recv_flag, UData::null()));
+    assert!(send.run(recv_noop, UData::null()));
+    assert!(send.refresh_address_topic(&topic_r));
+    assert!(send.send_to(&topic_r, b"payload", false));
+    // The listener got the message: its route is stored for the sender.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !DELIVERED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(DELIVERED.load(Ordering::SeqCst), "the message was not delivered");
+    assert!(send.stop());
+
+    // The store keeps a message of the stored route that cannot be read: the next connect
+    // reports a store error.
+    let key = {
+        let mut store = send.db.lock().unwrap();
+        crate::store::Store::get_connection_key_for_sender(&mut *store, &recv.unique_name())
+            .expect("connection key")
+    };
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO conn_messages(connection_key, payload) VALUES (?1, ?2)",
+            rusqlite::params![key, b"corrupt-non-bincode-payload".as_slice()],
+        )
+        .unwrap();
+
+    assert!(send.run(recv_noop, UData::null()));
+    // The thread reports the log lines of the error first and the status last.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while STATUSES.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the store error of the connect was not reported (statuses {}, log lines {})",
+            STATUSES.load(Ordering::SeqCst),
+            LOG_LINES.load(Ordering::SeqCst)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        STATUSES.load(Ordering::SeqCst) > 0,
+        "the store error of the connect did not reach status_cb"
+    );
+    assert!(
+        STORE_FREE.load(Ordering::SeqCst),
+        "status_cb ran while the thread reporting the store error held the store lock"
+    );
+    assert!(
+        LOG_STORE_FREE.load(Ordering::SeqCst),
+        "log_cb ran while the thread reporting the store error held the store lock"
+    );
+
+    crate::log::set_log_cb(None, UData::null());
+    assert!(send.set_status_cb(None, UData::null()));
+    assert!(send.stop());
+    assert!(recv.stop());
+    drop(send);
+    drop(recv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store error met while the routes of the sender are restored is raised under the state
+/// and store locks of the client. `status_cb` may take the state lock (a getter, `send_to`):
+/// the status reaches it only after the call has released it.
+#[cfg(feature = "sqlite")]
+#[test]
+fn store_error_of_a_new_route_reaches_status_cb_after_the_state_lock() {
+    static DELIVERED: AtomicBool = AtomicBool::new(false);
+    static STATUSES: AtomicUsize = AtomicUsize::new(0);
+    static STATE_FREE: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn recv_flag(
+        _to: *const i8,
+        _from: *const i8,
+        _data: *const u8,
+        _size: usize,
+        _udata: *mut libc::c_void,
+    ) {
+        DELIVERED.store(true, Ordering::SeqCst);
+    }
+
+    extern "C" fn on_status(
+        kind: i32,
+        _topic: *const libc::c_char,
+        _peer: *const libc::c_char,
+        _message: *const libc::c_char,
+        udata: *mut libc::c_void,
+    ) {
+        if kind != crate::status::LNR_SENDER_STORE_ERROR {
+            return;
+        }
+        STATUSES.fetch_add(1, Ordering::SeqCst);
+        // A getter of another thread returns at once unless somebody holds the state lock here.
+        let client = unsafe { &*(udata as *const Client) };
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let _ = client.bound_listen_addr();
+            let _ = done_tx.send(());
+        });
+        STATE_FREE.store(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            Ordering::SeqCst,
+        );
+    }
+
+    let _run_lock = client_run_test_lock();
+    let pid = std::process::id();
+    let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("liner_store_status_{pid}_{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("shared.sqlite");
+    let db = db.to_str().unwrap();
+    let topic_r = format!("sstat_r_{pid}_{nanos}");
+
+    let recv = Client::new_sqlite(&format!("sstat_r_{pid}"), &topic_r, "127.0.0.1:0", db)
+        .expect("recv");
+    let send = Client::new_sqlite(
+        &format!("sstat_s_{pid}"),
+        &format!("sstat_s_{pid}_{nanos}"),
+        "127.0.0.1:0",
+        db,
+    )
+    .expect("send");
+    assert!(send.set_status_cb(
+        Some(on_status),
+        UData(std::ptr::from_ref(&send) as *mut libc::c_void)
+    ));
+    assert!(recv.run(recv_flag, UData::null()));
+    assert!(send.run(recv_noop, UData::null()));
+    assert!(send.refresh_address_topic(&topic_r));
+    assert!(send.send_to(&topic_r, b"payload", false));
+    // The listener got the message: its route is stored for the sender.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !DELIVERED.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(DELIVERED.load(Ordering::SeqCst), "the message was not delivered");
+    assert!(send.stop());
+
+    // The store keeps a message of the stored route that cannot be read: the next run reports
+    // a store error while the route is restored.
+    let key = {
+        let mut store = send.db.lock().unwrap();
+        crate::store::Store::get_connection_key_for_sender(&mut *store, &recv.unique_name())
+            .expect("connection key")
+    };
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .execute(
+            "INSERT INTO conn_messages(connection_key, payload) VALUES (?1, ?2)",
+            rusqlite::params![key, b"corrupt-non-bincode-payload".as_slice()],
+        )
+        .unwrap();
+
+    assert!(send.run(recv_noop, UData::null()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while STATUSES.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(
+        STATUSES.load(Ordering::SeqCst) > 0,
+        "the store error of the new route was not reported"
+    );
+    assert!(
+        STATE_FREE.load(Ordering::SeqCst),
+        "status_cb ran under the state lock of the client"
+    );
+
+    assert!(send.set_status_cb(None, UData::null()));
+    assert!(send.stop());
+    assert!(recv.stop());
+    drop(send);
+    drop(recv);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
 fn stop_from_receive_cb_is_refused_inside_the_callback() {
     struct Ctx {
         client: *const Client,
@@ -3912,6 +4299,10 @@ fn stop_from_receive_cb_is_refused_inside_the_callback() {
         cb_stop_ok: AtomicBool,
         /// `is_running()` right after the refused stop inside the callback.
         cb_running_after: AtomicBool,
+        /// `set_status_cb` inside the same callback: `false`.
+        cb_set_status_ok: AtomicBool,
+        /// `last_error` after that refusal.
+        cb_set_status_last_error: std::sync::atomic::AtomicI32,
     }
     unsafe impl Sync for Ctx {}
 
@@ -3940,6 +4331,11 @@ fn stop_from_receive_cb_is_refused_inside_the_callback() {
             }
         }
         let client = unsafe { &*ctx.client };
+        // First, before `stop()`: its refusal reports its own error in the same slot.
+        let set_ok = client.set_status_cb(None, UData::null());
+        ctx.cb_set_status_ok.store(set_ok, Ordering::SeqCst);
+        ctx.cb_set_status_last_error
+            .store(client.inner.last_error() as i32, Ordering::SeqCst);
         let ok = client.stop();
         ctx.cb_stop_ok.store(ok, Ordering::SeqCst);
         ctx.cb_running_after
@@ -3966,6 +4362,8 @@ fn stop_from_receive_cb_is_refused_inside_the_callback() {
         go_stop: (Mutex::new(false), Condvar::new()),
         cb_stop_ok: AtomicBool::new(false),
         cb_running_after: AtomicBool::new(false),
+        cb_set_status_ok: AtomicBool::new(true),
+        cb_set_status_last_error: std::sync::atomic::AtomicI32::new(0),
     });
 
     assert!(recv.run(
@@ -4007,6 +4405,15 @@ fn stop_from_receive_cb_is_refused_inside_the_callback() {
     assert!(
         ctx.cb_running_after.load(Ordering::SeqCst),
         "the client keeps running after the refused stop"
+    );
+    assert!(
+        !ctx.cb_set_status_ok.load(Ordering::SeqCst),
+        "set_status_cb is refused inside a user callback"
+    );
+    assert_eq!(
+        ctx.cb_set_status_last_error.load(Ordering::SeqCst),
+        ErrorCode::InvalidArg as i32,
+        "the refused set_status_cb must report LNR_ERR_INVALID_ARG"
     );
     assert!(recv.stop(), "a stop from outside the callback works");
     assert!(!recv.is_running());
@@ -4975,3 +5382,134 @@ pub fn test_force_internal_subscribe_error() -> ForceInternalSubscribeErrorGuard
     FORCE_INTERNAL_SUBSCRIBE_ERR.with(|flag| flag.set(true));
     ForceInternalSubscribeErrorGuard
 }
+#[cfg(feature = "sqlite")]
+#[test]
+/// A status of another client is delivered nested in the `status_cb` of this one: a getter
+/// of that client taken here ends its status deferral. The nested callback must not report
+/// this one as ended: a self-emit after it is still suppressed (it goes to the log, no second
+/// callback starts), and `in_user_callback` stays set.
+fn status_cb_of_another_client_nested_in_this_one_does_not_end_it() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct Ctx {
+        a: *const Client,
+        b: *const Client,
+        in_a: AtomicBool,
+        a_calls: AtomicUsize,
+        a_calls_after_first_self: AtomicUsize,
+        b_calls: AtomicUsize,
+        b_nested_in_a: AtomicBool,
+        in_cb_before_b: AtomicBool,
+        in_cb_after_b: AtomicBool,
+    }
+    unsafe impl Sync for Ctx {}
+
+    extern "C" fn on_status_a(
+        _kind: i32,
+        _topic: *const libc::c_char,
+        _peer: *const libc::c_char,
+        _message: *const libc::c_char,
+        udata: *mut libc::c_void,
+    ) {
+        let ctx = unsafe { &*(udata as *const Ctx) };
+        let prev = ctx.a_calls.fetch_add(1, Ordering::SeqCst);
+        if prev > 0 {
+            return;
+        }
+        ctx.in_a.store(true, Ordering::SeqCst);
+        ctx.in_cb_before_b
+            .store(crate::status::in_user_callback(), Ordering::SeqCst);
+        // Control: reentrant self-emit while IN_STATUS_CB == true must be suppressed.
+        unsafe { (*ctx.a).inner.status_emitter.emit(1, "t_a", "", "self_before_b") };
+        ctx.a_calls_after_first_self
+            .store(ctx.a_calls.load(Ordering::SeqCst), Ordering::SeqCst);
+        // Normal public getter on another client B takes lock_state() -> Defer::drop drains B's pending.
+        let _ = unsafe { (*ctx.b).bound_listen_addr() };
+        ctx.in_cb_after_b
+            .store(crate::status::in_user_callback(), Ordering::SeqCst);
+        // A self-emit after the nested callback of B: still suppressed.
+        unsafe { (*ctx.a).inner.status_emitter.emit(1, "t_a", "", "self_after_b") };
+        ctx.in_a.store(false, Ordering::SeqCst);
+    }
+
+    extern "C" fn on_status_b(
+        _kind: i32,
+        _topic: *const libc::c_char,
+        _peer: *const libc::c_char,
+        _message: *const libc::c_char,
+        udata: *mut libc::c_void,
+    ) {
+        let ctx = unsafe { &*(udata as *const Ctx) };
+        ctx.b_calls.fetch_add(1, Ordering::SeqCst);
+        if ctx.in_a.load(Ordering::SeqCst) {
+            ctx.b_nested_in_a.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let _run_lock = client_run_test_lock();
+    let pid = std::process::id();
+    let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("liner_nested_status_{pid}_{nanos}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("shared.sqlite");
+    let db = db.to_str().unwrap();
+
+    let client_a = Client::new_sqlite(&format!("p2_a_{pid}_{nanos}"), "p2_a", "127.0.0.1:0", db)
+        .expect("client_a");
+    let client_b = Client::new_sqlite(&format!("p2_b_{pid}_{nanos}"), "p2_b", "127.0.0.1:0", db)
+        .expect("client_b");
+
+    let ctx = Box::new(Ctx {
+        a: std::ptr::from_ref(&client_a),
+        b: std::ptr::from_ref(&client_b),
+        in_a: AtomicBool::new(false),
+        a_calls: AtomicUsize::new(0),
+        a_calls_after_first_self: AtomicUsize::new(0),
+        b_calls: AtomicUsize::new(0),
+        b_nested_in_a: AtomicBool::new(false),
+        in_cb_before_b: AtomicBool::new(false),
+        in_cb_after_b: AtomicBool::new(false),
+    });
+    assert!(client_a.set_status_cb(
+        Some(on_status_a),
+        UData((&*ctx as *const Ctx) as *mut libc::c_void)
+    ));
+    assert!(client_b.set_status_cb(
+        Some(on_status_b),
+        UData((&*ctx as *const Ctx) as *mut libc::c_void)
+    ));
+
+    let emitter_b = client_b.inner.status_emitter.clone();
+    let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let t2 = std::thread::spawn(move || {
+        let _defer_b = emitter_b.defer();
+        emitter_b.emit(1, "t_b", "", "queued_on_b");
+        queued_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    queued_rx.recv().unwrap();
+
+    client_a.inner.status_emitter.emit(1, "t_a", "", "outer_a");
+    release_tx.send(()).unwrap();
+    t2.join().unwrap();
+
+    assert!(ctx.in_cb_before_b.load(Ordering::SeqCst), "the callback of A runs in a user callback");
+    assert_eq!(ctx.a_calls_after_first_self.load(Ordering::SeqCst), 1, "a self-emit is suppressed");
+    assert!(ctx.b_nested_in_a.load(Ordering::SeqCst), "the status_cb of B runs nested in the one of A");
+    assert!(
+        ctx.in_cb_after_b.load(Ordering::SeqCst),
+        "the nested callback of B must not report the callback of A as ended"
+    );
+    assert_eq!(
+        ctx.a_calls.load(Ordering::SeqCst),
+        1,
+        "a self-emit after the nested callback must stay suppressed: no second callback of A"
+    );
+
+    drop(ctx);
+    drop(client_b);
+    drop(client_a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

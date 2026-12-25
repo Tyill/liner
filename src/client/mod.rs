@@ -117,12 +117,16 @@ impl ClientState {
     }
 }
 
-/// Guard of `ClientRepr::state`: the lock, and with it the deferral of the log lines raised
-/// on this thread. The fields drop in order, so the lock goes first and the lines are
-/// delivered after it: a log callback that answers an error with a call on this client
-/// (`client_fail!` logs under this guard) must not meet the lock held.
+/// Guard of `ClientRepr::state`: the lock, and with it the deferral of the status events and
+/// log lines raised on this thread. The fields drop in order: the lock goes first, then the
+/// queued statuses are delivered, the log lines last. Neither `status_cb` nor a log callback
+/// that answers an error with a call on this client (`client_fail!` logs under this guard)
+/// meets the lock held; and a log callback runs after the status deferral of this client has
+/// ended, so a status it raises on another client is delivered at once, not queued for a
+/// thread that never drains it.
 struct StateGuard<'a> {
     lock: std::sync::MutexGuard<'a, ClientState>,
+    _status: crate::status::Defer<'a>,
     _log: crate::log::Deferring,
 }
 
@@ -380,6 +384,7 @@ impl ClientRepr {
     fn lock_state(&self) -> StateGuard<'_> {
         StateGuard {
             lock: self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            _status: self.status_emitter.defer(),
             _log: crate::log::Deferring::enter(),
         }
     }
@@ -483,8 +488,17 @@ impl ClientRepr {
     }
 
     /// Set or clear the status / background-error callback. Pass `None` to clear.
-    pub fn set_status_cb(&self, cb: Option<StatusCbackIntern>, udata: UData) {
+    /// Not allowed inside a user callback (receive, status or log): `false`, nothing changes.
+    pub fn set_status_cb(&self, cb: Option<StatusCbackIntern>, udata: UData) -> bool {
+        if crate::status::in_user_callback() {
+            return set_fail(
+                self.client_id,
+                ErrorCode::InvalidArg,
+                "set_status_cb is not allowed inside a user callback",
+            );
+        }
         self.status_emitter.set_callback(cb, udata);
+        true
     }
 
 }

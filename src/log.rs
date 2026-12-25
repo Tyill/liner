@@ -126,10 +126,16 @@ impl Drop for Deferring {
 }
 
 /// Install or clear the global log callback. `None` restores stderr-only behavior.
-pub fn set_log_cb(cb: Option<LogCbackIntern>, udata: UData) {
+/// Not allowed inside a user callback (receive, status or log): `false`, nothing changes.
+pub fn set_log_cb(cb: Option<LogCbackIntern>, udata: UData) -> bool {
+    if crate::status::in_user_callback() {
+        crate::print_error!("set_log_cb is not allowed inside a user callback");
+        return false;
+    }
     let mut sink = log_sink().lock().unwrap_or_else(|e| e.into_inner());
     sink.cb = cb;
     sink.udata = udata;
+    true
 }
 
 /// Emit an error line: hook if set, otherwise `eprintln!`.
@@ -247,7 +253,7 @@ fn pending_lines() -> &'static Mutex<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct RestoreLogCb;
     impl Drop for RestoreLogCb {
@@ -298,6 +304,38 @@ mod tests {
         emit_error_line("probe line");
         assert_eq!(inside.load(Ordering::SeqCst), 1, "log callback must run inside the user-callback flag");
         assert!(!crate::status::in_user_callback(), "flag must be cleared after the callback returns");
+    }
+
+    /// A hook may not replace itself: the call is refused and the hook stays.
+    #[test]
+    fn set_log_cb_is_refused_inside_the_log_cb() {
+        let _lock = test_log_hook_lock();
+        let _restore = RestoreLogCb;
+
+        // (calls of the hook, "the nested set was refused")
+        let seen = (AtomicUsize::new(0), AtomicBool::new(false));
+        extern "C" fn probe_cb(_msg: *const i8, udata: *mut libc::c_void) {
+            let seen = unsafe { &*(udata as *const (AtomicUsize, AtomicBool)) };
+            if seen.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                seen.1.store(!set_log_cb(None, UData::null()), Ordering::SeqCst);
+            }
+        }
+
+        set_log_cb(
+            Some(probe_cb),
+            UData(&seen as *const (AtomicUsize, AtomicBool) as *mut libc::c_void),
+        );
+        emit_error_line("probe line");
+        emit_error_line("probe line again");
+        assert_eq!(
+            seen.0.load(Ordering::SeqCst),
+            2,
+            "set_log_cb must be refused inside the log callback: the hook stays and gets the next line"
+        );
+        assert!(
+            seen.1.load(Ordering::SeqCst),
+            "set_log_cb must be refused inside the log callback"
+        );
     }
 
     /// A burst of lines from several threads, then silence: every line reaches the hook,

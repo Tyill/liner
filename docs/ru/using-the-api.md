@@ -208,7 +208,7 @@ Rust-**`Client`** и **`Liner`** экспортируют тот же флаг �
 - Rust: **`Client::set_status_cb`** / **`Liner::set_status_callback`**
 - Python: **`set_status_callback`**
 
-Передайте null / пустой колбэк, чтобы снять. Безопасно до или после **`run`**.
+Передайте null / пустой колбэк, чтобы снять. Безопасно до или после **`run`**. Rust-сеттеры (`Client::set_status_cb`, `set_log_cb`, `Liner::set_log_callback`) внутри пользовательского колбэка отказывают так же: возвращают `false` и ничего не меняют.
 
 Сигнатура C:
 

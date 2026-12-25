@@ -125,7 +125,6 @@ pub unsafe extern "C" fn lnr_set_log_cb(cb: LogCbackC, udata: *mut libc::c_void)
             print_error!("lnr_set_log_cb: another call of the library is still in flight; retry after it returns");
             return false;
         }
-        set_log_cb(cb, UData(udata));
-        true
+        set_log_cb(cb, UData(udata))
     })
 }

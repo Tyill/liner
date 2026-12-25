@@ -93,9 +93,8 @@ assert!(c.run(Box::new(|_to, _from, _data| { /* … */ })));
 After a successful **`run`**, on **`Liner`** you can call:
 
 - **`bound_listen_addr()`** → `Option<String>` — real bind address if you used port **`0`** (to pass to the peer’s `add_peer_addr`).
-- **`unique_name()`** → `String` — the name this client sends in its hello frame.
 
-The same accessors exist on **`Client`** (`bound_listen_addr` / `unique_name` return `Option<String>` / `&str`).
+**`Client`** has the same accessor and one more: `bound_listen_addr` → `Option<String>`, `unique_name` → `&str` (the name this client sends in its hello frame).
 
 ### C (`include/liner.h`)
 

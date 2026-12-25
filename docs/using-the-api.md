@@ -208,7 +208,7 @@ Additive API:
 - Rust: **`Client::set_status_cb`** / **`Liner::set_status_callback`**
 - Python: **`set_status_callback`**
 
-Pass a null / empty callback to clear. Safe before or after **`run`**.
+Pass a null / empty callback to clear. Safe before or after **`run`**. The Rust setters (`Client::set_status_cb`, `set_log_cb`, `Liner::set_log_callback`) refuse a call inside a user callback the same way: they return `false` and change nothing.
 
 C signature:
 

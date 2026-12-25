@@ -1,12 +1,17 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """Regression tests for ``cpp/liner_broker.h`` (test/cpp/wrapper_lifecycle.cpp, compiled here):
-1. A delete the library refuses inside a receive callback keeps the handle and callback state;
-   the stop is refused there as well, so the client keeps running on detached callbacks.
-2. setStatusCallback refused inside a receive callback keeps the current callback.
-3. Move-assignment over such a client keeps the old callback state as well.
+1. setStatusCallback refused inside a receive callback keeps the current callback.
+2. stop() and setStatusCallback answered LNR_ERR_BUSY (another call on the handle is in
+   flight) return false at once, without waiting.
+3. The broker deleted inside its receive callback ends the process (child process).
+4. The status callback is replaced or cleared while statuses arrive; an empty receive callback
+   is refused.
+5. One thread of the client died during its start: the second run() keeps the first callback.
 
 Needs a C++ compiler (``CXX``, else g++ / clang++); skipped when there is none.
+The binary is built with ASan+UBSan (plain when they do not link; ``LINER_TEST_SANITIZE=0``
+turns them off).
 Set ``LINER_TEST_VALGRIND=1`` to run the binary under valgrind (errors fail the test).
 """
 
@@ -63,8 +68,21 @@ def main() -> int:
             str(PROJECT_ROOT / "test" / "cpp" / "wrapper_lifecycle.cpp"),
             str(lib_path),
         ]
-        proc = subprocess.run(compile_cmd, capture_output=True, text=True, timeout=180)
-        assert proc.returncode == 0, f"compile failed rc={proc.returncode}\n{proc.stderr}"
+        # ASan+UBSan for the wrapper code; the library itself is not instrumented.
+        sanitize = (
+            os.environ.get("LINER_TEST_SANITIZE", "1") != "0"
+            and not os.environ.get("LINER_TEST_VALGRIND")
+        )
+        variants = [["-fsanitize=address,undefined", "-fno-sanitize-recover=all"], []] if sanitize else [[]]
+        for extra in variants:
+            proc = subprocess.run(compile_cmd + extra, capture_output=True, text=True, timeout=180)
+            if proc.returncode == 0:
+                if extra:
+                    log("built with ASan+UBSan")
+                break
+            if not extra:
+                assert proc.returncode == 0, f"compile failed rc={proc.returncode}\n{proc.stderr}"
+            log(f"sanitizer build failed, building without: {proc.stderr.strip()[-300:]}")
 
         env = dict(os.environ)
         env["LD_LIBRARY_PATH"] = os.pathsep.join(
