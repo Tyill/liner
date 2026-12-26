@@ -244,28 +244,38 @@ impl Liner {
     /// Send to a single peer subscribed on `topic`. `at_least_once_delivery` matches C `lnr_send_to`
     /// (persist / retry semantics; use `false` when peers use different SQLite files — see `docs/using-sqlite.md`).
     pub fn send_to(&mut self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
-        unsafe {
-            let topic = cstring_or_empty(topic);
-            lnr_send_to(
-                self.hclient,
-                topic.as_ptr(),
-                data.as_ptr(),
-                data.len(),
-                at_least_once_delivery,
-            )
-        }
+        self.send_through("lnr_send_to", false, topic, data, at_least_once_delivery)
     }
     /// Broadcast to all peers on `topic`. Same `at_least_once_delivery` semantics as [`Liner::send_to`].
     pub fn send_all(&mut self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
+        self.send_through("lnr_send_all", true, topic, data, at_least_once_delivery)
+    }
+    /// Body of [`Self::send_to`] and [`Self::send_all`]: what `lnr_send_to` / `lnr_send_all` do
+    /// around `ClientRepr::send_to` / `send_all` (live handle, last error, panics), called on
+    /// the handle directly — the topic is neither copied into a `CString` nor scanned back.
+    fn send_through(
+        &mut self,
+        op: &str,
+        all: bool,
+        topic: &str,
+        data: &[u8],
+        at_least_once_delivery: bool,
+    ) -> bool {
+        // SAFETY: `hclient` is a handle this `Liner` owns: created by a C constructor, deleted
+        // only by the `Drop` of the wrapper.
         unsafe {
-            let topic = cstring_or_empty(topic);
-            lnr_send_all(
-                self.hclient,
-                topic.as_ptr(),
-                data.as_ptr(),
-                data.len(),
-                at_least_once_delivery,
-            )
+            ffi_catch_client(op, self.hclient, false, || {
+                let Some(client) = get_live_client(self.hclient) else {
+                    return false;
+                };
+                // Through the C entry point an interior NUL made the topic an empty one: same refusal.
+                let topic = if topic.contains('\0') { "" } else { topic };
+                if all {
+                    client.send_all(topic, data, at_least_once_delivery)
+                } else {
+                    client.send_to(topic, data, at_least_once_delivery)
+                }
+            })
         }
     }
     pub fn subscribe(&mut self, topic: &str)->bool{

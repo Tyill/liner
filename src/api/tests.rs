@@ -195,6 +195,62 @@ fn ffi_catch_client_sets_internal_last_error_on_panic() {
     let _ = std::fs::remove_file(&db_path);
 }
 
+/// The count of calls in flight is kept per thread and summed: a call held on another thread
+/// is seen from this one.
+#[test]
+fn calls_in_flight_counts_the_calls_of_other_threads() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<std::thread::ThreadId>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let me = std::thread::current().id();
+        assert_eq!(super::handles::calls_in_flight_on(me), 0);
+        let call = super::handles::CallInFlight::enter();
+        entered_tx.send(me).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        assert_eq!(super::handles::calls_in_flight_on(me), 1);
+        drop(call);
+        assert_eq!(super::handles::calls_in_flight_on(me), 0);
+    });
+    let worker_id = entered_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .unwrap();
+    assert_eq!(super::handles::calls_in_flight_on(worker_id), 1);
+    // Seen through the sum as well: other test threads may hold calls of their own.
+    assert!(super::handles::calls_in_flight() >= 1);
+    release_tx.send(()).unwrap();
+    worker.join().unwrap();
+}
+
+/// `Liner::send_to` / `send_all` call the client without the C entry point; a topic with an
+/// interior NUL is refused as it was through it: an empty topic, `LNR_ERR_INVALID_ARG`.
+#[cfg(feature = "sqlite")]
+#[test]
+fn liner_send_refuses_a_topic_with_an_interior_nul_like_the_c_entry_point() {
+    let db_path = std::env::temp_dir().join(format!(
+        "liner_nul_topic_{}_{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut liner = Liner::new_sqlite(
+        "liner_nul_node",
+        "liner_nul_t",
+        "127.0.0.1:0",
+        db_path.to_str().unwrap(),
+    );
+    assert!(!liner.send_to("topic\0tail", b"x", false));
+    assert_eq!(liner.last_error_code(), ErrorCode::InvalidArg.as_i32());
+    assert_eq!(liner.last_error_message(), "topic name empty");
+    assert!(!liner.send_all("topic\0tail", b"x", false));
+    assert_eq!(liner.last_error_code(), ErrorCode::InvalidArg.as_i32());
+    drop(liner);
+    let _ = std::fs::remove_file(&db_path);
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
 fn liner_run_is_idempotent_and_preserves_first_callback() {

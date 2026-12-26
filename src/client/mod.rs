@@ -39,42 +39,53 @@ fn live_clients() -> &'static Mutex<HashSet<u64>> {
 
 const TLS_LAST_ERROR_CAP: usize = 64;
 
+type LastError = (u64, ErrorCode, String);
+
 thread_local! {
-    static TLS_LAST_ERROR: std::cell::RefCell<HashMap<u64, (ErrorCode, String)>> =
-        std::cell::RefCell::new(HashMap::new());
+    /// `(client_id, code, message)`, at most [`TLS_LAST_ERROR_CAP`] of them. A list, not a
+    /// map: a thread works with a few clients, found in a couple of comparisons.
+    static TLS_LAST_ERROR: std::cell::RefCell<Vec<LastError>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn tls_set_last_error(client_id: u64, code: ErrorCode, msg: &str) {
     TLS_LAST_ERROR.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if !map.contains_key(&client_id) && map.len() >= TLS_LAST_ERROR_CAP {
+        let mut errors = cell.borrow_mut();
+        if let Some((_, c, m)) = errors.iter_mut().find(|(id, _, _)| *id == client_id) {
+            *c = code;
+            m.clear();
+            m.push_str(msg);
+            return;
+        }
+        if errors.len() >= TLS_LAST_ERROR_CAP {
             let live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|id, _| live.contains(id));
+            errors.retain(|(id, _, _)| live.contains(id));
         }
-        match map.get_mut(&client_id) {
-            Some(entry) => {
-                entry.0 = code;
-                entry.1.clear();
-                entry.1.push_str(msg);
-            }
-            None => {
-                map.insert(client_id, (code, msg.to_string()));
-            }
-        }
+        errors.push((client_id, code, msg.to_string()));
     });
 }
 
 fn tls_get_last_error_code(client_id: u64) -> Option<ErrorCode> {
-    TLS_LAST_ERROR.with(|cell| cell.borrow().get(&client_id).map(|(code, _)| *code))
+    TLS_LAST_ERROR.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(id, _, _)| *id == client_id)
+            .map(|(_, code, _)| *code)
+    })
 }
 
 fn tls_get_last_error_msg(client_id: u64) -> Option<String> {
-    TLS_LAST_ERROR.with(|cell| cell.borrow().get(&client_id).map(|(_, msg)| msg.clone()))
+    TLS_LAST_ERROR.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(id, _, _)| *id == client_id)
+            .map(|(_, _, msg)| msg.clone())
+    })
 }
 
 fn tls_remove_last_error(client_id: u64) {
     TLS_LAST_ERROR.with(|cell| {
-        cell.borrow_mut().remove(&client_id);
+        cell.borrow_mut().retain(|(id, _, _)| *id != client_id);
     });
 }
 

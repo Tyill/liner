@@ -107,26 +107,73 @@ pub(super) fn panic_payload_str(payload: &(dyn std::any::Any + Send)) -> &str {
     }
 }
 
-/// Calls of this library in flight on all threads, one per [`ffi_catch`] / [`ffi_catch_client`].
-static CALLS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Counter of one thread, registered in `CALL_COUNTERS` by the first call of the library on
+/// that thread. It lives as long as the process; a thread that ends leaves it at zero.
+/// One counter takes a cache line of its own: threads sending at once do not share one.
+#[repr(align(64))]
+struct CallCounter(std::sync::atomic::AtomicUsize);
 
-pub(super) fn calls_in_flight() -> usize {
-    CALLS_IN_FLIGHT.load(std::sync::atomic::Ordering::SeqCst)
+/// One counter per thread that ever entered the library.
+static CALL_COUNTERS: Mutex<Vec<(std::thread::ThreadId, &'static CallCounter)>> =
+    Mutex::new(Vec::new());
+
+thread_local! {
+    static CALLS_ON_THIS_THREAD: &'static CallCounter = {
+        let counter: &'static CallCounter =
+            Box::leak(Box::new(CallCounter(std::sync::atomic::AtomicUsize::new(0))));
+        CALL_COUNTERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((std::thread::current().id(), counter));
+        counter
+    };
 }
 
-/// Counts the current call in [`CALLS_IN_FLIGHT`] until dropped, on return and on unwind.
-struct CallInFlight;
+/// Calls in flight on one thread. Tests attribute a count to its thread exactly.
+#[cfg(test)]
+pub(super) fn calls_in_flight_on(thread: std::thread::ThreadId) -> usize {
+    CALL_COUNTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(id, _)| *id == thread)
+        .map(|&(_, counter)| counter.0.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(0)
+}
+
+/// Calls of this library in flight on all threads, one per [`ffi_catch`] / [`ffi_catch_client`].
+/// Counted per thread: calls running on different threads do not write the same counter.
+pub(super) fn calls_in_flight() -> usize {
+    CALL_COUNTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, counter)| counter.0.load(std::sync::atomic::Ordering::SeqCst))
+        .sum()
+}
+
+/// Counts the current call on this thread until dropped, on return and on unwind. Not `Send`:
+/// the count is taken off on the thread that took it on.
+pub(super) struct CallInFlight(std::marker::PhantomData<*mut ()>);
 
 impl CallInFlight {
-    fn enter() -> Self {
-        CALLS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Self
+    pub(super) fn enter() -> Self {
+        CALLS_ON_THIS_THREAD.with(|counter| {
+            counter
+                .0
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        Self(std::marker::PhantomData)
     }
 }
 
 impl Drop for CallInFlight {
     fn drop(&mut self) {
-        CALLS_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        CALLS_ON_THIS_THREAD.with(|counter| {
+            counter
+                .0
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        });
     }
 }
 

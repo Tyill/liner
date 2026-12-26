@@ -149,6 +149,9 @@ struct StatusEmitterShared {
     /// Statuses raised on other threads while the callback was running or the flag was held.
     /// Drained by the thread that holds the flag; no thread ever waits for another.
     pending: Mutex<Vec<PendingStatus>>,
+    /// Statuses pushed to `pending` and not yet taken by a drain: whether a drain can have
+    /// anything to deliver. The end of a deferral skips the drain while this is zero.
+    queued: std::sync::atomic::AtomicUsize,
 }
 
 /// A status that waits for the running `status_cb` to return.
@@ -178,6 +181,7 @@ impl StatusEmitter {
                 enabled: AtomicBool::new(false),
                 in_status_cb: AtomicBool::new(false),
                 pending: Mutex::new(Vec::new()),
+                queued: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
@@ -290,6 +294,8 @@ impl StatusEmitter {
     fn queue_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
         #[cfg(test)]
         junction_hooks::before_push(self.key());
+        // Counted before the push: the count can run ahead of the queue, never behind it.
+        self.shared.queued.fetch_add(1, Ordering::Relaxed);
         self.shared
             .pending
             .lock()
@@ -320,6 +326,9 @@ impl StatusEmitter {
             let batch = std::mem::take(
                 &mut *self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()),
             );
+            if !batch.is_empty() {
+                self.shared.queued.fetch_sub(batch.len(), Ordering::Relaxed);
+            }
             if batch.is_empty() {
                 #[cfg(test)]
                 junction_hooks::after_empty_take(self.key());
@@ -360,7 +369,11 @@ impl StatusEmitter {
     /// emitter delivers the queue.
     pub fn defer(&self) -> Defer<'_> {
         DEFER_DEPTH.with(|depth| {
-            *depth.borrow_mut().entry(self.key()).or_insert(0) += 1;
+            let mut depth = depth.borrow_mut();
+            match depth.iter_mut().find(|(key, _)| *key == self.key()) {
+                Some((_, n)) => *n += 1,
+                None => depth.push((self.key(), 1)),
+            }
         });
         Defer { emitter: self }
     }
@@ -369,7 +382,18 @@ impl StatusEmitter {
     /// log callback of the client that holds the guard) is not delayed by it. That client
     /// would never drain a queue of its own that nobody delivers to.
     fn is_deferred(&self) -> bool {
-        DEFER_DEPTH.with(|depth| depth.borrow().get(&self.key()).is_some_and(|n| *n != 0))
+        DEFER_DEPTH.with(|depth| {
+            depth
+                .borrow()
+                .iter()
+                .any(|(key, n)| *key == self.key() && *n != 0)
+        })
+    }
+
+    /// Whether a status may be waiting in the queue. Only errs towards `true`: the end of a
+    /// deferral skips the drain, and with it the flag and the queue lock, only on `false`.
+    fn may_have_queued(&self) -> bool {
+        self.shared.queued.load(Ordering::Relaxed) != 0
     }
 }
 
@@ -382,19 +406,19 @@ impl Drop for Defer<'_> {
         let key = self.emitter.key();
         let outermost = DEFER_DEPTH.with(|depth| {
             let mut depth = depth.borrow_mut();
-            match depth.get_mut(&key) {
-                Some(remaining) if *remaining > 1 => {
-                    *remaining -= 1;
+            match depth.iter().position(|(k, _)| *k == key) {
+                Some(i) if depth[i].1 > 1 => {
+                    depth[i].1 -= 1;
                     false
                 }
-                Some(_) => {
-                    depth.remove(&key);
+                Some(i) => {
+                    depth.swap_remove(i);
                     true
                 }
                 None => false,
             }
         });
-        if !outermost {
+        if !outermost || !self.emitter.may_have_queued() {
             return;
         }
         if let Some(flag) = self.emitter.enter_status_cb() {
@@ -404,9 +428,10 @@ impl Drop for Defer<'_> {
 }
 
 thread_local! {
-    /// Deferral depth of this thread, per emitter (`StatusEmitter::key`).
-    static DEFER_DEPTH: std::cell::RefCell<HashMap<usize, usize>> =
-        std::cell::RefCell::new(HashMap::new());
+    /// Deferral depth of this thread, per emitter (`StatusEmitter::key`). A short list: a
+    /// thread holds a few emitters' guards at a time.
+    static DEFER_DEPTH: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// See [`StatusEmitter::defer`].
@@ -722,6 +747,57 @@ mod tests {
 
         emitter.emit(1, "topic", "peer", "message");
         assert_eq!(CALLS.load(Ordering::SeqCst), 2, "guard is released after the callback returns");
+    }
+
+    fn noted_kinds() -> Vec<i32> {
+        NOTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Kinds delivered to `noting_cb`, in delivery order.
+    static NOTED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+    extern "C" fn noting_cb(
+        kind: i32,
+        _: *const i8,
+        _: *const i8,
+        _: *const i8,
+        _: *mut libc::c_void,
+    ) {
+        NOTED.lock().unwrap_or_else(|e| e.into_inner()).push(kind);
+    }
+
+    /// The statuses an emitter raises under its `Defer` are delivered when the outermost one
+    /// on the thread ends — also for an emitter whose queue was empty until then, the case
+    /// the end of the deferral tells apart without taking the flag or the queue lock. The
+    /// deferral of another emitter on the same thread does not delay them.
+    #[test]
+    fn status_raised_under_a_deferral_is_delivered_when_the_outermost_one_ends() {
+        NOTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(noting_cb), UData::null());
+        let other = StatusEmitter::new();
+        other.set_callback(Some(noting_cb), UData::null());
+
+        let outer = emitter.defer();
+        let inner = emitter.defer();
+        let other_guard = other.defer();
+        emitter.emit(1, "topic", "peer", "message");
+        other.emit(2, "topic", "peer", "message");
+
+        // Not the outermost deferral of `emitter`: its status keeps waiting.
+        drop(inner);
+        assert_eq!(noted_kinds(), Vec::<i32>::new());
+        // The outermost one of `other`, though `emitter` is still deferred.
+        drop(other_guard);
+        assert_eq!(noted_kinds(), vec![2]);
+        drop(outer);
+        assert_eq!(noted_kinds(), vec![2, 1]);
+
+        // Nothing is queued: the next deferral ends without a callback.
+        let again = emitter.defer();
+        drop(again);
+        assert_eq!(noted_kinds(), vec![2, 1]);
+        assert!(!in_user_callback());
     }
 
     /// Handshake with `gated_cb`: kind 1 announces itself and waits for the answer.
