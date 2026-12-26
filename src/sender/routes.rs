@@ -215,13 +215,40 @@ impl Sender {
             return None;
         }
         let ix = *self.addrs_for.get(addr_to)?;
-        let listener_topic_key = *self.ctx.topic_keys.lock().get(listener_topic)?;
-        let listed = self
-            .ctx
-            .peers
-            .wire_of(ix)
-            .is_some_and(|wire| wire.lock().unwrap_or_else(|e| e.into_inner()).has_topic(listener_topic));
+        let listener_topic_key = *self.topic_keys.get(listener_topic)?;
+        let listed = self.ctx.peers.listed(ix, listener_topic);
         Some(PreparedRoute{ ix, listener_topic_key, listed })
+    }
+
+    /// [`Self::prepare_route`] for every address of a `send_all`, the topic key looked up
+    /// once. `false` when any address has no route ready for enqueue (`routes` is not to be
+    /// used then); else `routes` holds them in the order of `addrs`.
+    pub fn prepare_routes(
+        &mut self,
+        addrs: &[String],
+        listener_topic: &str,
+        routes: &mut Vec<PreparedRoute>,
+    ) -> bool {
+        self.apply_rebound_addrs();
+        routes.clear();
+        let (Some(&listener_topic_key), true) = (
+            self.topic_keys.get(listener_topic),
+            self.ctx.is_alive.load(Ordering::Acquire),
+        ) else {
+            return false;
+        };
+        let peers = &self.ctx.peers;
+        for addr in addrs {
+            let Some(&ix) = self.addrs_for.get(addr) else {
+                return false;
+            };
+            routes.push(PreparedRoute{
+                ix,
+                listener_topic_key,
+                listed: peers.listed(ix, listener_topic),
+            });
+        }
+        true
     }
 
     /// Warm `addrs_for` / `topic_keys` (and kick connect for new addr) and make sure the peer
@@ -292,11 +319,9 @@ impl Sender {
                 self.ctx.is_new_addr.store(true, Ordering::Relaxed);
             }
         }
-        if !self.ctx.topic_keys.lock().contains_key(listener_topic) {
+        if !self.topic_keys.contains_key(listener_topic) {
             match db.get_topic_key(listener_topic) {
-                Ok(key) => {
-                    self.ctx.topic_keys.get_or_insert(listener_topic, key);
-                }
+                Ok(key) => self.add_topic_key(listener_topic, key),
                 Err(err) => {
                     print_error!(format!(
                         "couldn't db.get_topic_key {}, err {}",
@@ -383,6 +408,12 @@ impl Sender {
         self.saved_routes.retain(|(_, topic)| topic != listener_topic);
     }
 
+    /// A topic key of the sender's store, for this thread and the sender thread.
+    pub(super) fn add_topic_key(&mut self, topic: &str, key: i32) {
+        self.topic_keys.entry(topic.to_owned()).or_insert(key);
+        self.ctx.topic_keys.get_or_insert(topic, key);
+    }
+
     pub fn load_prev_connects(&mut self, db: &mut dyn Store){
         match db.get_listeners_of_sender() {
             Ok(addr_topic) => {
@@ -391,7 +422,7 @@ impl Sender {
                     // Messages restored from the store go under this route: its local topic key
                     // must resolve, or the writer cannot name the topic for the peer's table.
                     if let Ok(key) = db.get_topic_key(&t.1) {
-                        self.ctx.topic_keys.get_or_insert(&t.1, key);
+                        self.add_topic_key(&t.1, key);
                     }
                     if let Some(&ix) = self.addrs_for.get(&t.0) {
                         self.note_route(ix, &t.0, &t.1);

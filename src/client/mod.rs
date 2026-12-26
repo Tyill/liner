@@ -89,19 +89,37 @@ fn tls_remove_last_error(client_id: u64) {
     });
 }
 
+/// Listener addresses of a topic as last taken from the store, with the turn of `send_to`:
+/// the index of the address its next call takes. One record, so that a send looks the topic
+/// up once for both.
+#[derive(Debug, Default, Clone)]
+struct TopicRoute {
+    addrs: Vec<String>,
+    next: usize,
+}
+
+impl TopicRoute {
+    /// The address of this `send_to`; the next call takes the following one, round robin.
+    /// The index is taken modulo the current length: a listener may have left the list.
+    fn take_turn(&mut self) -> &str {
+        let index = self.next % self.addrs.len();
+        self.next = (index + 1) % self.addrs.len();
+        &self.addrs[index]
+    }
+}
+
 struct ClientState {
     client_id: u64,
     /// Optional address published to the store catalog (see [`Client::set_advertise_addr`]).
     advertise: Option<String>,
     listener: Option<Listener>,
     sender: Option<Sender>,
-    last_send_index: HashMap<String, usize>,
     is_run: bool,
     /// True while `stop()` or `run()`-rollback is joining background workers outside `state`.
     stopping: bool,
     /// ThreadIds of active background workers (`stream_thread`, `receive_thread`, the sender thread).
     worker_threads: Vec<std::thread::ThreadId>,
-    address_topic: HashMap<String, Vec<String>>,
+    address_topic: HashMap<String, TopicRoute>,
     /// Per topic: listeners dropped from `address_topic` by a failed connect while other
     /// listeners of the topic stayed ([`apply_failed_routes`]). `send_all` still queues their
     /// copy: a failed connect does not unsubscribe the peer.
@@ -191,7 +209,6 @@ impl Drop for StopFinishGuard<'_> {
         if self.clear_caches {
             state.address_topic.clear();
             state.lost_routes.clear();
-            state.last_send_index.clear();
             self.client
                 .db
                 .lock()
@@ -272,7 +289,6 @@ fn client_fields(
                 advertise: None,
                 listener: None,
                 sender: None,
-                last_send_index: HashMap::new(),
                 is_run: false,
                 stopping: false,
                 worker_threads: Vec::new(),

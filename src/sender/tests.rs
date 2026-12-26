@@ -1748,6 +1748,148 @@ fn hello_ack_of_another_session_leaves_the_live_connection_alone() {
 
 #[cfg(feature = "sqlite")]
 #[test]
+fn prepare_routes_refuses_the_list_with_an_address_without_a_route() {
+    let (mut sender, addrs) = sender_with_listed_peers("tx_prepare_routes", 2);
+    let mut routes = Vec::new();
+    assert!(sender.prepare_routes(&addrs, "t_peer", &mut routes));
+    assert_eq!(routes.iter().map(|route| route.ix).collect::<Vec<_>>(), vec![0, 1]);
+    assert!(routes.iter().all(|route| route.listed));
+
+    let with_stranger = [addrs[0].clone(), "127.0.0.1:9".to_string()];
+    assert!(
+        !sender.prepare_routes(&with_stranger, "t_peer", &mut routes),
+        "an address the sender knows no route of"
+    );
+    assert!(
+        !sender.prepare_routes(&addrs, "t_nobody", &mut routes),
+        "a topic without a key"
+    );
+
+    sender.ctx.is_alive.store(false, Ordering::Relaxed);
+    assert!(
+        !sender.prepare_routes(&addrs, "t_peer", &mut routes),
+        "the sender thread is gone"
+    );
+}
+
+/// A rebind the sender thread noted is applied by `prepare_routes` itself: the new address
+/// has the route, the old one has none.
+#[cfg(feature = "sqlite")]
+#[test]
+fn prepare_routes_applies_a_noted_rebind() {
+    let (mut sender, addrs) = sender_with_listed_peers("tx_prepare_routes_rebind", 1);
+    let new_addr = "127.0.0.2:1000".to_owned();
+    sender
+        .ctx
+        .rebound_addrs
+        .lock()
+        .unwrap()
+        .push((0, addrs[0].clone(), new_addr.clone()));
+    sender.ctx.has_rebound_addrs.store(true, Ordering::Release);
+
+    let mut routes = Vec::new();
+    assert!(sender.prepare_routes(std::slice::from_ref(&new_addr), "t_peer", &mut routes));
+    assert_eq!(routes.len(), 1);
+    assert!(
+        !sender.prepare_routes(&addrs, "t_peer", &mut routes),
+        "the address before the rebind has no route"
+    );
+}
+
+/// `send_prepared_each` queues to every peer and wakes the sender thread once when a queue
+/// was empty; queues already holding messages wake nobody.
+#[cfg(feature = "sqlite")]
+#[test]
+fn send_prepared_each_queues_to_every_peer_and_wakes_once() {
+    let (mut sender, addrs) = sender_with_listed_peers("tx_send_prepared_each", 3);
+    // The helper's `stop()` has woken the thread once: the flag starts set.
+    sender.ctx.wake_pending.store(false, Ordering::SeqCst);
+    let mut routes = Vec::new();
+    let mut results: Vec<(String, EnqueueResult)> = Vec::new();
+    let mut send = |sender: &mut Sender, addrs: &[String], results: &mut Vec<(String, EnqueueResult)>| {
+        assert!(sender.prepare_routes(addrs, "t_peer", &mut routes));
+        sender.send_prepared_each(addrs, &routes, b"payload", None, false, |addr, res| {
+            results.push((addr.to_owned(), res))
+        });
+    };
+
+    send(&mut sender, &addrs, &mut results);
+    let expected: Vec<(String, EnqueueResult)> =
+        addrs.iter().map(|addr| (addr.clone(), EnqueueResult::Ok)).collect();
+    assert_eq!(results, expected);
+    assert!(
+        sender.ctx.wake_pending.load(Ordering::SeqCst),
+        "the queues were empty: the sender thread is to be woken"
+    );
+    let queued = |sender: &Sender| -> Vec<usize> {
+        sender
+            .ctx
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|slot| slot.as_ref().map_or(0, Vec::len))
+            .collect()
+    };
+    assert_eq!(queued(&sender), vec![1, 1, 1]);
+
+    results.clear();
+    sender.ctx.wake_pending.store(false, Ordering::SeqCst);
+    send(&mut sender, &addrs[1..2], &mut results);
+    assert_eq!(results, vec![(addrs[1].clone(), EnqueueResult::Ok)]);
+    assert!(
+        !sender.ctx.wake_pending.load(Ordering::SeqCst),
+        "no queue was empty: nobody to wake"
+    );
+    // `prepare_routes` empties `routes` itself: else the route of the first call queues to
+    // slot 0 once more.
+    assert_eq!(queued(&sender), vec![1, 2, 1]);
+
+    // The first queue is empty, the last one is not: the empty one needs the wake.
+    results.clear();
+    sender.ctx.messages.lock().unwrap()[0].as_mut().unwrap().clear();
+    sender.ctx.wake_pending.store(false, Ordering::SeqCst);
+    send(&mut sender, &addrs, &mut results);
+    assert_eq!(results, expected);
+    assert!(
+        sender.ctx.wake_pending.load(Ordering::SeqCst),
+        "the first queue was empty: the sender thread is to be woken"
+    );
+}
+
+/// A `Sender` with `peers` connected slots that listed `t_peer` (key 70): `127.0.0.1:1000 + i`
+/// is the address of slot `i`. Its thread is stopped: a live one clears `wake_pending` right
+/// after every `poll`, and the tests read that flag.
+#[cfg(feature = "sqlite")]
+fn sender_with_listed_peers(name: &str, peers: usize) -> (Sender, Vec<String>) {
+    let mut raw_db = crate::store::sqlite::Sqlite::new(name, ":memory:").unwrap();
+    raw_db.set_source_topic(name);
+    let mut sender = Sender::new(Arc::new(Mutex::new(raw_db)), name, StatusEmitter::new());
+    // The thread's exit refuses every send; the routes are still to be prepared here.
+    assert!(sender.stop().expect("the sender thread").is_ok());
+    sender.ctx.is_alive.store(true, Ordering::Release);
+    let mut ack = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
+    assert!(ack.push_topic(70, "t_peer"));
+    let mut addrs = Vec::new();
+    for ix in 0..peers {
+        let addr = format!("127.0.0.1:{}", 1000 + ix);
+        sender.addrs_for.insert(addr.clone(), ix);
+        sender.connection_key.push(11);
+        sender.last_mess_number.push(0);
+        sender.unacked_counts
+            .push(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        sender.peer_mempools.push(Arc::new(Mutex::new(Mempool::new())));
+        sender.ctx.messages.lock().unwrap().push(Some(Vec::new()));
+        sender.add_topic_key("t_peer", 70);
+        let wire = Arc::new(Mutex::new(PeerWire::new(&ack, sender.ctx.topic_keys.clone())));
+        sender.ctx.peers.connected(ix, &addr, &ack, &wire);
+        addrs.push(addr);
+    }
+    (sender, addrs)
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
 fn update_last_mess_number_preserves_indices_on_poisoned_lock() {
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
         crate::store::sqlite::Sqlite::new("sender_poison_ix_test", ":memory:").unwrap(),

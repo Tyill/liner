@@ -368,25 +368,62 @@ impl StatusEmitter {
     /// `status_cb` may need for a call of its own. The end of the outermost guard of this
     /// emitter delivers the queue.
     pub fn defer(&self) -> Defer<'_> {
-        DEFER_DEPTH.with(|depth| {
-            let mut depth = depth.borrow_mut();
-            match depth.iter_mut().find(|(key, _)| *key == self.key()) {
-                Some((_, n)) => *n += 1,
-                None => depth.push((self.key(), 1)),
+        let key = self.key();
+        DEFER_SLOT.with(|slot| {
+            let (slot_key, depth) = slot.get();
+            if slot_key == key {
+                slot.set((key, depth + 1));
+            } else if slot_key == 0 && DEFER_DEPTH.with(|depth| depth.borrow().is_empty()) {
+                slot.set((key, 1));
+            } else {
+                self.defer_beyond_slot(key);
             }
         });
         Defer { emitter: self }
+    }
+
+    /// A second emitter is deferred on this thread while the first fills [`DEFER_SLOT`].
+    fn defer_beyond_slot(&self, key: usize) {
+        DEFER_DEPTH.with(|depth| {
+            let mut depth = depth.borrow_mut();
+            match depth.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, n)) => *n += 1,
+                None => depth.push((key, 1)),
+            }
+        });
+    }
+
+    /// [`Self::defer_beyond_slot`] undone by one guard: whether that was the outermost one.
+    fn undefer_beyond_slot(&self, key: usize) -> bool {
+        DEFER_DEPTH.with(|depth| {
+            let mut depth = depth.borrow_mut();
+            match depth.iter().position(|(k, _)| *k == key) {
+                Some(i) if depth[i].1 > 1 => {
+                    depth[i].1 -= 1;
+                    false
+                }
+                Some(i) => {
+                    depth.swap_remove(i);
+                    true
+                }
+                None => false,
+            }
+        })
     }
 
     /// Per emitter, not per thread: another client's status raised on this thread (from the
     /// log callback of the client that holds the guard) is not delayed by it. That client
     /// would never drain a queue of its own that nobody delivers to.
     fn is_deferred(&self) -> bool {
-        DEFER_DEPTH.with(|depth| {
+        let key = self.key();
+        DEFER_SLOT.with(|slot| {
+            let (slot_key, depth) = slot.get();
+            slot_key == key && depth != 0
+        }) || DEFER_DEPTH.with(|depth| {
             depth
                 .borrow()
                 .iter()
-                .any(|(key, n)| *key == self.key() && *n != 0)
+                .any(|(k, n)| *k == key && *n != 0)
         })
     }
 
@@ -404,18 +441,17 @@ impl StatusEmitter {
 impl Drop for Defer<'_> {
     fn drop(&mut self) {
         let key = self.emitter.key();
-        let outermost = DEFER_DEPTH.with(|depth| {
-            let mut depth = depth.borrow_mut();
-            match depth.iter().position(|(k, _)| *k == key) {
-                Some(i) if depth[i].1 > 1 => {
-                    depth[i].1 -= 1;
-                    false
-                }
-                Some(i) => {
-                    depth.swap_remove(i);
-                    true
-                }
-                None => false,
+        let outermost = DEFER_SLOT.with(|slot| {
+            let (slot_key, depth) = slot.get();
+            if slot_key != key {
+                return self.emitter.undefer_beyond_slot(key);
+            }
+            if depth > 1 {
+                slot.set((key, depth - 1));
+                false
+            } else {
+                slot.set((0, 0));
+                true
             }
         });
         if !outermost || !self.emitter.may_have_queued() {
@@ -432,6 +468,9 @@ thread_local! {
     /// thread holds a few emitters' guards at a time.
     static DEFER_DEPTH: std::cell::RefCell<Vec<(usize, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The one emitter a thread defers at a time, `(key, depth)`; the key is `0` while none.
+    /// Read and written in place: no borrow flag and no list to search.
+    static DEFER_SLOT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// See [`StatusEmitter::defer`].
@@ -749,21 +788,29 @@ mod tests {
         assert_eq!(CALLS.load(Ordering::SeqCst), 2, "guard is released after the callback returns");
     }
 
-    fn noted_kinds() -> Vec<i32> {
-        NOTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    /// Kinds delivered to `noting_cb`, in delivery order. One per test, passed as the `UData`
+    /// of its emitters: with one shared, two such tests running in parallel read each other's
+    /// statuses.
+    type Noted = std::sync::Mutex<Vec<i32>>;
+
+    fn udata_of(noted: &Noted) -> UData {
+        UData(noted as *const Noted as *mut libc::c_void)
     }
 
-    /// Kinds delivered to `noting_cb`, in delivery order.
-    static NOTED: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+    fn noted_kinds(noted: &Noted) -> Vec<i32> {
+        noted.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 
     extern "C" fn noting_cb(
         kind: i32,
         _: *const i8,
         _: *const i8,
         _: *const i8,
-        _: *mut libc::c_void,
+        udata: *mut libc::c_void,
     ) {
-        NOTED.lock().unwrap_or_else(|e| e.into_inner()).push(kind);
+        // The `UData` is the test's `Noted`, which the test declares before its emitters.
+        let noted = unsafe { &*udata.cast::<Noted>() };
+        noted.lock().unwrap_or_else(|e| e.into_inner()).push(kind);
     }
 
     /// The statuses an emitter raises under its `Defer` are delivered when the outermost one
@@ -772,11 +819,11 @@ mod tests {
     /// deferral of another emitter on the same thread does not delay them.
     #[test]
     fn status_raised_under_a_deferral_is_delivered_when_the_outermost_one_ends() {
-        NOTED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let noted = Noted::default();
         let emitter = StatusEmitter::new();
-        emitter.set_callback(Some(noting_cb), UData::null());
+        emitter.set_callback(Some(noting_cb), udata_of(&noted));
         let other = StatusEmitter::new();
-        other.set_callback(Some(noting_cb), UData::null());
+        other.set_callback(Some(noting_cb), udata_of(&noted));
 
         let outer = emitter.defer();
         let inner = emitter.defer();
@@ -786,17 +833,39 @@ mod tests {
 
         // Not the outermost deferral of `emitter`: its status keeps waiting.
         drop(inner);
-        assert_eq!(noted_kinds(), Vec::<i32>::new());
+        assert_eq!(noted_kinds(&noted), Vec::<i32>::new());
         // The outermost one of `other`, though `emitter` is still deferred.
         drop(other_guard);
-        assert_eq!(noted_kinds(), vec![2]);
+        assert_eq!(noted_kinds(&noted), vec![2]);
         drop(outer);
-        assert_eq!(noted_kinds(), vec![2, 1]);
+        assert_eq!(noted_kinds(&noted), vec![2, 1]);
 
         // Nothing is queued: the next deferral ends without a callback.
         let again = emitter.defer();
         drop(again);
-        assert_eq!(noted_kinds(), vec![2, 1]);
+        assert_eq!(noted_kinds(&noted), vec![2, 1]);
+        assert!(!in_user_callback());
+    }
+
+    /// Guards of two emitters end in another order than they began: the emitter deferred
+    /// second keeps waiting for its first guard, a free slot in between notwithstanding.
+    #[test]
+    fn status_raised_under_a_deferral_waits_while_guards_of_two_emitters_interleave() {
+        let noted = Noted::default();
+        let a = StatusEmitter::new();
+        let b = StatusEmitter::new();
+        a.set_callback(Some(noting_cb), udata_of(&noted));
+        b.set_callback(Some(noting_cb), udata_of(&noted));
+
+        let ga = a.defer();
+        let gb1 = b.defer();
+        b.emit(2, "topic", "peer", "message");
+        drop(ga);
+        let gb2 = b.defer();
+        drop(gb2);
+        assert_eq!(noted_kinds(&noted), Vec::<i32>::new(), "`gb1` is still held");
+        drop(gb1);
+        assert_eq!(noted_kinds(&noted), vec![2]);
         assert!(!in_user_callback());
     }
 

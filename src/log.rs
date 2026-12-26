@@ -84,6 +84,9 @@ thread_local! {
     static DEFERRAL_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DEFERRED_LINES: std::cell::RefCell<std::collections::VecDeque<String>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// A line is in `DEFERRED_LINES`: lets the outermost `Deferring` go without touching
+    /// the queue when none was raised.
+    static DEFERRED_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn deferral_depth() -> usize {
@@ -110,7 +113,9 @@ impl Drop for Deferring {
             depth.set(remaining);
             remaining == 0
         });
-        if !outermost {
+        // The flag is cleared only here, and the lines leave the queue only below: set means
+        // the queue is not empty.
+        if !outermost || !DEFERRED_ANY.with(|flag| flag.replace(false)) {
             return;
         }
         // The queue leaves the thread storage before the first line goes to the hook: the hook
@@ -146,6 +151,7 @@ pub fn set_log_cb(cb: Option<LogCbackIntern>, udata: UData) -> bool {
 pub fn emit_error_line(line: &str) {
     if deferral_depth() != 0 {
         DEFERRED_LINES.with(|lines| lines.borrow_mut().push_back(line.to_owned()));
+        DEFERRED_ANY.with(|flag| flag.set(true));
         return;
     }
     if current_callback().is_none() {

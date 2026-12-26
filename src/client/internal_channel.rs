@@ -6,7 +6,7 @@ pub(super) fn emit_internal_event(
     source_topic: &str,
     // Must be the published (advertised) listen address stored in topic_addr / sender_listener.
     published_listen_addr: Option<&str>,
-    address_topic: &mut HashMap<String, Vec<String>>,
+    address_topic: &mut HashMap<String, TopicRoute>,
     db: &Arc<Mutex<dyn Store>>,
     sender: &mut Sender,
     event: &str,
@@ -33,7 +33,7 @@ pub(super) fn emit_internal_event(
         // Always reload peers from the store — a fresh process may emit
         // subscribe/unsubscribe before its in-memory route cache is warm.
         if let Ok(Some(addr)) = get_address_topic(INTERNAL_CHANNEL_TOPIC, &mut *db, true) {
-            address_topic.insert(INTERNAL_CHANNEL_TOPIC.to_string(), addr);
+            address_topic.insert(INTERNAL_CHANNEL_TOPIC.to_string(), TopicRoute{ addrs: addr, next: 0 });
         }
         match resolve_send_addresses(
             INTERNAL_CHANNEL_TOPIC,
@@ -41,7 +41,7 @@ pub(super) fn emit_internal_event(
             address_topic,
             &mut *db,
         ) {
-            ResolveAddrs::Ok(address) => address.to_vec(),
+            ResolveAddrs::Ok => address_topic[INTERNAL_CHANNEL_TOPIC].addrs.clone(),
             _ => {
                 address_topic.remove(INTERNAL_CHANNEL_TOPIC);
                 return;

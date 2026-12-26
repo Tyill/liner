@@ -233,8 +233,8 @@ impl ClientRepr {
             }
             state.subscriptions.clear();
             if let Some(self_addr) = state.published_addr.as_deref() {
-                if let Some(addrs) = state.address_topic.get_mut(INTERNAL_CHANNEL_TOPIC) {
-                    addrs.retain(|a| a != self_addr);
+                if let Some(route) = state.address_topic.get_mut(INTERNAL_CHANNEL_TOPIC) {
+                    route.addrs.retain(|a| a != self_addr);
                 }
             }
             if let Some(sender) = state.sender.as_mut() {

@@ -1027,7 +1027,7 @@ fn isolated_sqlite_send_all_keeps_the_listener_whose_reconnect_was_refused() {
             .unwrap()
             .address_topic
             .get(t)
-            .is_some_and(|addrs| addrs.contains(&addr_l1))
+            .is_some_and(|route| route.addrs.contains(&addr_l1))
     };
     assert!(
         wait_for_cond(Duration::from_secs(5), || {
@@ -2148,7 +2148,7 @@ fn status_cb_route_lost_on_unreachable_peer() {
         let mut state = sender.lock_state();
         state
             .address_topic
-            .insert(listener_topic.clone(), vec![peer_addr.clone()]);
+            .insert(listener_topic.clone(), TopicRoute{ addrs: vec![peer_addr.clone()], next: 0 });
         mark_related_topic(&mut state.related_topics, &listener_topic);
     }
 
@@ -2267,7 +2267,7 @@ fn shared_sqlite_pending_count_after_offline_enqueue() {
     sender
         .lock_state()
         .address_topic
-        .insert(listener_topic.clone(), vec![peer_addr]);
+        .insert(listener_topic.clone(), TopicRoute{ addrs: vec![peer_addr], next: 0 });
     assert!(sender.send_to(&listener_topic, b"offline-1", true));
     assert!(sender.send_to(&listener_topic, b"offline-2", true));
     // Flush in-memory at-least-once queues into the store (Sender Drop → save_mess_to_db).
@@ -5149,6 +5149,25 @@ fn subscribe_before_run_publishes_bound_and_advertised_addrs_and_survives_restar
     drop(lis);
     drop(lis_adv);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn topic_route_takes_turns_over_its_addresses() {
+    let mut route = TopicRoute {
+        addrs: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+        next: 0,
+    };
+    let turns: Vec<String> = (0..4).map(|_| route.take_turn().to_owned()).collect();
+    assert_eq!(turns, ["a", "b", "c", "a"]);
+
+    // A listener left the list: the index of the next turn wraps over the shorter list.
+    route.addrs.retain(|addr| addr != "b");
+    assert_eq!(route.take_turn(), "c");
+    assert_eq!(route.take_turn(), "a");
+
+    route.addrs.truncate(1);
+    assert_eq!(route.take_turn(), "a");
+    assert_eq!(route.take_turn(), "a");
 }
 
 #[cfg(feature = "sqlite")]

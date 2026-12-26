@@ -179,6 +179,12 @@ impl PeerTables{
         self.wires.lock().unwrap_or_else(|e| e.into_inner()).get(ix).cloned().flatten()
     }
 
+    /// Whether the connection of slot `ix` listed `topic` in its hello-ack.
+    fn listed(&self, ix: usize, topic: &str) -> bool {
+        self.wire_of(ix)
+            .is_some_and(|wire| wire.lock().unwrap_or_else(|e| e.into_inner()).has_topic(topic))
+    }
+
     /// Whether `wire` refused `topic` for slot `ix`.
     fn is_refused(&self, ix: usize, topic: &str, wire: &Arc<Mutex<PeerWire>>) -> bool{
         self.refused
@@ -524,6 +530,9 @@ pub struct Sender{
     /// Earliest next hello of a peer that failed slowly (timeouts, not a refused connection):
     /// one such attempt costs its connect and hello timeouts, so it is not repeated per call.
     hello_retry_at: HashMap<String, Instant>,
+    /// This thread's copy of `ctx.topic_keys`: a warm route takes the key with no lock. Grows
+    /// where `ctx.topic_keys` does.
+    topic_keys: HashMap<String, i32>,
     /// What this thread shares with the sender thread.
     ctx: Arc<WriteCtx>,
 }
@@ -626,6 +635,7 @@ impl Sender {
             pending_peers: Vec::new(),
             reported_peers: HashSet::new(),
             hello_retry_at: HashMap::new(),
+            topic_keys: HashMap::new(),
             ctx: thread,
         }
     }

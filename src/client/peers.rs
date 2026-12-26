@@ -51,7 +51,7 @@ impl ClientRepr {
         }
         // Greet on demand: topics of a peer added by address are learned from its hello-ack.
         self.greet_unknown_topic(
-            state.address_topic.get(topic).is_some_and(|a| !a.is_empty()),
+            state.address_topic.get(topic).is_some_and(|route| !route.addrs.is_empty()),
             state.sender.as_mut(),
         );
         match refresh_address_topic_cache(
@@ -113,7 +113,6 @@ impl ClientRepr {
         }
         state.address_topic.clear();
         state.lost_routes.clear();
-        state.last_send_index.clear();
         self.db
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -254,7 +253,7 @@ impl ClientRepr {
                 if addrs.is_empty() {
                     state.address_topic.remove(topic);
                 } else {
-                    state.address_topic.insert(topic.to_string(), addrs);
+                    state.address_topic.insert(topic.to_string(), TopicRoute{ addrs, next: 0 });
                 }
                 client_ok!(state);
                 Some(rows)
