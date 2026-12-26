@@ -68,7 +68,103 @@ impl Mempool{
         }
         (csz, req_size)
     }
-    fn check_free_mem(&mut self, req_size: usize)->Option<(usize, usize)>{
+    /// Glues runs of adjacent free blocks; with `req_size > 0` also reserves one glued block
+    /// for a request that no free block fits.
+    ///
+    /// The pieces to glue are found first and dropped from the lists of positions in one pass
+    /// each: a search per piece made this quadratic in the number of free blocks of one size,
+    /// all under the pool lock.
+    fn check_free_mem(&mut self, req_size: usize) -> Option<(usize, usize)> {
+        let csz = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
+        if self.free_len < req_size
+            || (self.free_len - req_size)
+                < (settings::MEMPOOL_MIN_PERCENT_FOR_COMPRESS * csz as f32) as usize
+        {
+            return None;
+        }
+        // Free blocks by position: (position, length).
+        let mut free_mem_pos: BTreeMap<usize, usize> = BTreeMap::new();
+        for (len, (_, positions)) in &self.free_mem {
+            for pos in positions {
+                free_mem_pos.insert(*pos, *len);
+            }
+        }
+        self.free_len = free_mem_pos.values().sum();
+        // Runs of two or more adjacent blocks: (start, length).
+        let mut glued: Vec<(usize, usize)> = Vec::new();
+        let mut run: Option<(usize, usize, usize)> = None;
+        for (pos, len) in free_mem_pos {
+            match run {
+                Some((start, total, pieces)) if start + total == pos => {
+                    run = Some((start, total + len, pieces + 1))
+                }
+                Some((start, total, pieces)) => {
+                    if pieces > 1 {
+                        glued.push((start, total));
+                    }
+                    run = Some((pos, len, 1));
+                }
+                None => run = Some((pos, len, 1)),
+            }
+        }
+        if let Some((start, total, pieces)) = run {
+            if pieces > 1 {
+                glued.push((start, total));
+            }
+        }
+        let is_glued = |pos: usize| {
+            let i = glued.partition_point(|&(start, _)| start <= pos);
+            i > 0 && pos < glued[i - 1].0 + glued[i - 1].1
+        };
+        if !glued.is_empty() {
+            self.free_mem.retain(|_, (count, positions)| {
+                let before = positions.len();
+                positions.retain(|pos| !is_glued(*pos));
+                *count = count.saturating_sub(before - positions.len());
+                *count != 0
+            });
+        }
+        let mut min_free_len = 0;
+        for &(_, len) in &glued {
+            if len >= req_size && (len < min_free_len || min_free_len == 0) {
+                min_free_len = len;
+            }
+        }
+        let mut has_req_mem = false;
+        let mut req_pos = 0;
+        for &(pos, len) in &glued {
+            if !has_req_mem && req_size > 0 && len == min_free_len && min_free_len >= req_size {
+                self.free_mem_insert_empty_pos(req_size);
+                let endlen = len - req_size;
+                if endlen > 0 {
+                    self.free_mem_insert_pos(endlen, pos + req_size);
+                }
+                req_pos = pos;
+                has_req_mem = true;
+            } else {
+                self.free_mem_insert_pos(len, pos);
+            }
+        }
+        let buff_len_bytes = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
+        if buff_len_bytes > 0
+            && self.free_len > (settings::MEMPOOL_MIN_PERCENT_FOR_RESIZE * buff_len_bytes as f32) as usize
+            && buff_len_bytes > settings::MEMPOOL_OVER_SIZE_MB * 1024 * 1024
+        {
+            let reserved_end = if has_req_mem { req_pos + req_size } else { 0 };
+            let _ = self.shrink_free_tail(buff_len_bytes, reserved_end, has_req_mem);
+        }
+        if has_req_mem {
+            Some((req_pos, req_size))
+        } else {
+            None
+        }
+    }
+
+    /// The defragmentation before the pieces to glue were marked first: it searches the list of
+    /// positions for every piece it drops. Kept as the reference for
+    /// `defragmentation_gives_what_the_reference_one_does`.
+    #[cfg(test)]
+    fn check_free_mem_reference(&mut self, req_size: usize)->Option<(usize, usize)>{
         let csz = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
         if self.free_len < req_size || 
            (self.free_len - req_size) < (settings::MEMPOOL_MIN_PERCENT_FOR_COMPRESS * csz as f32) as usize{
@@ -795,5 +891,168 @@ mod tests {
         mp.check_free_mem(0);
         assert!(mp.free_mem.get(&(2 * l)).is_some_and(|e| e.1.contains(&p1)));
         assert_eq!(mp.alloc(2 * l), (p1, 2 * l));
+    }
+
+
+    /// Free memory, chunks and free blocks with their positions in order.
+    /// Free blocks of one length: how many segments of this length exist, and the free positions.
+    type FreeBlocks = BTreeMap<usize, (usize, Vec<usize>)>;
+
+    fn snapshot(mp: &Mempool) -> (usize, usize, FreeBlocks) {
+        let free_mem = mp
+            .free_mem
+            .iter()
+            .map(|(len, (count, positions))| {
+                let mut positions = positions.clone();
+                positions.sort_unstable();
+                (*len, (*count, positions))
+            })
+            .collect();
+        (mp.free_len, mp.buff.len(), free_mem)
+    }
+
+    /// Of the glued blocks long enough for the request, the shortest one is taken — not the
+    /// first one by address and not the last one.
+    #[test]
+    fn defragmentation_takes_the_shortest_glued_block_that_fits() {
+        let build = || {
+            let mut mp = Mempool::new();
+            let mut runs = Vec::new();
+            // Everything is cut from one chunk in turn: an allocation takes the start of the
+            // free tail of the chunk and leaves the rest of it. The pairs are freed only once
+            // the chunk is full: with more free memory an allocation would defragment itself.
+            // The shortest pair is in the middle of the chunk, so taking the first or the last
+            // glued block that fits gives another block.
+            for &piece in &[48usize, 16, 32] {
+                // Allocated for good: it keeps the runs apart.
+                let _separator = mp.alloc(8 * 1024);
+                let first = mp.alloc(piece * 1024);
+                let second = mp.alloc(piece * 1024);
+                assert_eq!(
+                    (first.1, second.0),
+                    (piece * 1024, first.0 + first.1),
+                    "the two pieces are not neighbours"
+                );
+                runs.push((first, second));
+            }
+            // Takes the rest of the chunk: once the pairs are freed, they are all that is free.
+            let _filler = mp.alloc(40 * 1024);
+            let runs = runs
+                .into_iter()
+                .map(|(first, second)| {
+                    mp.free(first.0, first.1);
+                    mp.free(second.0, second.1);
+                    (first.0, 2 * first.1)
+                })
+                .collect::<Vec<_>>();
+            (mp, runs)
+        };
+        let (mut current, runs) = build();
+        let (mut reference, _) = build();
+        let req = 20 * 1024;
+        assert_eq!(current.check_free_mem(req), Some((runs[1].0, req)));
+        assert_eq!(reference.check_free_mem_reference(req), Some((runs[1].0, req)));
+    }
+
+    /// The pool's defragmentation and the reference one give the same blocks, on one sequence
+    /// of allocations and frees of several sizes freed in a random order. Before every
+    /// defragmentation the pool is copied for the reference one: the two leave the positions in
+    /// their lists in a different order, so one pool cannot follow both.
+    #[test]
+    fn defragmentation_gives_what_the_reference_one_does() {
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize
+        };
+        let sizes = [1024, 4096, 65536, 3000, 700, 2048];
+        let mut current = Mempool::new();
+        let mut live: Vec<(usize, usize)> = Vec::new();
+        for step in 0..6000 {
+            match next() % 100 {
+                r if live.is_empty() || r < 55 => {
+                    let size = sizes[next() % sizes.len()];
+                    live.push(current.alloc(size));
+                }
+                r if r < 90 => {
+                    let i = next() % live.len();
+                    let (pos, len) = live.swap_remove(i);
+                    current.free(pos, len);
+                }
+                _ => {
+                    let req = [0, 0, 5000, 100_000][next() % 4];
+                    let mut reference = Mempool {
+                        buff: current.buff.clone(),
+                        free_mem: current.free_mem.clone(),
+                        free_len: current.free_len,
+                        free_count: current.free_count,
+                    };
+                    let got = current.check_free_mem(req);
+                    let expected = reference.check_free_mem_reference(req);
+                    assert_eq!(got, expected, "step {step}, request {req}");
+                    assert_eq!(snapshot(&current), snapshot(&reference), "step {step}, request {req}");
+                    current.free_count = 0;
+                    // The reserved block is allocated from now on, until freed like the others.
+                    if let Some(block) = got {
+                        current.free_len -= block.1;
+                        live.push(block);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A pool of `blocks` blocks of `block_size` bytes: in every group of `group` consecutive
+    /// blocks the first `free_of` are freed, so free blocks lie in runs of `free_of`. Returns
+    /// the milliseconds of one `defrag`, best of `runs`.
+    fn defrag_ms(
+        block_size: usize,
+        blocks: usize,
+        group: usize,
+        free_of: usize,
+        runs: u32,
+        defrag: fn(&mut Mempool, usize) -> Option<(usize, usize)>,
+    ) -> f64 {
+        let mut best = f64::MAX;
+        for _ in 0..runs {
+            let mut mp = Mempool::new();
+            let placed: Vec<(usize, usize)> = (0..blocks).map(|_| mp.alloc(block_size)).collect();
+            let mut freed = 0;
+            for (i, &(pos, len)) in placed.iter().enumerate() {
+                if i % group < free_of {
+                    mp.free(pos, len);
+                    freed += 1;
+                }
+            }
+            // Tails of the last chunk in each run of allocations are free as well.
+            let before = mp.debug_free_len();
+            assert!(before >= freed * block_size);
+            let started = std::time::Instant::now();
+            let _ = defrag(&mut mp, 0);
+            let ms = started.elapsed().as_secs_f64() * 1e3;
+            mp.free_count = 0;
+            assert_eq!(mp.debug_free_len(), before, "free memory changed by a defragmentation");
+            best = best.min(ms);
+        }
+        best
+    }
+
+    /// Measures only, so it is not in the default set. A debug build takes minutes: run with
+    /// `CARGO_PROFILE_TEST_OPT_LEVEL=3 cargo test --lib -- --ignored --nocapture defragmentation_takes`.
+    #[test]
+    #[ignore]
+    fn check_free_mem_how_long_one_defragmentation_takes() {
+        for &blocks in &[10_000usize, 20_000, 40_000] {
+            for &(group, free_of, name) in &[(2usize, 1usize, "nothing to glue"), (4, 2, "pairs"), (1, 1, "whole pool")] {
+                let current = defrag_ms(1024, blocks, group, free_of, 3, Mempool::check_free_mem);
+                let reference = defrag_ms(1024, blocks, group, free_of, 3, Mempool::check_free_mem_reference);
+                println!(
+                    "{blocks} blocks of 1 KiB ({} MiB), {name}: current {current:.3} ms, reference {reference:.3} ms",
+                    blocks / 1024
+                );
+            }
+        }
     }
 }
