@@ -60,7 +60,6 @@ pub(super) fn hello_ack(key: i32, ctx: &ReadCtx) -> HelloAck {
     let mut topics: Vec<(i32, Arc<CString>)> = ctx
         .listener_topic
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .iter()
         .map(|(topic_key, topic)| (*topic_key, topic.clone()))
         .collect();
@@ -269,7 +268,7 @@ impl Conns {
             unreachable!();
         };
         let cursor = slots.cursor_mut(slot.connection_key);
-        let is_open = read_conn(&mut tcp, &slot, &mut frame, cursor, ctx);
+        let is_open = read_conn(&mut tcp, &slot, &mut frame, cursor, &mut self.read_scratch, &mut self.read_queue, ctx);
         if is_open {
             self.map.insert(token, Conn::Bound { tcp, slot, frame });
         } else {

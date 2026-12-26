@@ -23,7 +23,8 @@ pub(super) fn advances_ack_cursor(mess: &Message, internal_topic_key: &Arc<Atomi
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn do_receive_cb(peers: &PeerList,
-                 listener_topic: &Arc<Mutex<HashMap<i32, Arc<CString>>>>,
+                 listener_topic: &super::TopicTable,
+                 topic_cache: &mut super::TopicCache,
                  internal_topic_key: &Arc<AtomicI32>,
                  is_close: &Arc<AtomicBool>,
                  db: Option<&Arc<Mutex<dyn Store>>>,
@@ -35,9 +36,14 @@ pub(super) fn do_receive_cb(peers: &PeerList,
     if is_close.load(Ordering::Acquire) {
         return;
     }
-    let snapshot: Vec<Arc<PeerSlot>> = peers.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let mut topic_cstr_cache: HashMap<i32, Arc<CString>> = HashMap::new();
-    for slot in snapshot {
+    // `peers` only grows, so its slots are visited by index: nothing is copied per wake, and
+    // the list is not locked while a slot is worked on.
+    let mut next = 0;
+    loop {
+        let Some(slot) = peers.lock().unwrap_or_else(|e| e.into_inner()).get(next).cloned() else {
+            break;
+        };
+        next += 1;
         if is_close.load(Ordering::Acquire) {
             break;
         }
@@ -66,21 +72,11 @@ pub(super) fn do_receive_cb(peers: &PeerList,
                 QueuedFrame::Message(m) => {
                     let should_advance = advances_ack_cursor(&m, internal_topic_key);
                     let m_num = m.number_mess;
-                    // Important: don't hold the `listener_topic` lock while calling `receive_cb`:
-                    // callback can be slow, and we don't want to block subscribe/unsubscribe.
-                    if !topic_cstr_cache.contains_key(&m.listener_topic_key) {
-                        let topic = listener_topic
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .get(&m.listener_topic_key)
-                            .cloned();
-                        if let Some(topic) = topic {
-                            topic_cstr_cache.insert(m.listener_topic_key, topic);
-                        }
-                    }
-                    if let Some(topic_to) = topic_cstr_cache.get(&m.listener_topic_key) {
-                        let decoded = m.get_data_result(&slot.mempool, buff_data, decomp_scratch);
-                        m.free(&slot.mempool);
+                    // No table lock is held while `receive_cb` runs: the topic comes from the
+                    // receive thread's copy of the table. The callback can be slow, and
+                    // subscribe/unsubscribe must not wait for it.
+                    if let Some(topic_to) = topic_cache.topic(listener_topic, m.listener_topic_key) {
+                        let decoded = m.take_data_result(&slot.mempool, buff_data, decomp_scratch);
                         match decoded {
                             Ok(mlen) => {
                                 receive_cb(

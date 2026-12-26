@@ -56,19 +56,21 @@ impl Slots {
 }
 
 /// Read everything available on a bound TCP into its slot. Returns `false` once the TCP is done.
-/// `last_mess_num` is the slot's replay cursor (`SlotEntry::cursor`).
+/// `last_mess_num` is the slot's replay cursor (`SlotEntry::cursor`). `scratch` and `mess_buff`
+/// are the stream thread's buffers (`Conns`), reused event to event: `scratch` is the read buffer
+/// of `LISTENER_READ_BUFFER_SIZE`, `mess_buff` the queue of frames, empty on entry and on exit.
 pub(super) fn read_conn(tcp: &mut TcpStream,
              slot: &Arc<PeerSlot>,
              frame: &mut FrameReadState,
              last_mess_num: &mut u64,
+             scratch: &mut [u8],
+             mess_buff: &mut Vec<QueuedFrame>,
              ctx: &ReadCtx) -> bool {
     let ReadCtx { receive_thread_cvar, internal_topic_key, .. } = ctx;
     let mempool = &slot.mempool;
-    let mut mess_buff: Vec<QueuedFrame> = Vec::with_capacity(settings::LISTENER_RECEIVE_FLUSH_BATCH);
     let mut is_shutdown = false;
-    let mut scratch = [0u8; settings::BYTESTREAM_READ_BUFFER_SIZE];
     loop {
-        let n = match tcp.read(&mut scratch) {
+        let n = match tcp.read(scratch) {
             Ok(0) => {
                 is_shutdown = true;
                 break;
@@ -112,7 +114,7 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                         *last_mess_num = number_mess;
                     }
                     mess_buff.push(QueuedFrame::DroppedOversized { number_mess });
-                    flush_received_messages(slot, &mut mess_buff, receive_thread_cvar);
+                    flush_received_messages(slot, mess_buff, receive_thread_cvar);
                 }
                 FeedOutcome::Frame { mem_pos, mem_len } => {
                     let Some(mess) = Message::from_alloc(mempool, mem_pos, mem_len) else {
@@ -144,7 +146,7 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                         }
                         mess_buff.push(QueuedFrame::Message(mess));
                         if mess_buff.len() >= settings::LISTENER_RECEIVE_FLUSH_BATCH {
-                            flush_received_messages(slot, &mut mess_buff, receive_thread_cvar);
+                            flush_received_messages(slot, mess_buff, receive_thread_cvar);
                         }
                     } else {
                         mess.free(mempool);
@@ -156,7 +158,7 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
             break;
         }
     }
-    flush_received_messages(slot, &mut mess_buff, receive_thread_cvar);
+    flush_received_messages(slot, mess_buff, receive_thread_cvar);
     !is_shutdown
 }
 

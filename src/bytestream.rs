@@ -152,6 +152,8 @@ impl FrameReadState {
             return self.feed_ping(data, mempool);
         }
 
+        // Set when this call allocated the payload: the pool is still taken for its first bytes.
+        let mut pool = None;
         if self.msize == 0 {
             let need = 4 - self.hdr_got as usize;
             let take = need.min(data.len());
@@ -203,20 +205,28 @@ impl FrameReadState {
             };
             let (mem_pos, mem_alloc_length) = mp.alloc(msg_len);
             assert_eq!(msg_len, mem_alloc_length);
-            drop(mp);
             self.msize = msg_len;
             self.mem_pos = mem_pos;
             self.mem_fill = 0;
+            pool = Some(mp);
         }
 
         let rest = &data[consumed..];
         let remain = self.msize - self.mem_fill;
         let take = remain.min(rest.len());
         if take > 0 {
-            let Ok(mut mp) = mempool.lock() else {
-                print_error!("FrameReadState: mempool lock poisoned");
-                self.abort(mempool);
-                return (consumed, FeedOutcome::Shutdown);
+            // One take of the pool for a frame that starts in this call: the allocation and
+            // its first bytes. A frame continued from an earlier call takes the pool here.
+            let mut mp = match pool.take() {
+                Some(mp) => mp,
+                None => match mempool.lock() {
+                    Ok(mp) => mp,
+                    Err(_) => {
+                        print_error!("FrameReadState: mempool lock poisoned");
+                        self.abort(mempool);
+                        return (consumed, FeedOutcome::Shutdown);
+                    }
+                },
             };
             mp.write_data(self.mem_pos + self.mem_fill, &rest[..take]);
             drop(mp);

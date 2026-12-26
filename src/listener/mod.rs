@@ -73,7 +73,89 @@ impl PeerSlot {
     }
 }
 
+/// Slots of the peers seen so far. Only ever appended to (`Slots::attach`), so a slot keeps its
+/// index for the life of the listener.
 type PeerList = Arc<Mutex<Vec<Arc<PeerSlot>>>>;
+
+/// Topics this listener accepts, with their keys: sent back in every hello-ack. Changed in
+/// place; `gen` tells a reader that its copy is stale. The receive thread works on a copy, so
+/// it holds no table lock while `receive_cb` runs and copies the table only after a change.
+#[derive(Default)]
+struct TopicTable {
+    /// Bumped under the lock with every change.
+    gen: std::sync::atomic::AtomicU64,
+    map: Mutex<HashMap<i32, Arc<CString>>>,
+}
+
+impl TopicTable {
+    /// The table for reading, or for filling an empty one; a change goes through
+    /// [`Self::insert`] / [`Self::remove`], which mark the copies stale.
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<i32, Arc<CString>>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn insert(&self, topic_key: i32, topic: &str) {
+        let mut map = self.lock();
+        map.insert(topic_key, topic_cstring(topic));
+        self.gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn remove(&self, topic_key: i32) {
+        let mut map = self.lock();
+        map.remove(&topic_key);
+        self.gen.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `true` when the table changed since the copy marked `seen` was taken.
+    fn is_stale(&self, seen: u64) -> bool {
+        self.gen.load(Ordering::Acquire) != seen
+    }
+
+    /// A copy of the table and the `gen` it goes with: both taken under the lock, so the copy
+    /// is never marked as newer than it is.
+    fn copy(&self) -> (HashMap<i32, Arc<CString>>, u64) {
+        let map = self.lock();
+        (map.clone(), self.gen.load(Ordering::Relaxed))
+    }
+}
+
+/// The receive thread's copy of [`TopicTable`]. A copy goes stale while an earlier `receive_cb`
+/// runs, and the slots appended since are visited by the same `do_receive_cb` call: a key
+/// missing from the copy is looked up in the table itself before its frame is dropped.
+struct TopicCache {
+    map: HashMap<i32, Arc<CString>>,
+    gen: u64,
+}
+
+impl TopicCache {
+    fn new(table: &TopicTable) -> Self {
+        let (map, gen) = table.copy();
+        Self { map, gen }
+    }
+
+    /// `true` when the table changed since this copy was taken.
+    fn is_stale(&self, table: &TopicTable) -> bool {
+        table.is_stale(self.gen)
+    }
+
+    /// The topic of `key`, as subscribed now. The copy is read without a lock; a key it lacks
+    /// costs one take of the table, as every lookup cost before the copy existed.
+    fn topic(&mut self, table: &TopicTable, key: i32) -> Option<Arc<CString>> {
+        if let Some(topic) = self.map.get(&key) {
+            return Some(topic.clone());
+        }
+        // Not in the copy. Not in the table either: nobody subscribed to it.
+        let live = table.lock();
+        if !live.contains_key(&key) {
+            return None;
+        }
+        // Subscribed since the copy was taken: the copy is brought up to date, so that it
+        // forgets the topics unsubscribed in the same time.
+        drop(live);
+        (self.map, self.gen) = table.copy();
+        self.map.get(&key).cloned()
+    }
+}
 
 const SERVER: Token = Token(usize::MAX);
 const WAKER: Token = Token(usize::MAX - 1);
@@ -118,13 +200,29 @@ enum SessionStart {
 }
 
 /// Open TCPs by poll token (`0..WAKER`).
-#[derive(Default)]
 struct Conns {
     map: HashMap<Token, Conn>,
     seq: usize,
     awaiting_count: usize,
     /// Connections in `Conn::WritingAck`.
     writing_acks: usize,
+    /// Socket read buffer of `read_conn`: taken once per poll event, not zeroed on the stack.
+    read_scratch: Vec<u8>,
+    /// Frames of one `read_conn` on their way to the receive thread.
+    read_queue: Vec<QueuedFrame>,
+}
+
+impl Default for Conns {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            seq: 0,
+            awaiting_count: 0,
+            writing_acks: 0,
+            read_scratch: vec![0; settings::LISTENER_READ_BUFFER_SIZE],
+            read_queue: Vec::with_capacity(settings::LISTENER_RECEIVE_FLUSH_BATCH),
+        }
+    }
 }
 
 struct SlotEntry {
@@ -150,7 +248,7 @@ struct ReadCtx {
     receive_thread_cvar: Arc<(Mutex<bool>, Condvar)>,
     internal_topic_key: Arc<AtomicI32>,
     /// Topics this listener accepts, with their keys: sent back in every hello-ack.
-    listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>>,
+    listener_topic: Arc<TopicTable>,
     status_emitter: StatusEmitter,
 }
 
@@ -161,7 +259,7 @@ pub struct Listener{
     stream_thread: Option<JoinHandle<()>>,
     receive_thread: Option<JoinHandle<()>>,
     receive_thread_cvar: Arc<(Mutex<bool>, Condvar)>,
-    listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>>,
+    listener_topic: Arc<TopicTable>,
     internal_topic_key: Arc<AtomicI32>,
     is_close: Arc<AtomicBool>,
     is_stream_close: Arc<AtomicBool>,
@@ -189,7 +287,7 @@ impl Listener {
         let status_emitter_stream = status_emitter.clone();
         let status_emitter_recv = status_emitter;
       
-        let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let listener_topic = Arc::new(TopicTable::default());
         let internal_topic_key = Arc::new(AtomicI32::new(-1));
         let topic_key = db
             .lock()
@@ -197,7 +295,7 @@ impl Listener {
             .get_topic_key(source_topic)
             .map_err(|e| format!("couldn't db.get_topic_key: {}", e))?;
         {
-            let mut lr = listener_topic.lock().unwrap_or_else(|e| e.into_inner());
+            let mut lr = listener_topic.lock();
             lr.insert(topic_key, topic_cstring(source_topic));
             if source_topic == INTERNAL_CHANNEL_TOPIC {
                 internal_topic_key.store(topic_key, Ordering::Relaxed);
@@ -325,6 +423,8 @@ impl Listener {
                 let mut prev_time: [u64; 1] = [common::current_time_ms(); 1];
                 let mut buff_data: Vec<u8> = vec![0; 4086];
                 let mut decomp_scratch: Vec<u8> = Vec::new();
+                // Copy of the topic table, taken again after a subscribe or an unsubscribe.
+                let mut topic_cache = TopicCache::new(&listener_topic_);
                 while !is_close_.load(Ordering::Acquire){
                     let (lock, cvar) = &*receive_thread_cvar_;
                     let mut has_new_mess;
@@ -347,7 +447,10 @@ impl Listener {
                         if test_take_panic_listener_recv() {
                             panic!("injected listener recv panic");
                         }
-                        do_receive_cb(&peers_recv, &listener_topic_, &internal_topic_key_recv, &is_close_, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata);
+                        if topic_cache.is_stale(&listener_topic_) {
+                            topic_cache = TopicCache::new(&listener_topic_);
+                        }
+                        do_receive_cb(&peers_recv, &listener_topic_, &mut topic_cache, &internal_topic_key_recv, &is_close_, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata);
                     } 
                     let ctime = common::current_time_ms();
                     if !is_close_.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
@@ -402,7 +505,7 @@ impl Listener {
         ids
     }
     pub fn subscribe(&mut self, topic: &str, topic_key: i32){
-        self.listener_topic.lock().unwrap_or_else(|e| e.into_inner()).insert(topic_key, topic_cstring(topic));
+        self.listener_topic.insert(topic_key, topic);
         if topic == INTERNAL_CHANNEL_TOPIC {
             self.internal_topic_key.store(topic_key, Ordering::Relaxed);
         }
@@ -411,7 +514,7 @@ impl Listener {
         if self.internal_topic_key.load(Ordering::Relaxed) == topic_key {
             self.internal_topic_key.store(-1, Ordering::Relaxed);
         }
-        self.listener_topic.lock().unwrap_or_else(|e| e.into_inner()).remove(&topic_key);
+        self.listener_topic.remove(topic_key);
     }
 }
 

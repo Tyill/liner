@@ -7,6 +7,9 @@ pub const INTERNAL_CHANNEL_TOPIC: &str = "__#internal_channel";
 /// a large burst does not delay delivery until the whole stream drain finishes.
 pub const LISTENER_RECEIVE_FLUSH_BATCH: usize = 100;
 pub const BYTESTREAM_READ_BUFFER_SIZE: usize = 8 * 1024;
+/// Socket read buffer of the listener's stream thread, one for all of its TCPs: a 1 MiB frame
+/// takes 16 `read(2)` calls, not 128.
+pub const LISTENER_READ_BUFFER_SIZE: usize = 64 * 1024;
 pub const BYTESTREAM_WRITE_BUFFER_SIZE: usize = 8 * 1024;
 /// Coalescing threshold for outbound frames on a sender TCP stream before flushing to the socket.
 pub const WRITE_BUFFER_CAPACITY: usize = 64 * 1024;

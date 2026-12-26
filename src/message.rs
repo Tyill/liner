@@ -5,6 +5,10 @@ use std::cell::Cell;
 use std::io::{Write, Read};
 use std::sync::{Arc, Mutex};
 
+/// Test probe: [`Message::take_data_result`] calls that returned with the message not freed.
+#[cfg(test)]
+static TAKES_LEFT_TO_DROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 const COMPRESS: u8 = 0x01;
 const AT_LEAST_ONCE_DELIVERY: u8 = 0x02;
 
@@ -49,6 +53,8 @@ pub fn payload_exceeds_max_message_size(payload_len: usize) -> bool {
 
 pub struct Message{
     pub number_mess: u64,
+    /// `connection_key` of the frame, read with its header when the message was built.
+    connection_key: i32,
     pub listener_topic_key: i32,
     flags: u8,
     mem_alloc_pos: usize,
@@ -129,6 +135,7 @@ impl Message{
         drop(mp);
         Some(Message{
             number_mess,
+            connection_key,
             listener_topic_key,
             flags,
             mem_alloc_pos,
@@ -198,13 +205,15 @@ impl Message{
             }
             return None;
         }
-        if let Ok(mp) = mempool.lock(){
+        if let Ok(mut mp) = mempool.lock(){
             let number_mess_pos = mem_alloc_pos; 
             let number_mess_len = std::mem::size_of::<u64>();
             let number_mess = mp.read_u64(number_mess_pos);
             
             let connection_key_pos = number_mess_pos + number_mess_len;
             let connection_key_len = std::mem::size_of::<i32>();
+
+            let connection_key = mp.read_u32(connection_key_pos) as i32;
 
             let listener_topic_key_pos = connection_key_pos + connection_key_len;
             let listener_topic_key_len = std::mem::size_of::<i32>();
@@ -221,15 +230,14 @@ impl Message{
                     "message payload overruns alloc: need {}, have {}",
                     need, mem_alloc_length
                 ));
-                drop(mp);
-                if let Ok(mut mp) = mempool.lock() {
-                    mp.free(mem_alloc_pos, mem_alloc_length);
-                }
+                // Freed under the pool lock the header was read with.
+                mp.free(mem_alloc_pos, mem_alloc_length);
                 return None;
             }
 
             return Some(Message{
                 number_mess,
+                connection_key,
                 listener_topic_key,
                 flags,
                 mem_alloc_pos,
@@ -331,6 +339,23 @@ impl Message{
     }
 
     pub fn get_data_result(&self, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+        self.decode_result(false, mempool, out, scratch)
+    }
+
+    /// [`Self::get_data_result`] and [`Self::free`] under one take of `mempool`: the allocation
+    /// is back in the pool by the time the payload is in `out` or is being decompressed.
+    pub fn take_data_result(self, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+        let decoded = self.decode_result(true, mempool, out, scratch);
+        #[cfg(test)]
+        if !self.freed.get() {
+            TAKES_LEFT_TO_DROP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        decoded
+    }
+
+    /// `free`: the allocation goes back to the pool under the lock taken here, on every path
+    /// that got as far as that lock. A path that did not leaves it to the message's own drop.
+    fn decode_result(&self, free: bool, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
         let data_pos = data_pos();
         let size_u32 = std::mem::size_of::<u32>();
         if self.mem_alloc_length < data_pos + size_u32 {
@@ -338,20 +363,24 @@ impl Message{
             return Err(FrameDropReason::InvalidFrame);
         }
         let compressed = self.is_compressed();
-        let Ok(mp) = mempool.lock() else {
+        let Ok(mut mp) = mempool.lock() else {
             return Err(FrameDropReason::DecodeError);
         };
         let data_len = mp.read_u32(self.mem_alloc_pos + data_pos) as usize;
         if data_pos + size_u32 + data_len > self.mem_alloc_length {
             print_error!("get_data: payload overruns alloc");
+            if free {
+                self.free_locked(&mut mp);
+            }
             return Err(FrameDropReason::InvalidFrame);
         }
         let payload_off = self.mem_alloc_pos + data_pos + size_u32;
         if compressed {
-            if scratch.len() < data_len {
-                scratch.resize(data_len, 0);
+            scratch.clear();
+            mp.read_data_into(payload_off, data_len, scratch);
+            if free {
+                self.free_locked(&mut mp);
             }
-            mp.read_data(payload_off, &mut scratch[..data_len]);
             drop(mp);
             // Vec as Write appends; leftover bytes would leak into the callback length.
             out.clear();
@@ -391,10 +420,13 @@ impl Message{
                 }
             }
         } else {
-            if out.len() < data_len {
-                out.resize(data_len, 0);
+            // Appended to the cleared `out`, not `resize`d: the grown bytes would only be
+            // zeroed to be written over at once.
+            out.clear();
+            mp.read_data_into(payload_off, data_len, out);
+            if free {
+                self.free_locked(&mut mp);
             }
-            mp.read_data(payload_off, &mut out[..data_len]);
             Ok(data_len)
         }
     }
@@ -405,10 +437,10 @@ impl Message{
     fn is_compressed(&self)->bool{
         self.flags & COMPRESS > 0
     }
-    pub fn connection_key(&self, mempool: &Arc<Mutex<Mempool>>)->i32{
-        let key_pos = self.mem_alloc_pos + CONNECTION_KEY_POS;
-        mempool.lock().unwrap_or_else(|e| e.into_inner()).read_u32(key_pos) as i32
-    }   
+    /// The key read from the header when the message was built. `mempool` is not locked for it.
+    pub fn connection_key(&self, _mempool: &Arc<Mutex<Mempool>>)->i32{
+        self.connection_key
+    }
 }
 
 fn data_pos()->usize{ 
@@ -728,5 +760,42 @@ mod tests {
         assert!(out2.capacity() <= 65_536);
 
         assert!(settings::set_max_message_size(prev_max));
+    }
+
+    /// `take_data_result` reads the payload out and frees the message's allocation under the pool
+    /// lock it decoded with; a frame that fails the check is freed as well, and only once.
+    #[test]
+    fn take_data_result_frees_the_message_with_the_read_it_decodes_with() {
+        let _lock = settings::test_limits_lock();
+        let prev_threshold = settings::compress_threshold();
+        assert!(settings::set_compress_threshold(32));
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let raw = Message::new(mempool.clone(), 3, 7, 1, b"raw payload", false).unwrap();
+        let packed = Message::new(mempool.clone(), 3, 7, 2, &[0x5Au8; 2048], false).unwrap();
+        assert!(!raw.is_compressed());
+        assert!(packed.is_compressed());
+        let damaged = Message::new(mempool.clone(), 3, 7, 3, b"damaged", false).unwrap();
+        let len_pos = damaged.mem_alloc_pos + data_pos();
+        mempool.lock().unwrap().write_num(len_pos, u32::MAX);
+
+        let before = mempool.lock().unwrap().debug_free_count();
+        // `take_data_result` frees under the lock it read with: none of the three is left to the
+        // message's own drop, which would be a second take of the pool for the same result.
+        let left_before = TAKES_LEFT_TO_DROP.load(std::sync::atomic::Ordering::Relaxed);
+        let (mut out, mut scratch) = (Vec::new(), Vec::new());
+        let len = raw.take_data_result(&mempool, &mut out, &mut scratch).expect("raw payload");
+        assert_eq!(&out[..len], b"raw payload");
+        out.extend_from_slice(b"left over from an earlier frame");
+        let len = packed.take_data_result(&mempool, &mut out, &mut scratch).expect("packed payload");
+        assert_eq!(&out[..len], &[0x5Au8; 2048]);
+        assert_eq!(out.len(), len, "nothing of the earlier frame stays in `out`");
+        assert!(damaged.take_data_result(&mempool, &mut out, &mut scratch).is_err());
+        assert_eq!(mempool.lock().unwrap().debug_free_count(), before + 3);
+        assert_eq!(TAKES_LEFT_TO_DROP.load(std::sync::atomic::Ordering::Relaxed), left_before,
+            "every message freed by its read, not by the drop after it");
+
+        drop(Message::new(mempool.clone(), 3, 7, 4, b"dropped", false).unwrap());
+        assert_eq!(mempool.lock().unwrap().debug_free_count(), before + 4);
+        assert!(settings::set_compress_threshold(prev_threshold));
     }
 }

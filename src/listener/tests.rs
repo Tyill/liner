@@ -83,9 +83,21 @@ fn test_peer_slot(topic: &str) -> Arc<PeerSlot> {
     slot
 }
 
+/// A topic table holding the entries of `topics`.
+fn topic_table(topics: HashMap<i32, Arc<CString>>) -> Arc<TopicTable> {
+    let table = Arc::new(TopicTable::default());
+    let mut map = table.map.lock().unwrap();
+    for (topic_key, topic) in topics {
+        map.insert(topic_key, topic);
+    }
+    drop(map);
+    table
+}
+
 fn call_do_receive_cb(
     peers: &PeerList,
-    listener_topic: &Arc<Mutex<HashMap<i32, Arc<CString>>>>,
+    listener_topic: &TopicTable,
+    topic_cache: &mut TopicCache,
     buff: &mut Vec<u8>,
     udata: &UData,
 ) {
@@ -95,6 +107,7 @@ fn call_do_receive_cb(
     do_receive_cb(
         peers,
         listener_topic,
+        topic_cache,
         &no_internal,
         &is_close,
         None,
@@ -106,12 +119,36 @@ fn call_do_receive_cb(
     );
 }
 
+/// The receive thread copies the topic table only when `gen` moved: once per change, not once
+/// per wake.
+#[test]
+fn topic_table_copy_is_marked_stale_only_by_a_change() {
+    let table = TopicTable::default();
+    table.insert(7, "seven");
+    let (topics, seen) = table.copy();
+    assert_eq!(topics[&7].to_str(), Ok("seven"));
+    assert!(!table.is_stale(seen));
+
+    table.insert(8, "eight");
+    assert!(table.is_stale(seen));
+    let (topics, seen) = table.copy();
+    assert_eq!(topics.len(), 2);
+    assert!(!table.is_stale(seen));
+
+    table.remove(7);
+    assert!(table.is_stale(seen));
+    let (topics, seen) = table.copy();
+    assert_eq!(topics.len(), 1);
+    assert_eq!(topics[&8].to_str(), Ok("eight"));
+    assert!(!table.is_stale(seen));
+}
+
 #[test]
 fn do_receive_cb_calls_callback_for_subscribed_topic() {
     let slot = test_peer_slot("from_topic");
     let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
-    let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
-        Arc::new(Mutex::new(HashMap::from([(7, topic_cstring("to_topic"))])));
+    let listener_topic = topic_table(HashMap::from([(7, topic_cstring("to_topic"))]));
+    let mut topic_cache = TopicCache::new(&listener_topic);
 
     let data = b"hello";
     let msg = Message::new(slot.mempool.clone(), 1, 7, 1, data, false).unwrap();
@@ -121,7 +158,7 @@ fn do_receive_cb_calls_callback_for_subscribed_topic() {
     let udata = unsafe { udata_from_ptr(udata_ptr) };
     let mut buff = vec![0u8; 16];
 
-    call_do_receive_cb(&peers, &listener_topic, &mut buff, &udata);
+    call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
     unsafe { drop(Box::from_raw(raw_mutex)); }
@@ -136,8 +173,8 @@ fn do_receive_cb_calls_callback_for_subscribed_topic() {
 fn do_receive_cb_does_not_call_callback_for_unsubscribed_topic() {
     let slot = test_peer_slot("from_topic");
     let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
-    let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let listener_topic = TopicTable::default();
+    let mut topic_cache = TopicCache::new(&listener_topic);
 
     let msg = Message::new(slot.mempool.clone(), 1, 123, 1, b"hello", false).unwrap();
     slot.state.lock().unwrap().messages.push(QueuedFrame::Message(msg));
@@ -146,7 +183,7 @@ fn do_receive_cb_does_not_call_callback_for_unsubscribed_topic() {
     let udata = unsafe { udata_from_ptr(udata_ptr) };
     let mut buff = vec![0u8; 16];
 
-    call_do_receive_cb(&peers, &listener_topic, &mut buff, &udata);
+    call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
     unsafe { drop(Box::from_raw(raw_mutex)); }
@@ -158,8 +195,9 @@ fn do_receive_cb_does_not_call_callback_for_unsubscribed_topic() {
 fn do_receive_cb_does_not_panic_on_nul_in_topics() {
     let slot = test_peer_slot("from\0topic");
     let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
-    let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
-        Arc::new(Mutex::new(HashMap::from([(7, topic_cstring("to\0topic"))])));
+    let listener_topic = TopicTable::default();
+    listener_topic.insert(7, "to\0topic");
+    let mut topic_cache = TopicCache::new(&listener_topic);
 
     let msg = Message::new(slot.mempool.clone(), 1, 7, 1, b"hello", false).unwrap();
     slot.state.lock().unwrap().messages.push(QueuedFrame::Message(msg));
@@ -168,7 +206,7 @@ fn do_receive_cb_does_not_panic_on_nul_in_topics() {
     let udata = unsafe { udata_from_ptr(udata_ptr) };
     let mut buff = vec![0u8; 16];
 
-    call_do_receive_cb(&peers, &listener_topic, &mut buff, &udata);
+    call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
     unsafe { drop(Box::from_raw(raw_mutex)); }
@@ -179,12 +217,54 @@ fn do_receive_cb_does_not_panic_on_nul_in_topics() {
     assert_eq!(records[0].1, "");
 }
 
+/// A subscribe that ran while an earlier `receive_cb` was executing is not in the copy the wake
+/// started with, and the slot appended since is visited by the same `do_receive_cb` call: its
+/// frame still goes to the new subscriber instead of the "not subscribed" drop.
+#[test]
+fn do_receive_cb_delivers_to_a_topic_subscribed_after_its_copy_was_taken() {
+    fn peer_slot(connection_key: i32, topic: &str) -> Arc<PeerSlot> {
+        let slot = PeerSlot::new(connection_key);
+        slot.state.lock().unwrap().sender_topic = topic_cstring(topic);
+        slot
+    }
+    let listener_topic = TopicTable::default();
+    listener_topic.insert(1, "topic_a");
+    let peers: PeerList = Arc::new(Mutex::new(vec![peer_slot(77, "first")]));
+    // The wake starts with its copy of the table, then the first slot's `receive_cb` runs.
+    let mut topic_cache = TopicCache::new(&listener_topic);
+    // While it runs: `subscribe("topic_b")`, and a new peer with a frame for the new subscriber.
+    listener_topic.insert(2, "topic_b");
+    let second = peer_slot(88, "second");
+    let msg = Message::new(second.mempool.clone(), 88, 2, 1, b"for the new subscriber", false).unwrap();
+    second.state.lock().unwrap().messages.push(QueuedFrame::Message(msg));
+    peers.lock().unwrap().push(second.clone());
+
+    let (udata_ptr, raw_mutex) = make_udata_ptr();
+    let udata = unsafe { udata_from_ptr(udata_ptr) };
+    let mut buff = vec![0u8; 16];
+    call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
+
+    let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
+    assert_eq!(records.len(), 1, "delivered, not dropped as \"is not subscribed\"");
+    assert_eq!(records[0].0, "topic_b");
+    assert_eq!(records[0].1, "second");
+    assert_eq!(records[0].2, b"for the new subscriber");
+    assert_eq!(second.state.lock().unwrap().last_mess_num, 1);
+    assert!(!topic_cache.is_stale(&listener_topic), "the copy is brought up to date");
+
+    // A topic nobody subscribed to is still dropped, with the same copy.
+    let msg = Message::new(second.mempool.clone(), 88, 3, 2, b"nobody subscribed to this", false).unwrap();
+    second.state.lock().unwrap().messages.push(QueuedFrame::Message(msg));
+    call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
+    assert_eq!(unsafe { &*raw_mutex }.lock().unwrap().len(), 1);
+    unsafe { drop(Box::from_raw(raw_mutex)); }
+}
+
 #[test]
 fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
     let slot = test_peer_slot("from_topic");
     let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
-    let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
-        Arc::new(Mutex::new(HashMap::from([(7, topic_cstring("to_topic"))])));
+    let listener_topic = topic_table(HashMap::from([(7, topic_cstring("to_topic"))]));
 
     let receive_thread_cvar: Arc<(Mutex<bool>, Condvar)> =
         Arc::new((Mutex::new(false), Condvar::new()));
@@ -230,7 +310,7 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
             let is_close = Arc::new(AtomicBool::new(false));
             do_receive_cb(
                 &peers_c,
-                &listener_topic_c,
+                &listener_topic_c, &mut TopicCache::new(&listener_topic_c),
                 &no_internal,
                 &is_close,
                 None,
@@ -405,7 +485,7 @@ fn test_ctx() -> ReadCtx {
         db,
         receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
         internal_topic_key: Arc::new(AtomicI32::new(-1)),
-        listener_topic: Arc::new(Mutex::new(HashMap::new())),
+        listener_topic: Arc::new(TopicTable::default()),
         status_emitter: StatusEmitter::new(),
     }
 }
@@ -647,7 +727,7 @@ fn hello_ack_lists_internal_channel_first_and_is_written_whole() {
     let mut ctx = test_ctx();
     ctx.internal_topic_key = Arc::new(AtomicI32::new(INTERNAL));
     {
-        let mut topics = ctx.listener_topic.lock().unwrap();
+        let mut topics = ctx.listener_topic.lock();
         for key in (100..100 + crate::hello::HELLO_ACK_TOPICS_MAX as i32).rev() {
             topics.insert(key, Arc::new(CString::new(format!("topic_{}", key)).unwrap()));
         }
@@ -723,7 +803,7 @@ fn harness_with_big_ack(topics: usize) -> Harness {
     // Accepted sockets inherit the send buffer of the listener.
     set_socket_int(h.listener.as_raw_fd(), libc::SO_SNDBUF, 4096);
     for key in 0..topics {
-        h.ctx.listener_topic.lock().unwrap().insert(1000 + key as i32, topic_cstring(&format!("topic_{}", key)));
+        h.ctx.listener_topic.lock().insert(1000 + key as i32, topic_cstring(&format!("topic_{}", key)));
     }
     h
 }
@@ -1009,7 +1089,7 @@ fn hello_registers_an_unknown_sender_and_answers_with_its_key() {
     use std::ffi::CString;
     use std::io::Write;
     let mut h = Harness::new();
-    h.ctx.listener_topic.lock().unwrap().insert(7, Arc::new(CString::new("topic7").unwrap()));
+    h.ctx.listener_topic.lock().insert(7, Arc::new(CString::new("topic7").unwrap()));
 
     // Nothing is known about this sender: its hello is what registers it.
     let mut peer = std::net::TcpStream::connect(h.addr()).unwrap();
@@ -1059,7 +1139,7 @@ fn store_error_on_hello_registration_closes_connection_without_slot() {
         )),
         receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
         internal_topic_key: Arc::new(AtomicI32::new(-1)),
-        listener_topic: Arc::new(Mutex::new(HashMap::new())),
+        listener_topic: Arc::new(TopicTable::default()),
         status_emitter: StatusEmitter::new(),
     };
     // A file DB (so a second connection can reach it), with the registration's table gone.
@@ -1228,6 +1308,50 @@ fn awaiting_key_count_decrements_on_peer_drop() {
     assert!(h.conns.next_handshake_timeout().is_none());
 }
 
+/// The stream thread reads through one buffer of `LISTENER_READ_BUFFER_SIZE`: a frame longer
+/// than that arrives in several `read(2)` calls and is assembled whole, with the frames around
+/// it intact.
+#[cfg(feature = "sqlite")]
+#[test]
+fn read_conn_assembles_a_frame_longer_than_the_read_buffer() {
+    use std::io::Write;
+    // Neighbouring tests lower `max_message_size` for the whole process while they run.
+    let _limits = settings::test_limits_lock();
+
+    fn raw_wire_frame(number_mess: u64, payload: &[u8]) -> Vec<u8> {
+        let body_len = (8 + 4 + 4 + 1 + 4 + payload.len()) as u32;
+        let mut out = Vec::with_capacity(4 + body_len as usize);
+        out.extend_from_slice(&body_len.to_be_bytes());
+        out.extend_from_slice(&number_mess.to_be_bytes());
+        out.extend_from_slice(&42i32.to_be_bytes());
+        out.extend_from_slice(&7i32.to_be_bytes());
+        out.push(0u8);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let big = vec![b'Z'; crate::settings::LISTENER_READ_BUFFER_SIZE * 3 + 123];
+    assert!(settings::max_message_size() > big.len());
+    let mut h = Harness::with_senders(&[42]);
+    let mut s = std::net::TcpStream::connect(h.addr()).unwrap();
+    s.write_all(&hello_frame(42)).unwrap();
+    s.write_all(&raw_wire_frame(1, b"before")).unwrap();
+    s.write_all(&raw_wire_frame(2, &big)).unwrap();
+    s.write_all(&raw_wire_frame(3, b"after")).unwrap();
+
+    h.pump_until(|h| h.received(42).len() == 3);
+    assert_eq!(h.received(42), vec![1, 2, 3]);
+
+    let slot = h.ctx.peers.lock().unwrap().iter().find(|p| p.connection_key == 42).unwrap().clone();
+    let messages = &slot.state.lock().unwrap().messages;
+    let QueuedFrame::Message(second) = &messages[1] else { panic!("frame 2 is a message") };
+    let (mut out, mut scratch) = (Vec::new(), Vec::new());
+    let len = second.get_data(&slot.mempool, &mut out, &mut scratch).expect("payload");
+    assert_eq!(len, big.len());
+    assert_eq!(out, big);
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
 fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
@@ -1307,8 +1431,7 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
     }
 
     // Now run do_receive_cb stopping right after #1: DB cursor must stay at #1, not #4.
-    let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
-        Arc::new(Mutex::new(HashMap::from([(7, topic_cstring("rx_topic"))])));
+    let listener_topic = topic_table(HashMap::from([(7, topic_cstring("rx_topic"))]));
     let no_internal = Arc::new(AtomicI32::new(-1));
     let is_close = Arc::new(AtomicBool::new(false));
     let stop_ctx = StopCtx {
@@ -1322,7 +1445,7 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
 
     do_receive_cb(
         &h.ctx.peers,
-        &listener_topic,
+        &listener_topic, &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
         Some(&h.ctx.db),
@@ -1369,7 +1492,7 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
     let mut topics: HashMap<i32, Arc<CString>> = HashMap::new();
     topics.insert(internal_key, Arc::new(CString::new("__#internal_channel").unwrap()));
     topics.insert(1, Arc::new(CString::new("app").unwrap()));
-    let listener_topic = Arc::new(Mutex::new(topics));
+    let listener_topic = topic_table(topics);
 
     extern "C" fn noop_cb(
         _to: *const libc::c_char,
@@ -1384,7 +1507,7 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
     let mut decomp_scratch = Vec::new();
     do_receive_cb(
         &h.ctx.peers,
-        &listener_topic,
+        &listener_topic, &mut TopicCache::new(&listener_topic),
         &h.ctx.internal_topic_key,
         &is_close,
         None,
@@ -1404,7 +1527,7 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
     h.pump_until(|h| h.received(10) == vec![100]);
     do_receive_cb(
         &h.ctx.peers,
-        &listener_topic,
+        &listener_topic, &mut TopicCache::new(&listener_topic),
         &h.ctx.internal_topic_key,
         &is_close,
         None,
@@ -1500,7 +1623,7 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
         db: db.clone(),
         receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
         internal_topic_key: Arc::new(AtomicI32::new(-1)),
-        listener_topic: Arc::new(Mutex::new(HashMap::new())),
+        listener_topic: Arc::new(TopicTable::default()),
         status_emitter: StatusEmitter::new(),
     };
     let lines = |step: &str| {
@@ -1707,7 +1830,7 @@ fn do_receive_cb_stops_mid_batch_when_closed_in_callback() {
     let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
     let mut topics = HashMap::new();
     topics.insert(7, topic_cstring("app"));
-    let listener_topic = Arc::new(Mutex::new(topics));
+    let listener_topic = topic_table(topics);
     let no_internal = Arc::new(AtomicI32::new(-1));
     let is_close = Arc::new(AtomicBool::new(false));
     let ctx = StopCtx {
@@ -1720,7 +1843,7 @@ fn do_receive_cb_stops_mid_batch_when_closed_in_callback() {
 
     do_receive_cb(
         &peers,
-        &listener_topic,
+        &listener_topic, &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
         None,
@@ -1973,8 +2096,7 @@ fn poisoned_peers_and_slot_state_recover_delivery() {
     flush_received_messages(&slot, &mut batch, &cvar);
     assert!(has_pending_messages(&peers));
 
-    let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
-        Arc::new(Mutex::new(HashMap::from([(7, topic_cstring("rx_topic"))])));
+    let listener_topic = topic_table(HashMap::from([(7, topic_cstring("rx_topic"))]));
     let internal_key = Arc::new(AtomicI32::new(-1));
     let is_close = Arc::new(AtomicBool::new(false));
     let seen = Mutex::new(Vec::<String>::new());
@@ -1996,7 +2118,7 @@ fn poisoned_peers_and_slot_state_recover_delivery() {
     let mut decomp = Vec::new();
     do_receive_cb(
         &peers,
-        &listener_topic,
+        &listener_topic, &mut TopicCache::new(&listener_topic),
         &internal_key,
         &is_close,
         None,
@@ -2158,7 +2280,7 @@ fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
     let peers: Arc<Mutex<Vec<Arc<PeerSlot>>>> = Arc::new(Mutex::new(vec![slot.clone()]));
     let mut topic_map = HashMap::new();
     topic_map.insert(7, Arc::new(CString::new("listener_drop_zstd").unwrap()));
-    let listener_topic = Arc::new(Mutex::new(topic_map));
+    let listener_topic = topic_table(topic_map);
     let internal_key = Arc::new(AtomicI32::new(-1));
     let is_close = Arc::new(AtomicBool::new(false));
 
@@ -2200,7 +2322,7 @@ fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
     let mut decomp = Vec::new();
     do_receive_cb(
         &peers,
-        &listener_topic,
+        &listener_topic, &mut TopicCache::new(&listener_topic),
         &internal_key,
         &is_close,
         None,
@@ -2436,8 +2558,7 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
     ));
     let slot = test_peer_slot("peer_mid");
     let peers: PeerList = Arc::new(Mutex::new(vec![slot.clone()]));
-    let listener_topic: Arc<Mutex<HashMap<i32, Arc<CString>>>> =
-        Arc::new(Mutex::new(HashMap::from([(7, topic_cstring("rx_topic"))])));
+    let listener_topic = topic_table(HashMap::from([(7, topic_cstring("rx_topic"))]));
     let no_internal = Arc::new(AtomicI32::new(-1));
     let is_close = Arc::new(AtomicBool::new(false));
     let ctx = StopCtx {
@@ -2467,7 +2588,7 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
 
     do_receive_cb(
         &peers,
-        &listener_topic,
+        &listener_topic, &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
         Some(&db),
@@ -2510,7 +2631,7 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
 
     do_receive_cb(
         &peers,
-        &listener_topic,
+        &listener_topic, &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
         Some(&db),
@@ -2670,7 +2791,7 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
         db: db.clone(),
         receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
         internal_topic_key: Arc::new(AtomicI32::new(-1)),
-        listener_topic: Arc::new(Mutex::new(HashMap::new())),
+        listener_topic: Arc::new(TopicTable::default()),
         status_emitter: emitter.clone(),
     };
 
