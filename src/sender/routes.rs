@@ -205,19 +205,23 @@ impl Sender {
         self.addrs_for.contains_key(addr_to)
     }
 
-    /// True when enqueue needs the store (unknown addr and/or topic_key), or the peer has not
-    /// listed the topic in its hello-ack (so the route is verified again).
-    pub fn needs_store_for_send(&self, addr_to: &str, listener_topic: &str) -> bool {
-        if !self.addrs_for.contains_key(addr_to)
-            || !self.ctx.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(listener_topic)
-        {
-            return true;
+    /// The route of `(addr_to, listener_topic)` when enqueue needs no store: the address and
+    /// the topic key are known and the sender thread is up. `PreparedRoute::listed` tells
+    /// whether the peer listed the topic in its hello-ack: only then is the route verified,
+    /// and `None` (or an unlisted route) sends the caller the [`Self::ensure_send_route`] way.
+    pub fn prepare_route(&mut self, addr_to: &str, listener_topic: &str) -> Option<PreparedRoute> {
+        self.apply_rebound_addrs();
+        if !self.ctx.is_alive.load(Ordering::Acquire) {
+            return None;
         }
-        let verified = match self.addrs_for.get(addr_to).and_then(|ix| self.ctx.peers.wire_of(*ix)) {
-            Some(wire) => wire.lock().unwrap_or_else(|e| e.into_inner()).has_topic(listener_topic),
-            None => false,
-        };
-        !verified
+        let ix = *self.addrs_for.get(addr_to)?;
+        let listener_topic_key = *self.ctx.topic_keys.lock().get(listener_topic)?;
+        let listed = self
+            .ctx
+            .peers
+            .wire_of(ix)
+            .is_some_and(|wire| wire.lock().unwrap_or_else(|e| e.into_inner()).has_topic(listener_topic));
+        Some(PreparedRoute{ ix, listener_topic_key, listed })
     }
 
     /// Warm `addrs_for` / `topic_keys` (and kick connect for new addr) and make sure the peer
@@ -288,10 +292,10 @@ impl Sender {
                 self.ctx.is_new_addr.store(true, Ordering::Relaxed);
             }
         }
-        if !self.ctx.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).contains_key(listener_topic) {
+        if !self.ctx.topic_keys.lock().contains_key(listener_topic) {
             match db.get_topic_key(listener_topic) {
                 Ok(key) => {
-                    self.ctx.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).insert(listener_topic.to_owned(), key);
+                    self.ctx.topic_keys.get_or_insert(listener_topic, key);
                 }
                 Err(err) => {
                     print_error!(format!(
@@ -387,11 +391,7 @@ impl Sender {
                     // Messages restored from the store go under this route: its local topic key
                     // must resolve, or the writer cannot name the topic for the peer's table.
                     if let Ok(key) = db.get_topic_key(&t.1) {
-                        self.ctx.topic_keys
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .entry(t.1.clone())
-                            .or_insert(key);
+                        self.ctx.topic_keys.get_or_insert(&t.1, key);
                     }
                     if let Some(&ix) = self.addrs_for.get(&t.0) {
                         self.note_route(ix, &t.0, &t.1);

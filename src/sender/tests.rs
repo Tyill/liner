@@ -1383,7 +1383,9 @@ fn check_writable_messages_does_not_panic_on_empty_message_vec() {
     };
     let streams: WriteStreamList = vec![Arc::new(Mutex::new(ws))];
 
-    assert!(writable_streams(&streams, &messages).is_empty());
+    let mut ready = Vec::new();
+    writable_streams(&streams, &messages, &mut ready);
+    assert!(ready.is_empty());
 }
 
 #[test]
@@ -1397,12 +1399,19 @@ fn check_writable_messages_skips_closing_stream() {
     let stream = Arc::new(Mutex::new(ws));
     let streams: WriteStreamList = vec![stream.clone()];
 
-    assert!(writable_streams(&streams, &messages).is_empty());
+    let mut ready = Vec::new();
+    writable_streams(&streams, &messages, &mut ready);
+    assert!(ready.is_empty());
 
     stream.lock().unwrap().has_close_request = false;
     // A new stream starts closed; the slot here is an open one without a frame in flight.
     stream.lock().unwrap().is_closed = false;
-    assert!(!writable_streams(&streams, &messages).is_empty());
+    writable_streams(&streams, &messages, &mut ready);
+    assert_eq!(ready, vec![0]);
+    // The same vector is good for the next turn: nothing of the previous one stays in it.
+    stream.lock().unwrap().has_close_request = true;
+    writable_streams(&streams, &messages, &mut ready);
+    assert!(ready.is_empty());
 }
 
 #[cfg(feature = "sqlite")]

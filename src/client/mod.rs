@@ -95,6 +95,8 @@ struct ClientState {
     /// listeners of the topic stayed ([`apply_failed_routes`]). `send_all` still queues their
     /// copy: a failed connect does not unsubscribe the peer.
     lost_routes: HashMap<String, Vec<String>>,
+    /// Routes resolved by the previous `send_all` on its warm path; reused, never read across calls.
+    route_scratch: Vec<crate::sender::PreparedRoute>,
     /// Peers known by address only (isolated stores), greeted with a hello at `run()`.
     bootstrap_addrs: Vec<String>,
     /// Topics this client has sent to, subscribed to, or explicitly refreshed (status filter).
@@ -265,6 +267,7 @@ fn client_fields(
                 worker_threads: Vec::new(),
                 address_topic: HashMap::new(),
                 lost_routes: HashMap::new(),
+                route_scratch: Vec::new(),
                 bootstrap_addrs: Vec::new(),
                 related_topics: HashSet::new(),
                 subscriptions: HashMap::new(),

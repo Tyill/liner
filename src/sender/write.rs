@@ -21,6 +21,7 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
         // this loop, and the step costs a read on every open connection.
         let mut ping_turn_at = Instant::now();
         let mut writable_ready: Vec<usize> = Vec::new();
+        let mut writable_work: Vec<usize> = Vec::new();
         while !ctx.is_close.load(Ordering::Acquire) {
             let now = Instant::now();
             let mut timeout = MAINTENANCE;
@@ -78,7 +79,9 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
             if test_take_panic_wdelay() {
                 panic!("injected wdelay panic");
             }
-            for ix in writable_streams(&streams, &ctx.messages) {
+            writable_streams(&streams, &ctx.messages, &mut writable_work);
+            for n in 0..writable_work.len() {
+                let ix = writable_work[n];
                 if let Some(stream) = streams.get(ix) {
                     // A socket waiting on `Interest::WRITABLE` (`is_active`) only retries when
                     // the kernel reported it writable, avoiding EAGAIN spin on unrelated wakes.
@@ -141,9 +144,10 @@ impl Io<'_> {
 }
 
 /// Slots the next write step is for: a frame is waiting for room, or messages arrived for an
-/// open connection. Indices only: the messages lock is not held across a write.
-pub(super) fn writable_streams(streams: &WriteStreamList, messages: &Arc<Mutex<MessList>>) -> Vec<usize> {
-    let mut out = Vec::new();
+/// open connection. Indices only: the messages lock is not held across a write. They go to
+/// `out`, cleared first: the thread hands the same vector in every turn.
+pub(super) fn writable_streams(streams: &WriteStreamList, messages: &Arc<Mutex<MessList>>, out: &mut Vec<usize>) {
+    out.clear();
     let mess_lock = messages.lock().unwrap_or_else(|e| e.into_inner());
     for (ix, mess) in mess_lock.iter().enumerate() {
         let Some(stream) = streams.get(ix) else {
@@ -163,7 +167,6 @@ pub(super) fn writable_streams(streams: &WriteStreamList, messages: &Arc<Mutex<M
             out.push(ix);
         }
     }
-    out
 }
 
 /// A data socket is readable: pongs, or the peer is gone. A frame half-written by then is void
@@ -308,9 +311,7 @@ pub(super) fn update_last_mess_number(streams: &mut WriteStreamList, ctx: &Write
                             continue;
                         }
                     };
-                    for m in mess_for_free {
-                        m.free(&mempool);
-                    }
+                    Message::free_all(&mut mess_for_free, &mempool);
                 }
             },
             Err(err)=>{
@@ -1019,7 +1020,8 @@ pub(super) fn write_step(stream: &Arc<Mutex<WriteStream>>,
     let ix = s.ix;
     let wire = s.wire.clone();
     let mut last_send_mess_number = s.last_send_mess_number;
-    let (topic_label, address) = (route_label(&s.topic), s.address.clone());
+    // The route's name: only an error path speaks it out.
+    let topic = s.topic.clone();
     let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix) {
         Some(mp) => mp.clone(),
         None => {
@@ -1053,7 +1055,7 @@ pub(super) fn write_step(stream: &Arc<Mutex<WriteStream>>,
                 Ok(false) => break 'step,
                 Err(err) => {
                     if had_messages && status_emitter.is_enabled() {
-                        emit_flush_failed(status_emitter, &address, &err);
+                        emit_flush_failed(status_emitter, &s.address, &err);
                     }
                     guard.write_buf.drain_messages_into(&mut guard.buff);
                     is_shutdown = true;
@@ -1087,17 +1089,18 @@ pub(super) fn write_step(stream: &Arc<Mutex<WriteStream>>,
                 break;
             }
             // Taken after the batch: at least the hello-ack every message of the batch
-            // was admitted by (`ensure_send_route`).
-            let peer_wire = match wire.as_ref(){
-                Some(wire) => Some(wire.lock().unwrap_or_else(|e| e.into_inner()).clone()),
-                None => None,
-            };
+            // was admitted by (`ensure_send_route`). The key map is a snapshot: one lock
+            // and no more per message than a lookup in it.
+            let peer_keys = wire.as_ref().map(|wire| {
+                let w = wire.lock().unwrap_or_else(|e| e.into_inner());
+                (w.connection_key, w.topic_map())
+            });
             guard.in_flight = batch.into_iter();
             for mess in guard.in_flight.by_ref() {
                 let num_mess = mess.number_mess;
-                let topic_key = match peer_wire.as_ref(){
-                    Some(wire) => match wire.topic_key(mess.listener_topic_key){
-                        Some(key) => Some((wire.connection_key, key)),
+                let topic_key = match peer_keys.as_ref(){
+                    Some((connection_key, map)) => match map.get(&mess.listener_topic_key).copied(){
+                        Some(key) => Some((*connection_key, key)),
                         // The peer did not list this topic in any hello-ack: the message
                         // is dropped here, never sent under a key of our own numbering.
                         None => {
@@ -1105,17 +1108,19 @@ pub(super) fn write_step(stream: &Arc<Mutex<WriteStream>>,
                             // The status names the topic of the message: one stream
                             // carries every topic of the peer, the route's label is only
                             // the first of them.
-                            let topic = wire
-                                .topic_name(mess.listener_topic_key)
-                                .unwrap_or_else(|| topic_label.clone());
+                            let topic_name = wire
+                                .as_ref()
+                                .and_then(|w| w.lock().ok())
+                                .and_then(|w| w.topic_name(mess.listener_topic_key))
+                                .unwrap_or_else(|| route_label(&topic));
                             print_error!(&format!(
                                 "message #{} to {} dropped: topic {} is not in the peer's hello-ack",
-                                num_mess, address, topic
+                                num_mess, s.address, topic_name
                             ));
                             status_emitter.emit_msg(
                                 LNR_SENDER_SEND_ERROR,
-                                &topic,
-                                &address,
+                                &topic_name,
+                                &s.address,
                                 StatusMsg::TopicNotListedByPeer,
                                 &[&num_mess.to_string()],
                             );
@@ -1144,10 +1149,10 @@ pub(super) fn write_step(stream: &Arc<Mutex<WriteStream>>,
                         }
                         status_emitter.emit_msg(
                             LNR_SENDER_SEND_ERROR,
-                            &topic_label,
+                            &route_label(&topic),
                             "",
                             StatusMsg::WriteFailed,
-                            &[&address],
+                            &[&s.address],
                         );
                         break 'step;
                     }
@@ -1161,7 +1166,7 @@ pub(super) fn write_step(stream: &Arc<Mutex<WriteStream>>,
                             Ok(false) => break 'step,
                             Err(err) => {
                                 if status_emitter.is_enabled() {
-                                    emit_flush_failed(status_emitter, &address, &err);
+                                    emit_flush_failed(status_emitter, &s.address, &err);
                                 }
                                 guard.write_buf.drain_messages_into(&mut guard.buff);
                                 is_shutdown = true;
@@ -1182,7 +1187,7 @@ pub(super) fn write_step(stream: &Arc<Mutex<WriteStream>>,
                 Ok(false) => break 'step,
                 Err(err) => {
                     if status_emitter.is_enabled() {
-                        emit_flush_failed(status_emitter, &address, &err);
+                        emit_flush_failed(status_emitter, &s.address, &err);
                     }
                     guard.write_buf.drain_messages_into(&mut guard.buff);
                     is_shutdown = true;
@@ -1226,9 +1231,7 @@ pub(super) fn write_step(stream: &Arc<Mutex<WriteStream>>,
         s.has_close_request = true;
     }
     drop(s);
-    for mess in mess_for_free{
-        mess.free(&mempool);
-    }
+    Message::free_all(&mut mess_for_free, &mempool);
 }
 
 fn emit_flush_failed(status_emitter: &StatusEmitter, address: &str, err: &std::io::Error) {

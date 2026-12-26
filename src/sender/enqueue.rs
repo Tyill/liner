@@ -10,15 +10,42 @@ impl Sender {
         data: &[u8],
         at_least_once_delivery: bool,
     ) -> EnqueueResult {
-        self.apply_rebound_addrs();
-        if !self.ctx.is_alive.load(Ordering::Acquire) {
-            print_error!("send_to: sender thread is not alive");
-            return EnqueueResult::Fail;
-        }
-        let Some(&ix) = self.addrs_for.get(addr_to) else {
-            print_error!(&format!("send_to: address not prepared: {}", addr_to));
+        let compressed = Message::compress_if_worth(data);
+        self.send_to_compressed(addr_to, listener_topic, data, compressed.as_deref(), at_least_once_delivery)
+    }
+
+    /// [`Self::send_to`] with the payload compressed by the caller ([`Message::compress_if_worth`]),
+    /// so that no lock is held across the compression.
+    pub fn send_to_compressed(
+        &mut self,
+        addr_to: &str,
+        listener_topic: &str,
+        data: &[u8],
+        compressed: Option<&[u8]>,
+        at_least_once_delivery: bool,
+    ) -> EnqueueResult {
+        let Some(route) = self.prepare_route(addr_to, listener_topic) else {
+            if self.ctx.is_alive.load(Ordering::Acquire) {
+                print_error!(&format!("send_to: route not prepared: {} {}", addr_to, listener_topic));
+            } else {
+                print_error!("send_to: sender thread is not alive");
+            }
             return EnqueueResult::Fail;
         };
+        self.send_prepared(addr_to, route, data, compressed, at_least_once_delivery)
+    }
+
+    /// Enqueue through a route of [`Self::prepare_route`], taken on this `Sender` since its
+    /// last change: no lookup on the way.
+    pub fn send_prepared(
+        &mut self,
+        addr_to: &str,
+        route: PreparedRoute,
+        data: &[u8],
+        compressed: Option<&[u8]>,
+        at_least_once_delivery: bool,
+    ) -> EnqueueResult {
+        let PreparedRoute{ ix, listener_topic_key, listed: _ } = route;
         let connection_key = match self.connection_key.get(ix) {
             Some(v) => *v,
             None => {
@@ -28,13 +55,6 @@ impl Sender {
                 ));
                 return EnqueueResult::Fail;
             }
-        };
-        let Some(&listener_topic_key) = self.ctx.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).get(listener_topic) else {
-            print_error!(&format!(
-                "send_to: topic_key not prepared: {}",
-                listener_topic
-            ));
-            return EnqueueResult::Fail;
         };
         let number_mess = match self.last_mess_number.get(ix) {
             Some(slot) => {
@@ -62,12 +82,13 @@ impl Sender {
                 return EnqueueResult::Fail;
             }
         };
-        let Some(mess) = Message::new(
+        let Some(mess) = Message::new_prepared(
             mempool,
             connection_key,
             listener_topic_key,
             number_mess,
             data,
+            compressed,
             at_least_once_delivery,
         ) else {
             return EnqueueResult::Fail;

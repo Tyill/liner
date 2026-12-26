@@ -876,6 +876,19 @@ fn isolated_sqlite_listener_restart_without_subscription_refuses_the_topic() {
     });
     assert!(served, "the topic kept by the listener is served again");
 
+    // `send_all` too: the listener is still in the cache of the topic, but its new hello-ack
+    // does not list the topic. A warm path that went by the address alone would queue the
+    // copy as taken and answer `true`.
+    let refused_all = (0..400).any(|_| {
+        if !sender.send_all(t_b, b"b3", false) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+        false
+    });
+    assert!(refused_all, "send_all must refuse the topic the listener no longer lists");
+    assert_eq!(sender.last_error(), ErrorCode::NoAddr);
+
     // A send that raced the reconnect may be accepted and then dropped by the writer; the
     // route is refused for good once the new hello-ack is in.
     let refused = (0..400).any(|_| {
@@ -889,7 +902,11 @@ fn isolated_sqlite_listener_restart_without_subscription_refuses_the_topic() {
     assert_eq!(sender.last_error(), ErrorCode::NoAddr);
     std::thread::sleep(Duration::from_millis(300));
     let got = delivered();
-    assert!(!got.iter().any(|m| m == "b2"), "nothing may reach the peer under another topic: {:?}", got);
+    assert!(
+        !got.iter().any(|m| m == "b2" || m == "b3"),
+        "nothing may reach the peer under another topic: {:?}",
+        got
+    );
 
     drop(sender);
     drop(listener);
@@ -902,7 +919,8 @@ fn isolated_sqlite_listener_restart_without_subscription_refuses_the_topic() {
 /// A listener of a topic shared with another one goes away. The reconnect that follows the
 /// closed connection is refused, and the listener leaves the topic cache. `send_all` still
 /// queues a copy for it under its own `connection_key`, and the listener gets it soon after
-/// it is back: the attempts follow the growing pause, not the 10 s round.
+/// it is back: the attempts follow the growing pause, not the 10 s round. Once its address is
+/// in the cache of the topic again, nothing is lost and `send_all` is off the slow path.
 #[cfg(feature = "sqlite")]
 #[test]
 fn isolated_sqlite_send_all_keeps_the_listener_whose_reconnect_was_refused() {
@@ -967,6 +985,18 @@ fn isolated_sqlite_send_all_keeps_the_listener_whose_reconnect_was_refused() {
     std::thread::sleep(Duration::from_millis(400));
     assert!(sender.send_all(t, b"second", true));
 
+    // A send is what moves the address that failed to connect from the cache to the lost
+    // routes of the topic (the second listener stays in the cache).
+    let lost = |client: &Client| client.inner.state.lock().unwrap().lost_routes.get(t).cloned();
+    assert!(
+        wait_for_cond(Duration::from_secs(5), || {
+            let _ = sender.send_all(t, b"probe", true);
+            lost(&sender).is_some_and(|lost| lost.as_slice() == [addr_l1.as_str()])
+        }),
+        "the listener that is down is a lost route of the topic: {:?}",
+        lost(&sender)
+    );
+
     let l1 = start_l1();
     let restarted = std::time::Instant::now();
     assert!(
@@ -985,6 +1015,35 @@ fn isolated_sqlite_send_all_keeps_the_listener_whose_reconnect_was_refused() {
     assert!(wait_for_cond(Duration::from_secs(5), || {
         let got = got2();
         got.iter().any(|m| m == "first") && got.iter().any(|m| m == "second")
+    }));
+
+    // Back in the cache of the topic: nothing is lost any more, and the next `send_all`
+    // does not leave the topic on the slow path for good.
+    let in_cache = |client: &Client| {
+        client
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .address_topic
+            .get(t)
+            .is_some_and(|addrs| addrs.contains(&addr_l1))
+    };
+    assert!(
+        wait_for_cond(Duration::from_secs(5), || {
+            let _ = sender.refresh_address_topic(t);
+            in_cache(&sender)
+        }),
+        "the listener that is back is in the cache of the topic"
+    );
+    assert!(sender.send_all(t, b"third", true));
+    assert!(
+        lost(&sender).is_none(),
+        "a topic without lost routes leaves `lost_routes`: {:?}",
+        lost(&sender)
+    );
+    assert!(wait_for_cond(Duration::from_secs(5), || {
+        got1().iter().any(|m| m == "third") && got2().iter().any(|m| m == "third")
     }));
 
     drop(sender);

@@ -68,6 +68,23 @@ impl Message{
     /// should be committed by the caller in that case).
     pub fn new(mempool: Arc<Mutex<Mempool>>, connection_key: i32, listener_topic_key: i32,
                number_mess: u64, data: &[u8], at_least_once_delivery: bool) -> Option<Message> {
+        Self::new_prepared(mempool, connection_key, listener_topic_key, number_mess, data,
+                           Self::compress_if_worth(data).as_deref(), at_least_once_delivery)
+    }
+
+    /// `data` compressed when that pays ([`settings::compress_threshold`]), `None` to send it
+    /// raw. Costs no lock: callers on a hot path run it before they take one.
+    pub(crate) fn compress_if_worth(data: &[u8]) -> Option<Vec<u8>> {
+        if data.len() <= settings::compress_threshold(){
+            return None;
+        }
+        compress(data).filter(|compressed| compressed.len() < data.len())
+    }
+
+    /// [`Self::new`] with the payload already compressed by [`Self::compress_if_worth`].
+    pub fn new_prepared(mempool: Arc<Mutex<Mempool>>, connection_key: i32, listener_topic_key: i32,
+               number_mess: u64, data: &[u8], cdata: Option<&[u8]>,
+               at_least_once_delivery: bool) -> Option<Message> {
         let mut flags = 0;
         if at_least_once_delivery{
             flags |= AT_LEAST_ONCE_DELIVERY;
@@ -76,16 +93,8 @@ impl Message{
         let connection_key_len = std::mem::size_of::<i32>();
         let listener_topic_key_len = std::mem::size_of::<i32>();
         let flags_len = std::mem::size_of::<u8>();
-        let mut cdata: Option<Vec<u8>> = None;
-        if data.len() > settings::compress_threshold(){
-            if let Some(compressed) = compress(data) {
-                if compressed.len() < data.len() {
-                    cdata = Some(compressed);
-                }
-            }
-        }
         let mut data_len = data.len() + std::mem::size_of::<u32>();
-        if let Some(cdata) = &cdata{
+        if let Some(cdata) = cdata{
             data_len = cdata.len() + std::mem::size_of::<u32>();
             flags |= COMPRESS;
         }
@@ -111,7 +120,7 @@ impl Message{
         mp.write_num(flags_pos, flags);
         match cdata{
             Some(cdata)=>{
-                mp.write_array(data_pos, &cdata);
+                mp.write_array(data_pos, cdata);
             },
             None=>{
                 mp.write_array(data_pos, data);
@@ -134,18 +143,41 @@ impl Message{
     }
 
     fn free_inner(&self) {
+        // Before the lock: a freed message is often dropped while its `free` still holds
+        // the pool (the batch of [`Self::free_all`]).
+        if self.freed.get() || self.mem_alloc_length == 0 {
+            self.freed.set(true);
+            return;
+        }
+        // If the lock is poisoned, `freed` stays `false`: Drop/retry can try again.
+        if let Ok(mut mp) = self.mempool.lock() {
+            self.free_locked(&mut mp);
+        }
+    }
+
+    /// `self` is over once this returns: its allocation is back in `mp` or it never had one.
+    fn free_locked(&self, mp: &mut Mempool) {
         if self.freed.get() {
             return;
         }
-        if self.mem_alloc_length == 0 {
-            self.freed.set(true);
+        if self.mem_alloc_length != 0 {
+            mp.free(self.mem_alloc_pos, self.mem_alloc_length);
+        }
+        self.freed.set(true);
+    }
+
+    /// [`Self::free`] for a batch, under one take of `mempool`. The batch is empty afterwards;
+    /// a message of another pool is left to its own drop.
+    pub fn free_all(msgs: &mut Vec<Message>, mempool: &Arc<Mutex<Mempool>>) {
+        if msgs.is_empty() {
             return;
         }
-        if let Ok(mut mp) = self.mempool.lock() {
-            mp.free(self.mem_alloc_pos, self.mem_alloc_length);
-            self.freed.set(true);
+        if let Ok(mut mp) = mempool.lock() {
+            for mess in msgs.iter().filter(|m| Arc::ptr_eq(&m.mempool, mempool)) {
+                mess.free_locked(&mut mp);
+            }
         }
-        // If the lock is poisoned, leave `freed == false` so Drop/retry can try again.
+        msgs.clear();
     }
     
     /// Build a message from a complete bytestream payload already in `mempool`.
@@ -274,10 +306,11 @@ impl Message{
         out.reserve(total);
         out.extend_from_slice(&(self.mem_alloc_length as u32).to_be_bytes());
         let body_start = start + prefix_len;
-        out.resize(start + total, 0);
-        let body = &mut out[body_start..];
-        mp.read_data(self.mem_alloc_pos, body);
+        // The body is not zeroed first: the vector grows over the bytes as the mempool
+        // hands them over.
+        mp.read_data_into(self.mem_alloc_pos, self.mem_alloc_length, out);
         drop(mp);
+        let body = &mut out[body_start..];
         if let Some((connection_key, listener_topic_key)) = keys {
             let key_len = std::mem::size_of::<i32>();
             body[CONNECTION_KEY_POS..CONNECTION_KEY_POS + key_len]
@@ -580,6 +613,39 @@ mod tests {
         let msg = Message::new(mempool.clone(), 1, 1, 1, b"abc", false).unwrap();
         msg.free(&mempool);
         // Drop must not double-free.
+    }
+
+    /// A batch is freed under one take of the pool; an empty batch and the drop of a freed
+    /// batch take none, so they do not wait for a caller holding the pool.
+    #[test]
+    fn free_all_frees_the_batch_and_freed_messages_do_not_take_the_pool() {
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let freed = || mempool.lock().unwrap().debug_free_count();
+        let before = freed();
+        let mut msgs: Vec<Message> = (0..4)
+            .map(|n| Message::new(mempool.clone(), 1, 1, n, b"abc", false).unwrap())
+            .collect();
+        let one: Vec<Message> = vec![Message::new(mempool.clone(), 1, 1, 4, b"abc", false).unwrap()];
+        msgs[0].free(&mempool);
+        Message::free_all(&mut msgs, &mempool);
+        one[0].free(&mempool);
+        assert!(msgs.is_empty());
+        assert_eq!(freed(), before + 5, "every message once: the batch is freed, a freed one not twice");
+
+        let pool = mempool.clone();
+        let (done, done_rx) = std::sync::mpsc::channel::<()>();
+        let taken = mempool.lock().unwrap();
+        std::thread::spawn(move || {
+            drop(one);
+            let mut empty: Vec<Message> = Vec::new();
+            Message::free_all(&mut empty, &pool);
+            done.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
+            "free_all of an empty batch waited for the pool"
+        );
+        drop(taken);
     }
 
     #[test]

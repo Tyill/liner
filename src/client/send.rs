@@ -1,7 +1,23 @@
 use super::*;
 
+/// `data` compressed for the peers, or `None` when the call is refused anyway (the cheap
+/// checks of `send_to` / `send_all` under the state lock repeat this): the codec does not
+/// run for a payload that is thrown away.
+fn compress_for_send(topic: &str, source_topic: &str, data: &[u8]) -> Option<Vec<u8>> {
+    if topic.is_empty()
+        || topic == source_topic
+        || data.is_empty()
+        || message::payload_exceeds_max_message_size(data.len())
+    {
+        return None;
+    }
+    message::Message::compress_if_worth(data)
+}
+
 impl ClientRepr {
     pub fn send_to(&self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
+        // Compressed before any lock: the state lock is not held across the codec.
+        let compressed = compress_for_send(topic, &self.source_topic, data);
         // Hold state lock for route + ensure + enqueue so concurrent FFI calls stay serialized
         // (see docs/using-the-api.md). Store is still only locked briefly in ensure_send_route.
         let mut guard = self.lock_state();
@@ -85,8 +101,8 @@ impl ClientRepr {
         let addr = state.address_topic.get(topic).unwrap()[index].as_str();
         let sender = state.sender.as_mut().unwrap();
         macro_rules! dispatch_prepared {
-            ($addr:expr) => {
-                match state.sender.as_mut().unwrap().send_to($addr, topic, data, at_least_once_delivery) {
+            ($addr:expr, $send:expr) => {
+                match $send {
                     EnqueueResult::Ok => {
                         client_ok!(state);
                         true
@@ -113,8 +129,10 @@ impl ClientRepr {
                 }
             };
         }
-        if !sender.needs_store_for_send(addr, topic) {
-            return dispatch_prepared!(addr);
+        if let Some(route) = sender.prepare_route(addr, topic).filter(|route| route.listed) {
+            let sender = state.sender.as_mut().unwrap();
+            return dispatch_prepared!(addr,
+                sender.send_prepared(addr, route, data, compressed.as_deref(), at_least_once_delivery));
         }
         // Slow path: the route is not warmed, or the peer has not listed the topic in its
         // hello-ack. Addresses are taken until one serves the topic; one that refused the topic
@@ -134,7 +152,7 @@ impl ClientRepr {
             };
             tried.insert(addr.clone());
             let sender = state.sender.as_mut().unwrap();
-            let check = if sender.needs_store_for_send(&addr, topic) {
+            let check = if sender.prepare_route(&addr, topic).is_none_or(|route| !route.listed) {
                 ensure_peer_route(sender, &self.db, &mut state.address_topic, topic, &addr)
             } else {
                 crate::sender::RouteCheck::Ready
@@ -191,10 +209,13 @@ impl ClientRepr {
             };
         };
         let addr = addr.as_str();
-        dispatch_prepared!(addr)
+        let sender = state.sender.as_mut().unwrap();
+        dispatch_prepared!(addr, sender.send_to_compressed(addr, topic, data, compressed.as_deref(), at_least_once_delivery))
     }
 
     pub fn send_all(&self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
+        // Compressed once, before any lock: every peer gets the same bytes.
+        let compressed = compress_for_send(topic, &self.source_topic, data);
         let mut guard = self.lock_state();
         let state = &mut *guard;
         if topic.is_empty() {
@@ -231,11 +252,7 @@ impl ClientRepr {
         );
         apply_failed_routes(&mut state.address_topic, &mut state.lost_routes, state.sender.as_mut());
         // Populate cache without retaining a borrow across the sender loop.
-        if !state
-            .address_topic
-            .get(topic)
-            .is_some_and(|a| !a.is_empty())
-        {
+        if state.address_topic.get(topic).is_none_or(|a| a.is_empty()) {
             match resolve_send_addresses(
                 topic,
                 at_least_once_delivery,
@@ -262,8 +279,35 @@ impl ClientRepr {
             );
         }
         mark_related_topic(&mut state.related_topics, topic);
+        let ClientState { address_topic, sender, lost_routes, route_scratch, .. } = state;
+        // Warm path: no lost route (an empty list is none) and every address is a route
+        // ready for enqueue. The list is read in place: nothing is cloned and the store is
+        // not asked.
+        let mut warm = lost_routes.get(topic).is_none_or(|lost| lost.is_empty());
+        if warm {
+            route_scratch.clear();
+            let sender = sender.as_mut().unwrap();
+            warm = match address_topic.get(topic) {
+                Some(addrs) if !addrs.is_empty() => addrs.iter().all(|addr| {
+                    sender.prepare_route(addr, topic).is_some_and(|route| { route_scratch.push(route); route.listed })
+                }),
+                _ => false,
+            };
+        }
+        if warm {
+            let mut outcome = SendOutcome::default();
+            let sender = sender.as_mut().unwrap();
+            let addrs = address_topic.get(topic).map(|a| a.as_slice()).unwrap_or(&[]);
+            for (addr, route) in addrs.iter().zip(route_scratch.iter()) {
+                outcome.record(addr, sender.send_prepared(addr, *route, data, compressed.as_deref(), at_least_once_delivery));
+            }
+            let res = send_all_result(state, topic, &outcome);
+            drop(guard);
+            self.report_send_all(topic, &outcome);
+            return res;
+        }
         // Own list: addresses that refuse the topic or left the catalog are dropped from the cache.
-        let mut addrs: Vec<String> = state.address_topic.get(topic).map(|a| a.as_slice()).unwrap_or(&[]).to_vec();
+        let mut addrs: Vec<String> = address_topic.get(topic).map(|a| a.as_slice()).unwrap_or(&[]).to_vec();
         // Listeners dropped from the cache by a failed connect are listeners of the topic still:
         // their copy goes to the sender slot under its own `connection_key` and waits there for
         // the reconnect (the peer's next hello-ack decides whether it takes the topic). Only a
@@ -271,7 +315,7 @@ impl ClientRepr {
         let mut lost_kept: Vec<String> = Vec::new();
         {
             let sender = state.sender.as_mut().unwrap();
-            if let Some(lost) = state.lost_routes.get_mut(topic) {
+            if let Some(lost) = lost_routes.get_mut(topic) {
                 let mut kept = Vec::new();
                 for addr in lost.drain(..) {
                     if !addrs.contains(&addr) {
@@ -284,6 +328,10 @@ impl ClientRepr {
                 }
                 *lost = kept;
             }
+            // Nothing lost any more: the topic is not kept on the slow path.
+            if lost_routes.get(topic).is_some_and(|lost| lost.is_empty()) {
+                lost_routes.remove(topic);
+            }
         }
         let mut route_cache_changed = false;
         // `None`: warm route, no check needed.
@@ -292,7 +340,9 @@ impl ClientRepr {
             addrs
                 .iter()
                 .map(|addr| {
-                    if lost_kept.contains(addr) || !sender.needs_store_for_send(addr, topic) {
+                    if lost_kept.contains(addr)
+                        || sender.prepare_route(addr, topic).is_some_and(|route| route.listed)
+                    {
                         return None;
                     }
                     let check = ensure_peer_route(sender, &self.db, &mut state.address_topic, topic, addr);
@@ -312,75 +362,34 @@ impl ClientRepr {
         if route_cache_changed {
             state.last_send_index.remove(topic);
         }
-        let mut ok = true;
-        let mut saw_busy = false;
-        let mut busy_addrs: Vec<String> = Vec::new();
-        let mut saw_too_large = false;
-        let mut enqueued = 0usize;
-        let mut unreachable = 0usize;
-        let mut unreachable_addrs: Vec<String> = Vec::new();
+        let mut outcome = SendOutcome::default();
         for (i, addr) in addrs.iter().enumerate() {
             match checks[i] {
                 None | Some(crate::sender::RouteCheck::Ready) => {}
                 // The peer does not accept the topic (any more): not a delivery to it.
                 Some(crate::sender::RouteCheck::Refused | crate::sender::RouteCheck::UnknownAddr) => continue,
                 Some(crate::sender::RouteCheck::Unreachable) => {
-                    unreachable += 1;
-                    unreachable_addrs.push(addr.clone());
-                    ok = false;
+                    outcome.unreachable(addr);
                     continue;
                 }
                 Some(crate::sender::RouteCheck::Error) => {
-                    ok = false;
+                    outcome.ok = false;
                     continue;
                 }
             }
-            enqueued += 1;
-            match state.sender.as_mut().unwrap().send_to(addr, topic, data, at_least_once_delivery) {
-                EnqueueResult::Ok => {}
-                EnqueueResult::Busy => {
-                    ok = false;
-                    saw_busy = true;
-                    busy_addrs.push(addr.clone());
-                }
-                EnqueueResult::TooLarge => {
-                    ok = false;
-                    saw_too_large = true;
-                }
-                EnqueueResult::Fail => {
-                    ok = false;
-                }
-            }
+            outcome.record(addr, state.sender.as_mut().unwrap().send_to_compressed(
+                addr, topic, data, compressed.as_deref(), at_least_once_delivery));
         }
-        let res = if ok && enqueued == 0 {
-            client_fail!(
-                state,
-                ErrorCode::NoAddr,
-                &format!("no peer accepts topic {}", topic),
-            )
-        } else if ok {
-            client_ok!(state);
-            true
-        } else if saw_busy {
-            client_fail!(state, ErrorCode::Busy, "send queue full")
-        } else if enqueued == 0 && unreachable > 0 {
-            client_fail!(
-                state,
-                ErrorCode::NoAddr,
-                &format!("no peer of topic {} answered a hello", topic),
-            )
-        } else if saw_too_large {
-            client_fail!(
-                state,
-                ErrorCode::InvalidArg,
-                "encoded payload exceeds max_message_size"
-            )
-        } else {
-            client_fail!(state, ErrorCode::Store, "send_all failed for one or more peers")
-        };
+        let res = send_all_result(state, topic, &outcome);
         drop(guard);
-        // A listener of the topic that got nothing is reported, like a full queue.
-        for addr in &unreachable_addrs {
+        self.report_send_all(topic, &outcome);
+        res
+    }
+
+    /// Status lines of `send_all` for the listeners that got nothing; like a full queue, a
+    /// listener of the topic that was not reached is reported.
+    fn report_send_all(&self, topic: &str, outcome: &SendOutcome) {
+        for addr in &outcome.unreachable_addrs {
             self.status_emitter.emit_msg(
                 crate::LNR_SENDER_ROUTE_LOST,
                 topic,
@@ -389,7 +398,7 @@ impl ClientRepr {
                 &["hello not answered", addr],
             );
         }
-        for addr in &busy_addrs {
+        for addr in &outcome.busy_addrs {
             self.status_emitter.emit_msg(
                 LNR_SENDER_BUSY,
                 topic,
@@ -398,9 +407,86 @@ impl ClientRepr {
                 &[],
             );
         }
-        res
     }
 
+}
+
+/// What `send_all` got from its peers; feeds its result and its status lines. Starts as
+/// "nothing went wrong": a Default of `ok == false` would fail every send.
+struct SendOutcome{
+    ok: bool,
+    saw_busy: bool,
+    busy_addrs: Vec<String>,
+    saw_too_large: bool,
+    enqueued: usize,
+    unreachable: usize,
+    unreachable_addrs: Vec<String>,
+}
+
+impl Default for SendOutcome{
+    fn default() -> Self {
+        SendOutcome{ ok: true, saw_busy: false, busy_addrs: Vec::new(), saw_too_large: false, enqueued: 0, unreachable: 0, unreachable_addrs: Vec::new() }
+    }
+}
+
+impl SendOutcome{
+    /// The message went to the queue of `addr` (or did not, see `res`).
+    fn record(&mut self, addr: &str, res: EnqueueResult) {
+        self.enqueued += 1;
+        match res {
+            EnqueueResult::Ok => {}
+            EnqueueResult::Busy => {
+                self.ok = false;
+                self.saw_busy = true;
+                self.busy_addrs.push(addr.to_owned());
+            }
+            EnqueueResult::TooLarge => {
+                self.ok = false;
+                self.saw_too_large = true;
+            }
+            EnqueueResult::Fail => {
+                self.ok = false;
+            }
+        }
+    }
+
+    /// The peer could not be asked whether it takes the topic: no copy goes to it.
+    fn unreachable(&mut self, addr: &str) {
+        self.unreachable += 1;
+        self.unreachable_addrs.push(addr.to_owned());
+        self.ok = false;
+    }
+}
+
+/// The result of `send_all` for what its peers answered.
+fn send_all_result(state: &ClientState, topic: &str, outcome: &SendOutcome) -> bool {
+    let SendOutcome { ok, saw_busy, saw_too_large, enqueued, unreachable, .. } = outcome;
+    if *ok && *enqueued == 0 {
+        client_fail!(
+            state,
+            ErrorCode::NoAddr,
+            &format!("no peer accepts topic {}", topic),
+        )
+    } else if *ok {
+        client_ok!(state);
+        true
+    } else if *saw_busy {
+        client_fail!(state, ErrorCode::Busy, "send queue full")
+    } else if *enqueued == 0 && *unreachable > 0 {
+        client_fail!(
+            state,
+            ErrorCode::NoAddr,
+            &format!("no peer of topic {} answered a hello", topic),
+        )
+    } else if *saw_too_large {
+        client_fail!(
+            state,
+            ErrorCode::InvalidArg,
+            "encoded payload exceeds max_message_size"
+        )
+    } else {
+        client_fail!(state, ErrorCode::Store, "send_all failed for one or more peers")
+    }
 }
 
 pub(super) fn refresh_address_topic_cache(

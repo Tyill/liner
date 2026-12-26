@@ -392,6 +392,25 @@ impl Mempool{
             clen += wlen;
         }
     }
+
+    /// Appends `len` bytes from `pos` to `out`, chunk by chunk as they are stored. The caller
+    /// holds the pool lock for the copy only, not for the work on the bytes.
+    pub fn read_data_into(&self, pos: usize, len: usize, out: &mut Vec<u8>){
+        out.reserve(len);
+        let mut cpos = pos;
+        let mut clen = 0;
+        while clen < len {
+            let lpos = cpos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
+            let offset = cpos % settings::MEMPOOL_CHUNK_SIZE_BYTE;
+
+            let arr = &self.buff[lpos]; // может не попасть в один
+            let wlen = (len - clen).min(settings::MEMPOOL_CHUNK_SIZE_BYTE - offset);
+            out.extend_from_slice(&arr[offset..offset + wlen]);
+
+            cpos += settings::MEMPOOL_CHUNK_SIZE_BYTE - offset;
+            clen += wlen;
+        }
+    }
 }
 
 pub trait ToBeBytes {
@@ -465,6 +484,22 @@ mod tests {
         let mut out = vec![0u8; data_len];
         mp.read_data(start, &mut out);
         assert_eq!(out, data);
+    }
+
+    #[test]
+    fn read_data_into_appends_after_what_is_there_and_across_chunk_boundary() {
+        let mut mp = Mempool::new();
+        let data_len = 2 * settings::MEMPOOL_CHUNK_SIZE_BYTE + 128;
+        let (pos, _) = mp.alloc(data_len + settings::MEMPOOL_CHUNK_SIZE_BYTE);
+
+        let start = pos + settings::MEMPOOL_CHUNK_SIZE_BYTE - 64;
+        let data: Vec<u8> = (0..data_len).map(|i| (i % 251) as u8).collect();
+        mp.write_data(start, &data);
+
+        let mut out = b"head".to_vec();
+        mp.read_data_into(start, data_len, &mut out);
+        assert_eq!(&out[..4], b"head");
+        assert_eq!(&out[4..], &data[..]);
     }
 
     #[test]
