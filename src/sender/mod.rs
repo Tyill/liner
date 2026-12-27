@@ -44,14 +44,13 @@ fn route_label(topic: &RouteTopic) -> String {
 /// A topic the peer did not list has no wire key ([`PeerWire::topic_map`] has no entry for
 /// its local key): such a message is never written, under a local key it would reach the peer
 /// as another topic.
-/// Cheap to clone (table and maps are shared), so the writer takes a snapshot per batch.
-#[derive(Clone)]
 struct PeerWire{
     connection_key: i32,
-    topics: Arc<HashMap<String, i32>>, // topic -> key in the listener's store
+    topics: HashMap<String, i32>, // topic -> key in the listener's store
     topic_keys: Arc<TopicKeys>, // topic -> key in the sender's store
-    /// sender's key -> listener's key, rebuilt when `topic_keys` grows
-    topic_map: Arc<Mutex<TopicMap>>,
+    /// sender's key -> listener's key, rebuilt when `topic_keys` grows. Kept behind the
+    /// wire's own lock: a batch reads a snapshot of it ([`PeerWire::topic_map`]).
+    topic_map: TopicMap,
 }
 
 /// Topic keys of the sender's store: topic -> key. The length is published without the lock,
@@ -75,19 +74,34 @@ impl TopicKeys{
 }
 
 /// The key map of [`PeerWire`] at one point in time: handed out per batch, read without a lock.
+#[derive(Clone)]
 struct TopicMap{
     /// Length of `topic_keys` the map was built for.
     built_for: usize,
-    map: Arc<HashMap<i32, i32>>,
+    /// `(sender's key, peer's key)`, ascending by the sender's key. By position, not in a
+    /// table indexed by the key: topic keys are ids of the store's counter (the same one as
+    /// connection keys in the sqlite store), so they spread as the store grows.
+    map: Arc<[(i32, i32)]>,
+}
+
+impl TopicMap{
+    /// The peer's key of the topic stored locally under `local_key`; `None` for a topic the
+    /// peer did not list.
+    fn get(&self, local_key: i32) -> Option<i32>{
+        self.map
+            .binary_search_by_key(&local_key, |(local, _)| *local)
+            .ok()
+            .map(|at| self.map[at].1)
+    }
 }
 
 impl PeerWire{
     fn new(ack: &HelloAck, topic_keys: Arc<TopicKeys>) -> PeerWire{
         PeerWire{
             connection_key: ack.key,
-            topics: Arc::new(ack.topics.iter().map(|(key, topic)| (topic.clone(), *key)).collect()),
+            topics: ack.topics.iter().map(|(key, topic)| (topic.clone(), *key)).collect(),
             topic_keys,
-            topic_map: Arc::new(Mutex::new(TopicMap{ built_for: 0, map: Arc::new(HashMap::new()) })),
+            topic_map: TopicMap{ built_for: 0, map: Arc::from(Vec::new()) },
         }
     }
 
@@ -98,24 +112,23 @@ impl PeerWire{
 
     /// The peer's key of the topic stored locally under `local_key`; `None` for a topic the
     /// peer did not list. Sender's key -> the peer's key, for the topics the peer listed.
-    /// Rebuilt when a topic was added to `topic_keys` since the previous take.
-    fn topic_map(&self) -> Arc<HashMap<i32, i32>>{
-        let mut topic_map = self.topic_map.lock().unwrap_or_else(|e| e.into_inner());
+    /// Rebuilt when a topic was added to `topic_keys` since the previous take. A snapshot:
+    /// the caller holds the wire only to take it, and reads it for the whole batch.
+    fn topic_map(&mut self) -> TopicMap{
         let keys_len = self.topic_keys.len.load(Ordering::Acquire);
-        if topic_map.built_for != keys_len{
+        if self.topic_map.built_for != keys_len{
             let local = self.topic_keys.lock();
-            topic_map.map = Arc::new(
-                local
-                    .iter()
-                    .filter_map(|(topic, key)| self.topics.get(topic).map(|peer| (*key, *peer)))
-                    .collect(),
-            );
+            let mut map: Vec<(i32, i32)> = local
+                .iter()
+                .filter_map(|(topic, key)| self.topics.get(topic).map(|peer| (*key, *peer)))
+                .collect();
+            map.sort_unstable();
+            self.topic_map.map = Arc::from(map);
             // The length under the lock: a topic added since `keys_len` was read is in the
             // map already, no rebuild for it next time.
-            topic_map.built_for = local.len();
-            drop(local);
+            self.topic_map.built_for = local.len();
         }
-        topic_map.map.clone()
+        self.topic_map.clone()
     }
 
     /// The local name of the topic stored under `local_key`; `None` for a key that is not a
@@ -230,6 +243,9 @@ struct WriteStream{
     /// `None` until the connection's hello-ack is read (see `Connects`). Shared with
     /// [`WriteCtx::peers`]: replaced in place when a later hello-ack lists more topics.
     wire: Option<Arc<Mutex<PeerWire>>>,
+    /// The pool of the slot's messages, kept from the first write step of a connection on:
+    /// [`WriteCtx::mempools`] only grows, so a step takes neither its lock nor a reference.
+    mempool: Option<Arc<Mutex<Mempool>>>,
     /// Failures in a row before this connection opened: a connection that does not outlive
     /// the longest pause ([`settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS`]) counts as the next of them.
     backoff: ReconnectBackoff,
@@ -262,6 +278,7 @@ impl WriteStream {
             last_write: Instant::now(),
             pong_wait_since: None,
             wire: None,
+            mempool: None,
             unacked: VecDeque::new(),
             unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
@@ -293,6 +310,9 @@ struct WriteBuffer {
     /// `(end_offset_in_buf, mess)` in write order; `None` for a ping frame.
     /// A frame is completely written once `sent >= end_offset`.
     frames: VecDeque<(usize, Option<Message>)>,
+    /// Frames of `frames` that carry a message: [`WriteBuffer::message_count`] and
+    /// [`WriteBuffer::has_messages`] without a walk over the frames.
+    messages: usize,
 }
 
 impl WriteBuffer {
@@ -305,11 +325,11 @@ impl WriteBuffer {
     }
 
     fn has_messages(&self) -> bool {
-        self.frames.iter().any(|(_, m)| m.is_some())
+        self.messages != 0
     }
 
     fn message_count(&self) -> usize {
-        self.frames.iter().filter(|(_, m)| m.is_some()).count()
+        self.messages
     }
 
     fn push_ping_tail(&mut self, wire: &[u8], sent: usize) {
@@ -317,6 +337,12 @@ impl WriteBuffer {
         self.sent = 0;
         self.buf.extend_from_slice(&wire[sent..]);
         self.frames.push_back((self.buf.len(), None));
+    }
+
+    /// A frame that ends at `end_offset_in_buf`; `None` for a ping.
+    fn push_frame(&mut self, end_offset_in_buf: usize, mess: Option<Message>) {
+        self.messages += usize::from(mess.is_some());
+        self.frames.push_back((end_offset_in_buf, mess));
     }
 
     fn collect_completed(
@@ -327,7 +353,10 @@ impl WriteBuffer {
         while self.frames.front().is_some_and(|(end, _)| *end <= self.sent) {
             if let Some((_, mess)) = self.frames.pop_front() {
                 match mess {
-                    Some(m) => completed.push_back(m),
+                    Some(m) => {
+                        self.messages -= 1;
+                        completed.push_back(m);
+                    }
                     None => {
                         pong_wait_since.get_or_insert_with(Instant::now);
                     }
@@ -339,7 +368,14 @@ impl WriteBuffer {
     fn reset_after_drain(&mut self) {
         self.buf.clear();
         self.sent = 0;
-        if self.buf.capacity() > settings::WRITE_BUFFER_CAPACITY * 4 {
+        self.messages = 0;
+    }
+
+    /// Gives back what a burst of big frames grew. Not after a drain: while frames keep coming
+    /// the buffer is kept, a shrink would be regrown (and copied into) by the next big frame.
+    /// An idle connection hands it back ([`write::ping_idle_streams`]).
+    fn shrink(&mut self) {
+        if self.buf.capacity() > settings::WRITE_BUFFER_CAPACITY {
             self.buf.shrink_to(settings::WRITE_BUFFER_CAPACITY);
         }
     }
@@ -437,7 +473,8 @@ struct Address{
 
 type MempoolList = Vec<Arc<Mutex<Mempool>>>;
 type MessList = Vec<Option<Vec<Message>>>; 
-type WriteStreamList = Vec<Arc<Mutex<WriteStream>>>;
+/// The sender thread's own: nothing outside it holds a stream, so the entries are not locked.
+type WriteStreamList = Vec<WriteStream>;
 
 /// What the API thread and the sender thread share, as `listener::ReadCtx` does for
 /// the listener: the queues, the connect queue and the flags between the two. The API thread
