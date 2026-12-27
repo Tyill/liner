@@ -13,7 +13,7 @@ const COMPRESS: u8 = 0x01;
 const AT_LEAST_ONCE_DELIVERY: u8 = 0x02;
 
 /// Wire header: u64 number + i32 connection_key + i32 topic_key + u8 flags.
-const HEADER_LEN: usize = 8 + 4 + 4 + 1;
+pub(crate) const HEADER_LEN: usize = 8 + 4 + 4 + 1;
 /// Offset of `connection_key` in the framed body.
 const CONNECTION_KEY_POS: usize = 8;
 
@@ -23,6 +23,56 @@ pub enum FrameDropReason {
     DecodeError,
     TooLarge,
     InvalidFrame,
+}
+
+/// The header of a framed message, read from its frame once: by the reader, under the take of
+/// the pool that wrote the frame's last bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub number_mess: u64,
+    pub connection_key: i32,
+    pub listener_topic_key: i32,
+    pub flags: u8,
+}
+
+impl FrameHeader {
+    /// The header of the frame at `mem_alloc_pos`, `mem_alloc_length` long. The caller leaves
+    /// room for it: the reader refuses a shorter frame before an allocation. `None` when the
+    /// payload overruns the frame (reported, the frame freed).
+    pub fn read(mp: &mut Mempool, mem_alloc_pos: usize, mem_alloc_length: usize) -> Option<Self> {
+        let number_mess_pos = mem_alloc_pos;
+        let number_mess_len = std::mem::size_of::<u64>();
+        let number_mess = mp.read_u64(number_mess_pos);
+
+        let connection_key_pos = number_mess_pos + number_mess_len;
+        let connection_key_len = std::mem::size_of::<u32>();
+        let connection_key = mp.read_u32(connection_key_pos) as i32;
+
+        let listener_topic_key_pos = connection_key_pos + connection_key_len;
+        let listener_topic_key = mp.read_u32(listener_topic_key_pos) as i32;
+
+        let flags_pos = listener_topic_key_pos + std::mem::size_of::<i32>();
+        let flags = mp.read_u8(flags_pos);
+
+        let data_pos = data_pos();
+        let payload_len = mp.read_u32(mem_alloc_pos + data_pos) as usize;
+        let need = data_pos + std::mem::size_of::<u32>() + payload_len;
+        if need > mem_alloc_length {
+            print_error!(&format!(
+                "message payload overruns alloc: need {}, have {}",
+                need, mem_alloc_length
+            ));
+            // Freed under the pool lock the header was read with.
+            mp.free(mem_alloc_pos, mem_alloc_length);
+            return None;
+        }
+        Some(FrameHeader {
+            number_mess,
+            connection_key,
+            listener_topic_key,
+            flags,
+        })
+    }
 }
 
 impl FrameDropReason {
@@ -205,52 +255,30 @@ impl Message{
             }
             return None;
         }
-        if let Ok(mut mp) = mempool.lock(){
-            let number_mess_pos = mem_alloc_pos; 
-            let number_mess_len = std::mem::size_of::<u64>();
-            let number_mess = mp.read_u64(number_mess_pos);
-            
-            let connection_key_pos = number_mess_pos + number_mess_len;
-            let connection_key_len = std::mem::size_of::<i32>();
+        let mut mp = mempool.lock().ok()?;
+        let header = FrameHeader::read(&mut mp, mem_alloc_pos, mem_alloc_length)?;
+        Some(Self::from_header(mempool, mem_alloc_pos, mem_alloc_length, header))
+    }
 
-            let connection_key = mp.read_u32(connection_key_pos) as i32;
-
-            let listener_topic_key_pos = connection_key_pos + connection_key_len;
-            let listener_topic_key_len = std::mem::size_of::<i32>();
-            let listener_topic_key = mp.read_u32(listener_topic_key_pos) as i32;
-
-            let flags_pos = listener_topic_key_pos + listener_topic_key_len;        
-            let flags = mp.read_u8(flags_pos);
-
-            let data_pos = data_pos();
-            let payload_len = mp.read_u32(mem_alloc_pos + data_pos) as usize;
-            let need = data_pos + std::mem::size_of::<u32>() + payload_len;
-            if need > mem_alloc_length {
-                print_error!(&format!(
-                    "message payload overruns alloc: need {}, have {}",
-                    need, mem_alloc_length
-                ));
-                // Freed under the pool lock the header was read with.
-                mp.free(mem_alloc_pos, mem_alloc_length);
-                return None;
-            }
-
-            return Some(Message{
-                number_mess,
-                connection_key,
-                listener_topic_key,
-                flags,
-                mem_alloc_pos,
-                mem_alloc_length,
-                mempool: mempool.clone(),
-                freed: Cell::new(false),
-            });
+    /// A message from a frame whose header was read together with the frame
+    /// ([`FrameHeader::read`], by the reader, under its own take of the pool): the pool is
+    /// not taken for it again.
+    pub fn from_header(
+        mempool: &Arc<Mutex<Mempool>>,
+        mem_alloc_pos: usize,
+        mem_alloc_length: usize,
+        header: FrameHeader,
+    ) -> Message {
+        Message{
+            number_mess: header.number_mess,
+            connection_key: header.connection_key,
+            listener_topic_key: header.listener_topic_key,
+            flags: header.flags,
+            mem_alloc_pos,
+            mem_alloc_length,
+            mempool: mempool.clone(),
+            freed: Cell::new(false),
         }
-        // Lock failed after alloc — free to avoid leak.
-        if let Ok(mut mp) = mempool.lock() {
-            mp.free(mem_alloc_pos, mem_alloc_length);
-        }
-        None
     }
 
     pub fn from_stream<T>(mempool: &Arc<Mutex<Mempool>>, stream: &mut T, is_shutdown: &mut bool) -> Option<Message>

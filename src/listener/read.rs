@@ -35,39 +35,33 @@ impl Slots {
                     return None;
                 }
         };
-        let entry = self.entries.entry(connection_key).or_insert_with(|| {
-            let slot = PeerSlot::new(connection_key);
-            slot.state.lock().unwrap_or_else(|e| e.into_inner()).sender_topic =
-                topic_cstring(hello.topic());
-            ctx.peers.lock().unwrap_or_else(|e| e.into_inner()).push(slot.clone());
-            SlotEntry { slot, cursor: 0 }
-        });
-        let start = start_session(&entry.slot, &mut entry.cursor, ctx);
-        Some((entry.slot.clone(), start))
-    }
-
-    pub(super) fn cursor_mut(&mut self, connection_key: i32) -> &mut u64 {
-        &mut self
-            .entries
-            .get_mut(&connection_key)
-            .expect("bound connection always has a slot entry")
-            .cursor
+        if let Some(slot) = self.entries.get(&connection_key) {
+            return Some((slot.clone(), start_session(slot, ctx)));
+        }
+        let slot = PeerSlot::new(connection_key);
+        slot.state.lock().unwrap_or_else(|e| e.into_inner()).sender_topic =
+            topic_cstring(hello.topic());
+        ctx.peers.push(slot.clone());
+        let start = start_session(&slot, ctx);
+        self.entries.insert(connection_key, slot.clone());
+        Some((slot, start))
     }
 }
 
 /// Read everything available on a bound TCP into its slot. Returns `false` once the TCP is done.
-/// `last_mess_num` is the slot's replay cursor (`SlotEntry::cursor`). `scratch` and `mess_buff`
+/// The slot's replay cursor (`PeerSlot::cursor`) is read and moved here and in `start_session`,
+/// both on the stream thread. `scratch` and `mess_buff`
 /// are the stream thread's buffers (`Conns`), reused event to event: `scratch` is the read buffer
 /// of `LISTENER_READ_BUFFER_SIZE`, `mess_buff` the queue of frames, empty on entry and on exit.
 pub(super) fn read_conn(tcp: &mut TcpStream,
              slot: &Arc<PeerSlot>,
              frame: &mut FrameReadState,
-             last_mess_num: &mut u64,
              scratch: &mut [u8],
              mess_buff: &mut Vec<QueuedFrame>,
              ctx: &ReadCtx) -> bool {
     let ReadCtx { receive_thread_cvar, internal_topic_key, .. } = ctx;
     let mempool = &slot.mempool;
+    let cursor = &slot.cursor;
     let mut is_shutdown = false;
     loop {
         let n = match tcp.read(scratch) {
@@ -110,26 +104,24 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                     break;
                 }
                 FeedOutcome::TooLarge { number_mess } => {
-                    if number_mess > *last_mess_num {
-                        *last_mess_num = number_mess;
-                    }
+                    cursor.fetch_max(number_mess, Ordering::Relaxed);
                     mess_buff.push(QueuedFrame::DroppedOversized { number_mess });
-                    flush_received_messages(slot, mess_buff, receive_thread_cvar);
+                    flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.peers);
                 }
-                FeedOutcome::Frame { mem_pos, mem_len } => {
-                    let Some(mess) = Message::from_alloc(mempool, mem_pos, mem_len) else {
-                        is_shutdown = true;
-                        break;
-                    };
+                // The header came with the frame, read under the take of the pool that wrote
+                // its last bytes. A frame that is no message (`Shutdown`) is freed and reported
+                // there already.
+                FeedOutcome::Frame { mem_pos, mem_len, header } => {
+                    let mess = Message::from_header(mempool, mem_pos, mem_len, header);
                     // Every frame of a connection carries the `connection_key` of its hello-ack.
                     // One with another key is not this sender's: it is not delivered and does
                     // not move the ack cursor, and the connection is closed so the sender
                     // reconnects and gets its key again.
-                    if mess.connection_key(mempool) != slot.connection_key {
+                    if header.connection_key != slot.connection_key {
                         print_error!(&format!(
                             "frame #{} with connection_key {} on the connection of connection_key {}: closed",
-                            mess.number_mess,
-                            mess.connection_key(mempool),
+                            header.number_mess,
+                            header.connection_key,
                             slot.connection_key
                         ));
                         mess.free(mempool);
@@ -140,13 +132,15 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                     // Replay filter is for application payloads. Internal subscribe/unsubscribe
                     // events must still run after a peer restarts (message numbers reset to 1)
                     // or the same peer reconnects with a new TCP session.
-                    if internal || mess.number_mess > *last_mess_num {
-                        if advances_ack_cursor(&mess, internal_topic_key) && mess.number_mess > *last_mess_num {
-                            *last_mess_num = mess.number_mess;
+                    let seen = cursor.load(Ordering::Relaxed);
+                    if internal || mess.number_mess > seen {
+                        // Only this thread moves the cursor: a plain store past what it read.
+                        if advances_ack_cursor(&mess, internal_topic_key) && mess.number_mess > seen {
+                            cursor.store(mess.number_mess, Ordering::Relaxed);
                         }
                         mess_buff.push(QueuedFrame::Message(mess));
                         if mess_buff.len() >= settings::LISTENER_RECEIVE_FLUSH_BATCH {
-                            flush_received_messages(slot, mess_buff, receive_thread_cvar);
+                            flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.peers);
                         }
                     } else {
                         mess.free(mempool);
@@ -158,7 +152,7 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
             break;
         }
     }
-    flush_received_messages(slot, mess_buff, receive_thread_cvar);
+    flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.peers);
     !is_shutdown
 }
 
@@ -167,13 +161,14 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
 /// `clear_stored_messages` and numbers from the stored ack again: the slot restarts from it,
 /// queued messages are dropped and batches already taken by the receive thread no longer move
 /// the ack.
-pub(super) fn start_session(slot: &PeerSlot, cursor: &mut u64, ctx: &ReadCtx) -> SessionStart {
+pub(super) fn start_session(slot: &PeerSlot, ctx: &ReadCtx) -> SessionStart {
     // The log lines raised under the store lock (a store error, a reset) are delivered
     // after it is released: the log callback may call back into the store. The guards are
     // dropped in reverse order, so the log lines go last: `log_cb` does not run inside the
     // status deferral, and a status it raises is delivered at once.
     let _log = crate::log::Deferring::enter();
     let _defer = ctx.status_emitter.defer();
+    let cursor = &slot.cursor;
     // Lock order: db, then slot.state. The db stays locked through the compare: an ack
     // written in between would otherwise look like a reset.
     let mut db = ctx.db.lock().unwrap_or_else(|e| e.into_inner());
@@ -186,12 +181,15 @@ pub(super) fn start_session(slot: &PeerSlot, cursor: &mut u64, ctx: &ReadCtx) ->
         if !is_reset {
             state.last_mess_num_saved = stored;
             state.last_mess_num = state.last_mess_num.max(stored);
-            *cursor = (*cursor).max(stored);
+            cursor.fetch_max(stored, Ordering::Relaxed);
         } else {
             print_debug!(&format!(
                 "store reset for connection_key {}: ack {} -> {}",
                 slot.connection_key, state.last_mess_num_saved, stored
             ));
+            if !state.messages.is_empty() {
+                ctx.peers.dequeued();
+            }
             for f in state.messages.drain(..) {
                 if let QueuedFrame::Message(m) = f {
                     m.free(&slot.mempool);
@@ -201,7 +199,7 @@ pub(super) fn start_session(slot: &PeerSlot, cursor: &mut u64, ctx: &ReadCtx) ->
             state.store_reset = false;
             state.last_mess_num = stored;
             state.last_mess_num_saved = stored;
-            *cursor = stored;
+            cursor.store(stored, Ordering::Relaxed);
         }
         is_reset
     };
@@ -225,9 +223,9 @@ pub(super) fn update_last_mess_number(peers: &PeerList,
                            db: &Arc<Mutex<dyn Store>>,
                            status_emitter: &StatusEmitter,
                            is_close: &Arc<AtomicBool>){
-    let snapshot: Vec<Arc<PeerSlot>> = peers.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let snapshot = peers.snapshot();
     let mut updates: Vec<(Arc<PeerSlot>, u64, u64, u64, Arc<CString>)> = Vec::new();
-    for slot in snapshot {
+    for slot in snapshot.iter() {
         let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         if slot.connection_key >= 0
             && !state.store_reset

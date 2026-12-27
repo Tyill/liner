@@ -1,11 +1,5 @@
 use super::*;
 
-pub(super) fn has_pending_messages(peers: &PeerList) -> bool {
-    let list = peers.lock().unwrap_or_else(|e| e.into_inner());
-    list.iter()
-        .any(|slot| !slot.state.lock().unwrap_or_else(|e| e.into_inner()).messages.is_empty())
-}
-
 #[inline]
 pub(super) fn is_internal_message(mess: &Message, internal_topic_key: &Arc<AtomicI32>) -> bool {
     let ik = internal_topic_key.load(Ordering::Relaxed);
@@ -32,34 +26,30 @@ pub(super) fn do_receive_cb(peers: &PeerList,
                  receive_cb: UCbackIntern,
                  buff_data: &mut Vec<u8>,
                  decomp_scratch: &mut Vec<u8>,
-                 udata: &UData){
+                 udata: &UData,
+                 batch: &mut Vec<QueuedFrame>){
     if is_close.load(Ordering::Acquire) {
         return;
     }
-    // `peers` only grows, so its slots are visited by index: nothing is copied per wake, and
-    // the list is not locked while a slot is worked on.
-    let mut next = 0;
-    loop {
-        let Some(slot) = peers.lock().unwrap_or_else(|e| e.into_inner()).get(next).cloned() else {
-            break;
-        };
-        next += 1;
+    // One snapshot of the slots per pass: the list is not locked while a slot is worked on.
+    // `batch` is empty here and on return: the frames of each slot are drained from it.
+    for slot in peers.snapshot().iter() {
         if is_close.load(Ordering::Acquire) {
             break;
         }
-        let (mess, epoch, topic_from) = {
+        let (epoch, topic_from) = {
             let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.messages.is_empty() {
                 continue;
             }
-            (
-                std::mem::take(&mut state.messages),
-                state.epoch,
-                state.sender_topic.clone(),
-            )
+            // The queue's allocation stays with the slot; the batch is the receive thread's.
+            std::mem::swap(&mut state.messages, batch);
+            // Under the same lock as the count of the flush that filled the queue.
+            peers.dequeued();
+            (state.epoch, state.sender_topic.clone())
         };
         let mut last_mess_num = 0;
-        for frame in mess {
+        for frame in batch.drain(..) {
             // Stop delivering remaining frames if a prior callback stopped or dropped
             // the listener/client, while still freeing their mempool allocations.
             if is_close.load(Ordering::Acquire) {
@@ -143,7 +133,7 @@ pub(super) fn do_receive_cb(peers: &PeerList,
                 }
             }
         }
-        // `topic_from` must live until after `for frame in mess` (as_ptr in receive_cb).
+        // `topic_from` must live until after `for frame in batch.drain(..)` (as_ptr in receive_cb).
         drop(topic_from);
         {
             let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());

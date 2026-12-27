@@ -98,42 +98,42 @@ impl Conns {
             match listener.accept() {
                 Ok((mut tcp, _addr)) => {
                     let _ = tcp.set_nodelay(true);
-                    // Skip tokens still held by live TCPs once `seq` wraps.
-                    let mut token = Token(self.seq % WAKER.0);
-                    self.seq = self.seq.wrapping_add(1);
-                    while self.map.contains_key(&token) {
-                        token = Token(self.seq % WAKER.0);
-                        self.seq = self.seq.wrapping_add(1);
-                    }
-                    if let Ok(()) = poll.registry().register(&mut tcp, token, Interest::READABLE){
+                    let Some(ix) = self.next_index() else {
+                        print_error!("listener accept: every poll token is taken");
+                        break;
+                    };
+                    if let Ok(()) = poll.registry().register(&mut tcp, Token(ix), Interest::READABLE){
                         const MAX_AWAITING_HANDSHAKES: usize = 256;
                         if self.awaiting_count >= MAX_AWAITING_HANDSHAKES {
-                            let mut oldest: Option<(Token, std::time::Instant)> = None;
-                            for (tok, c) in &self.map {
-                                if let Conn::AwaitingHello { accepted_at, .. } = c {
+                            let mut oldest: Option<(usize, std::time::Instant)> = None;
+                            for (i, conn) in self.slots.iter().enumerate() {
+                                if let Some(Conn::AwaitingHello { accepted_at, .. }) = conn {
                                     if oldest.is_none_or(|(_, t)| *accepted_at < t) {
-                                        oldest = Some((*tok, *accepted_at));
+                                        oldest = Some((i, *accepted_at));
                                     }
                                 }
                             }
-                            if let Some((evict_tok, _)) = oldest {
-                                if let Some(Conn::AwaitingHello { mut tcp, .. }) = self.map.remove(&evict_tok) {
+                            if let Some(oldest_ix) = oldest.map(|(ix, _)| ix) {
+                                if let Some(Conn::AwaitingHello { mut tcp, .. }) = self.slots[oldest_ix].take() {
                                     let _ = poll.registry().deregister(&mut tcp);
+                                    self.release(Token(oldest_ix));
                                     self.awaiting_count -= 1;
                                 }
                             }
                         }
-                        self.map.insert(
-                            token,
-                            Conn::AwaitingHello {
-                                tcp,
-                                accepted_at: std::time::Instant::now(),
-                                buf: [0; hello::HELLO_FRAME_LEN],
-                                filled: 0,
-                            },
-                        );
+                        self.slots[ix] = Some(Conn::AwaitingHello {
+                            tcp,
+                            accepted_at: std::time::Instant::now(),
+                            buf: [0; hello::HELLO_FRAME_LEN],
+                            filled: 0,
+                        });
                         self.awaiting_count += 1;
+                        #[cfg(test)]
+                        {
+                            self.accepted += 1;
+                        }
                     }else{
+                        self.release(Token(ix));
                         print_error!(format!("couldn't poll.registry() stream"));
                     }
                 }
@@ -163,12 +163,13 @@ impl Conns {
                 self.bind_after_hello(poll, token, tcp, slot);
             }
             Ok(false) => {
-                self.map.insert(token, Conn::WritingAck { tcp, slot, wire, sent, deadline });
+                self.put_back(token, Conn::WritingAck { tcp, slot, wire, sent, deadline });
             }
             Err(()) => {
                 self.writing_acks -= 1;
                 print_error!("hello ack write: the peer is gone or did not drain its ack in time");
                 let _ = poll.registry().deregister(&mut tcp);
+                self.release(token);
             }
         }
     }
@@ -178,13 +179,15 @@ impl Conns {
     fn bind_after_hello(&mut self, poll: &Poll, token: Token, mut tcp: TcpStream, slot: Option<Arc<PeerSlot>>) {
         let Some(slot) = slot else {
             let _ = poll.registry().deregister(&mut tcp);
+            self.release(token);
             return;
         };
         if poll.registry().reregister(&mut tcp, token, Interest::READABLE).is_err() {
             let _ = poll.registry().deregister(&mut tcp);
+            self.release(token);
             return;
         }
-        self.map.insert(token, Conn::Bound { tcp, slot, frame: FrameReadState::new() });
+        self.put_back(token, Conn::Bound { tcp, slot, frame: FrameReadState::new() });
     }
 
     /// Readiness on a TCP: once its hello frame is in, register the sender, answer with its
@@ -197,7 +200,7 @@ impl Conns {
                 read_closed: bool,
                 ctx: &ReadCtx,
                 slots: &mut Slots) {
-        let Some(conn) = self.map.remove(&token) else {
+        let Some(conn) = self.slots.get_mut(token.0).and_then(|conn| conn.take()) else {
             return;
         };
         if let Conn::WritingAck { .. } = conn {
@@ -208,7 +211,7 @@ impl Conns {
             let answer: Option<(HelloAck, Option<Arc<PeerSlot>>)> =
                 match read_hello(&mut tcp, &mut buf, &mut filled, read_closed) {
                 HelloRead::Wait => {
-                    self.map.insert(token, Conn::AwaitingHello { tcp, accepted_at, buf, filled });
+                    self.put_back(token, Conn::AwaitingHello { tcp, accepted_at, buf, filled });
                     return;
                 }
                 HelloRead::Drop => None,
@@ -239,6 +242,7 @@ impl Conns {
             self.awaiting_count -= 1;
             let Some((ack, slot)) = answer else {
                 let _ = poll.registry().deregister(&mut tcp);
+                self.release(token);
                 return;
             };
             let mut wire = Vec::with_capacity(hello::ack_frame_len(ack.len()));
@@ -252,14 +256,16 @@ impl Conns {
                     if let Err(err) = poll.registry().reregister(&mut tcp, token, Interest::WRITABLE) {
                         print_error!(&format!("hello ack write: couldn't wait for writability: {}", err));
                         let _ = poll.registry().deregister(&mut tcp);
+                        self.release(token);
                         return;
                     }
                     self.writing_acks += 1;
-                    self.map.insert(token, Conn::WritingAck { tcp, slot, wire, sent, deadline: hello_ack_deadline() });
+                    self.put_back(token, Conn::WritingAck { tcp, slot, wire, sent, deadline: hello_ack_deadline() });
                 }
                 Err(()) => {
                     print_error!("hello ack write: the peer is gone");
                     let _ = poll.registry().deregister(&mut tcp);
+                    self.release(token);
                 }
             }
             return;
@@ -267,13 +273,13 @@ impl Conns {
         let Conn::Bound { mut tcp, slot, mut frame } = conn else {
             unreachable!();
         };
-        let cursor = slots.cursor_mut(slot.connection_key);
-        let is_open = read_conn(&mut tcp, &slot, &mut frame, cursor, &mut self.read_scratch, &mut self.read_queue, ctx);
+        let is_open = read_conn(&mut tcp, &slot, &mut frame, &mut self.read_scratch, &mut self.read_queue, ctx);
         if is_open {
-            self.map.insert(token, Conn::Bound { tcp, slot, frame });
+            self.put_back(token, Conn::Bound { tcp, slot, frame });
         } else {
             frame.abort(&slot.mempool);
             let _ = poll.registry().deregister(&mut tcp);
+            self.release(token);
         }
     }
 
@@ -286,8 +292,7 @@ impl Conns {
         }
         let limit = Duration::from_millis(settings::LISTENER_HANDSHAKE_TIMEOUT_MS);
         let now = std::time::Instant::now();
-        self.map
-            .values()
+        self.live()
             .filter_map(|conn| match conn {
                 Conn::AwaitingHello { accepted_at, .. } => {
                     Some(limit.saturating_sub(now.saturating_duration_since(*accepted_at)))
@@ -307,28 +312,39 @@ impl Conns {
         let limit = Duration::from_millis(settings::LISTENER_HANDSHAKE_TIMEOUT_MS);
         let now = std::time::Instant::now();
         let (mut evicted_awaiting, mut evicted_writing) = (0usize, 0usize);
-        self.map.retain(|_, conn| {
-            let tcp = match conn {
-                Conn::AwaitingHello { tcp, accepted_at, .. } => {
+        let expired: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, conn)| match conn {
+                Some(Conn::AwaitingHello { accepted_at, .. }) => {
                     if now.saturating_duration_since(*accepted_at) < limit {
-                        return true;
+                        return None;
                     }
                     evicted_awaiting += 1;
-                    tcp
+                    Some(ix)
                 }
-                Conn::WritingAck { tcp, deadline, .. } => {
+                Some(Conn::WritingAck { deadline, .. }) => {
                     if now < *deadline {
-                        return true;
+                        return None;
                     }
                     print_error!("hello ack write: the peer did not drain its ack in time, closed");
                     evicted_writing += 1;
-                    tcp
+                    Some(ix)
                 }
-                Conn::Bound { .. } => return true,
-            };
-            let _ = poll.registry().deregister(tcp);
-            false
-        });
+                _ => None,
+            })
+            .collect();
+        for ix in expired {
+            let conn = self.slots[ix].take();
+            match conn {
+                Some(Conn::AwaitingHello { mut tcp, .. }) | Some(Conn::WritingAck { mut tcp, .. }) => {
+                    let _ = poll.registry().deregister(&mut tcp);
+                }
+                _ => {}
+            }
+            self.release(Token(ix));
+        }
         self.awaiting_count = self.awaiting_count.saturating_sub(evicted_awaiting);
         self.writing_acks = self.writing_acks.saturating_sub(evicted_writing);
     }
@@ -336,27 +352,33 @@ impl Conns {
     /// Drop every TCP bound to `connection_key`, one still receiving its hello-ack included.
     fn close_slot(&mut self, poll: &Poll, connection_key: i32) {
         let mut closed_acks = 0usize;
-        self.map.retain(|_, conn| {
-            match conn {
-                Conn::Bound { tcp, slot, frame } => {
-                    if slot.connection_key != connection_key {
-                        return true;
-                    }
-                    frame.abort(&slot.mempool);
-                    let _ = poll.registry().deregister(tcp);
-                    false
+        for ix in 0..self.slots.len() {
+            let Some(conn) = self.slots[ix].take() else {
+                continue;
+            };
+            let is_bound = match &conn {
+                Conn::Bound { slot, .. } | Conn::WritingAck { slot: Some(slot), .. } => {
+                    slot.connection_key == connection_key
                 }
-                Conn::WritingAck { tcp, slot: Some(slot), .. } => {
-                    if slot.connection_key != connection_key {
-                        return true;
-                    }
-                    closed_acks += 1;
-                    let _ = poll.registry().deregister(tcp);
-                    false
-                }
-                _ => true,
+                _ => false,
+            };
+            if !is_bound {
+                self.slots[ix] = Some(conn);
+                continue;
             }
-        });
+            match conn {
+                Conn::Bound { mut tcp, slot, mut frame } => {
+                    frame.abort(&slot.mempool);
+                    let _ = poll.registry().deregister(&mut tcp);
+                }
+                Conn::WritingAck { mut tcp, .. } => {
+                    closed_acks += 1;
+                    let _ = poll.registry().deregister(&mut tcp);
+                }
+                _ => {}
+            }
+            self.release(Token(ix));
+        }
         self.writing_acks = self.writing_acks.saturating_sub(closed_acks);
     }
 }

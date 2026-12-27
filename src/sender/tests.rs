@@ -70,13 +70,24 @@ fn save_mess_to_db_reports_store_errors_without_the_store_lock() {
         note(db.try_lock());
     }
 
+    thread_local! {
+        // The log callback is global: lines of other tests come here from their threads. Only
+        // the lines of this thread are about this store; they are written by `save_mess_to_db`.
+        static OWN_THREAD: std::cell::Cell<Option<std::thread::ThreadId>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     extern "C" fn lock_store_from_log_cb(_msg: *const i8, udata: *mut libc::c_void) {
+        if OWN_THREAD.with(|t| t.get()) != Some(std::thread::current().id()) {
+            return;
+        }
         let db = unsafe { &*(udata as *const Arc<Mutex<dyn Store>>) };
         LOG_LINES.fetch_add(1, Ordering::SeqCst);
         note(db.try_lock());
     }
 
     let _hook_lock = crate::log::test_log_hook_lock();
+    OWN_THREAD.with(|t| t.set(Some(std::thread::current().id())));
     let _restore = RestoreLogCb;
 
     let pid = std::process::id();

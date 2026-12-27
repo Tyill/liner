@@ -81,12 +81,11 @@ pub(super) extern "C" fn client_receive_wrapper(
     }
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let client: &ClientRepr = &*client;
-        if let Ok(to_str) = CStr::from_ptr(to).to_str() {
-            if to_str == INTERNAL_CHANNEL_TOPIC {
-                let slice = std::slice::from_raw_parts(data, dsize);
-                apply_internal_channel_event(client, slice);
-                return;
-            }
+        // By bytes: the topic is only compared here, and a non-UTF-8 one is passed on as is.
+        if CStr::from_ptr(to).to_bytes() == INTERNAL_CHANNEL_TOPIC.as_bytes() {
+            let slice = std::slice::from_raw_parts(data, dsize);
+            apply_internal_channel_event(client, slice);
+            return;
         }
         let (user_cb, user_udata) = {
             let cb_guard = client.receive_cb.lock().unwrap_or_else(|e| e.into_inner());

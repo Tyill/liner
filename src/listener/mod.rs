@@ -36,6 +36,11 @@ struct PeerSlot {
     connection_key: i32,
     mempool: Arc<Mutex<Mempool>>,
     state: Mutex<PeerState>,
+    /// Replay filter for this peer: the highest number accepted from any of its TCPs, so a
+    /// resend on a new TCP is not delivered twice while the stored ack lags. Lowered only by
+    /// a store reset. Written and read by the stream thread alone; atomic only because the
+    /// slot is shared, so a frame costs no lock for it.
+    cursor: std::sync::atomic::AtomicU64,
 }
 
 enum QueuedFrame {
@@ -69,13 +74,82 @@ impl PeerSlot {
                 epoch: 0,
                 store_reset: false,
             }),
+            cursor: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }
 
 /// Slots of the peers seen so far. Only ever appended to (`Slots::attach`), so a slot keeps its
-/// index for the life of the listener.
-type PeerList = Arc<Mutex<Vec<Arc<PeerSlot>>>>;
+/// index for the life of the listener. The receive thread works on a snapshot of the list: one
+/// take of the lock per pass, none per slot and none while `receive_cb` runs.
+struct PeerSlots {
+    list: Mutex<Arc<[Arc<PeerSlot>]>>,
+    /// Slots with frames queued for `receive_thread`: the thread asks this before it sleeps,
+    /// instead of walking every slot. A queue counts once, however many flushes went into it
+    /// before it was taken.
+    pending: std::sync::atomic::AtomicUsize,
+}
+
+type PeerList = Arc<PeerSlots>;
+
+impl Default for PeerSlots {
+    fn default() -> Self {
+        Self::from_slots([])
+    }
+}
+
+impl PeerSlots {
+    fn from_slots(slots: impl IntoIterator<Item = Arc<PeerSlot>>) -> Self {
+        let slots: Vec<Arc<PeerSlot>> = slots.into_iter().collect();
+        Self {
+            list: Mutex::new(slots.into()),
+            pending: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Arc<[Arc<PeerSlot>]>>> {
+        self.list.lock()
+    }
+
+    #[cfg(test)]
+    fn is_poisoned(&self) -> bool {
+        self.list.is_poisoned()
+    }
+
+    /// Appends a slot. The list is copied: a snapshot taken earlier keeps the slots it has.
+    fn push(&self, slot: Arc<PeerSlot>) {
+        let mut list = self.lock().unwrap_or_else(|e| e.into_inner());
+        let mut grown: Vec<Arc<PeerSlot>> = list.iter().cloned().collect();
+        grown.push(slot);
+        *list = grown.into();
+    }
+
+    fn snapshot(&self) -> Arc<[Arc<PeerSlot>]> {
+        self.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.load(Ordering::Acquire) > 0
+    }
+
+    /// Called under the slot's `state` lock when its queue goes from empty to non-empty. The
+    /// lock is what keeps the count with the queue: the receive thread cannot take the queue
+    /// between the count and the frames.
+    fn queued(&self) {
+        self.pending.fetch_add(1, Ordering::Release);
+    }
+
+    /// Called under the slot's `state` lock when a non-empty queue is taken or dropped.
+    /// Saturating: a queue filled without [`Self::queued`] (tests do) is not subtracted from
+    /// another slot's.
+    fn dequeued(&self) {
+        self.pending
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .ok();
+    }
+}
 
 /// Topics this listener accepts, with their keys: sent back in every hello-ack. Changed in
 /// place; `gen` tells a reader that its copy is stale. The receive thread works on a copy, so
@@ -112,25 +186,31 @@ impl TopicTable {
     }
 
     /// A copy of the table and the `gen` it goes with: both taken under the lock, so the copy
-    /// is never marked as newer than it is.
-    fn copy(&self) -> (HashMap<i32, Arc<CString>>, u64) {
+    /// is never marked as newer than it is. Key and topic, by key.
+    fn copy(&self) -> (TopicCopy, u64) {
         let map = self.lock();
-        (map.clone(), self.gen.load(Ordering::Relaxed))
+        let mut topics: Vec<(i32, Arc<CString>)> =
+            map.iter().map(|(key, topic)| (*key, topic.clone())).collect();
+        topics.sort_unstable_by_key(|(key, _)| *key);
+        (topics.into(), self.gen.load(Ordering::Relaxed))
     }
 }
 
-/// The receive thread's copy of [`TopicTable`]. A copy goes stale while an earlier `receive_cb`
-/// runs, and the slots appended since are visited by the same `do_receive_cb` call: a key
+/// The receive thread's copy of [`TopicTable`], by key. A copy goes stale while an earlier
+/// `receive_cb` runs, and the slots appended since are visited by the same `do_receive_cb` call: a key
 /// missing from the copy is looked up in the table itself before its frame is dropped.
+type TopicCopy = Arc<[(i32, Arc<CString>)]>;
+
 struct TopicCache {
-    map: HashMap<i32, Arc<CString>>,
+    /// The copy, by key: looked up by halving, and a topic is borrowed, not cloned per frame.
+    topics: TopicCopy,
     gen: u64,
 }
 
 impl TopicCache {
     fn new(table: &TopicTable) -> Self {
-        let (map, gen) = table.copy();
-        Self { map, gen }
+        let (topics, gen) = table.copy();
+        Self { topics, gen }
     }
 
     /// `true` when the table changed since this copy was taken.
@@ -140,9 +220,9 @@ impl TopicCache {
 
     /// The topic of `key`, as subscribed now. The copy is read without a lock; a key it lacks
     /// costs one take of the table, as every lookup cost before the copy existed.
-    fn topic(&mut self, table: &TopicTable, key: i32) -> Option<Arc<CString>> {
-        if let Some(topic) = self.map.get(&key) {
-            return Some(topic.clone());
+    fn topic(&mut self, table: &TopicTable, key: i32) -> Option<&Arc<CString>> {
+        if let Ok(ix) = self.topics.binary_search_by_key(&key, |(key, _)| *key) {
+            return Some(&self.topics[ix].1);
         }
         // Not in the copy. Not in the table either: nobody subscribed to it.
         let live = table.lock();
@@ -152,8 +232,9 @@ impl TopicCache {
         // Subscribed since the copy was taken: the copy is brought up to date, so that it
         // forgets the topics unsubscribed in the same time.
         drop(live);
-        (self.map, self.gen) = table.copy();
-        self.map.get(&key).cloned()
+        (self.topics, self.gen) = table.copy();
+        let ix = self.topics.binary_search_by_key(&key, |(key, _)| *key).ok()?;
+        Some(&self.topics[ix].1)
     }
 }
 
@@ -199,10 +280,18 @@ enum SessionStart {
     StoreError,
 }
 
-/// Open TCPs by poll token (`0..WAKER`).
+/// Open TCPs by poll token: `Token(i)` is `slots[i]`. The index of a closed TCP goes to the
+/// next accepted one once the events of its poll are worked through ([`Conns::end_of_events`]).
 struct Conns {
-    map: HashMap<Token, Conn>,
-    seq: usize,
+    slots: Vec<Option<Conn>>,
+    /// Indices of closed TCPs, free for the next accepted one.
+    free: Vec<usize>,
+    /// Indices closed since the end of the previous poll: a stale event of this batch may
+    /// still name the closed TCP and must not read as readiness of a new one on its index.
+    freed: Vec<usize>,
+    #[cfg(test)]
+    /// TCPs accepted so far.
+    accepted: usize,
     awaiting_count: usize,
     /// Connections in `Conn::WritingAck`.
     writing_acks: usize,
@@ -215,8 +304,11 @@ struct Conns {
 impl Default for Conns {
     fn default() -> Self {
         Self {
-            map: HashMap::new(),
-            seq: 0,
+            slots: Vec::new(),
+            free: Vec::new(),
+            freed: Vec::new(),
+            #[cfg(test)]
+            accepted: 0,
             awaiting_count: 0,
             writing_acks: 0,
             read_scratch: vec![0; settings::LISTENER_READ_BUFFER_SIZE],
@@ -225,12 +317,58 @@ impl Default for Conns {
     }
 }
 
-struct SlotEntry {
-    slot: Arc<PeerSlot>,
-    /// Replay filter for this peer: the highest number accepted from any of its TCPs,
-    /// so a resend on a new TCP is not delivered twice while the stored ack lags.
-    /// Lowered only by a store reset.
-    cursor: u64,
+impl Conns {
+    /// An index for the next accepted TCP: one a closed TCP left, or a new one. `None` when
+    /// every token below `WAKER` is taken. The index is empty: [`Self::put_back`] fills it,
+    /// [`Self::release`] gives it back if the TCP is not registered after all.
+    fn next_index(&mut self) -> Option<usize> {
+        match self.free.pop() {
+            Some(ix) => Some(ix),
+            None if self.slots.len() < WAKER.0 => {
+                let ix = self.slots.len();
+                self.slots.push(None);
+                Some(ix)
+            }
+            None => None,
+        }
+    }
+
+    /// A TCP taken by [`Self::on_ready`] that stays open is put back on its token.
+    fn put_back(&mut self, token: Token, conn: Conn) {
+        self.slots[token.0] = Some(conn);
+    }
+
+    /// The index of a TCP taken by [`Self::on_ready`] and closed since.
+    fn release(&mut self, token: Token) {
+        debug_assert!(self.slots[token.0].is_none());
+        self.freed.push(token.0);
+    }
+
+    /// The open TCPs.
+    fn live(&self) -> impl Iterator<Item = &Conn> {
+        self.slots.iter().flatten()
+    }
+
+    /// After the events of a poll are worked through: the indices closed meanwhile can be
+    /// given to new TCPs.
+    pub(super) fn end_of_events(&mut self) {
+        self.free.append(&mut self.freed);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.live().count()
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.slots.iter().all(Option::is_none)
+    }
+
+    #[cfg(test)]
+    fn live_mut(&mut self) -> impl Iterator<Item = &mut Conn> {
+        self.slots.iter_mut().flatten()
+    }
 }
 
 /// Stream-thread side of the peer slots, keyed by `connection_key`.
@@ -238,7 +376,7 @@ struct SlotEntry {
 /// (mempool, ack state, replay cursor).
 #[derive(Default)]
 struct Slots {
-    entries: HashMap<i32, SlotEntry>,
+    entries: HashMap<i32, Arc<PeerSlot>>,
 }
 
 /// Shared state the stream thread delivers into.
@@ -280,7 +418,7 @@ impl Listener {
             return Err("test inject: listener new failed".to_string());
         }
         let mut poll = Poll::new().map_err(|e| format!("couldn't create poll queue: {}", e))?;
-        let peers: PeerList = Arc::new(Mutex::new(Vec::new()));
+        let peers: PeerList = Arc::new(PeerSlots::default());
         let peers_recv = peers.clone();
         db.lock().unwrap_or_else(|e| e.into_inner()).set_source_topic(source_topic);
         let db_ = db.clone();
@@ -383,6 +521,7 @@ impl Listener {
                         break;
                     }
                     conns.evict_expired_handshakes(&poll);
+                    conns.end_of_events();
                 }
                 poll_err_msg
             }));
@@ -421,8 +560,10 @@ impl Listener {
             let is_close_on_panic = is_close_.clone();
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let mut prev_time: [u64; 1] = [common::current_time_ms(); 1];
-                let mut buff_data: Vec<u8> = vec![0; 4086];
+                let mut buff_data: Vec<u8> = vec![0; 4096];
                 let mut decomp_scratch: Vec<u8> = Vec::new();
+                // Frames of one slot, on their way from its queue to `receive_cb`.
+                let mut batch: Vec<QueuedFrame> = Vec::new();
                 // Copy of the topic table, taken again after a subscribe or an unsubscribe.
                 let mut topic_cache = TopicCache::new(&listener_topic_);
                 while !is_close_.load(Ordering::Acquire){
@@ -430,7 +571,7 @@ impl Listener {
                     let mut has_new_mess;
                     {
                         let mut _started = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        has_new_mess = has_pending_messages(&peers_recv);
+                        has_new_mess = peers_recv.has_pending();
                         if !has_new_mess{
                             *_started = false;
                             _started = cvar
@@ -440,7 +581,7 @@ impl Listener {
                                 )
                                 .unwrap_or_else(|e| e.into_inner())
                                 .0;
-                            has_new_mess = *_started || has_pending_messages(&peers_recv);
+                            has_new_mess = *_started || peers_recv.has_pending();
                         }
                     }
                     if has_new_mess && !is_close_.load(Ordering::Acquire){
@@ -450,8 +591,17 @@ impl Listener {
                         if topic_cache.is_stale(&listener_topic_) {
                             topic_cache = TopicCache::new(&listener_topic_);
                         }
-                        do_receive_cb(&peers_recv, &listener_topic_, &mut topic_cache, &internal_topic_key_recv, &is_close_, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata);
-                    } 
+                        do_receive_cb(&peers_recv, &listener_topic_, &mut topic_cache, &internal_topic_key_recv, &is_close_, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata, &mut batch);
+                        // A large message grew the buffers; the small ones after it do not need
+                        // the memory. The batch is sized in frames.
+                        release_large_buffers(
+                            &mut [&mut buff_data, &mut decomp_scratch],
+                            settings::LISTENER_DECODE_BUFFER_KEEP,
+                        );
+                        // A batch of up to one flush keeps its allocation for the next pass, where
+                        // it becomes its slot's queue; what a burst left goes back.
+                        release_large_buffers(&mut [&mut batch], settings::LISTENER_RECEIVE_FLUSH_BATCH);
+                    }
                     let ctime = common::current_time_ms();
                     if !is_close_.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
                         update_last_mess_number(&peers_recv, &db_, &status_emitter_recv, &is_close_);
@@ -598,17 +748,38 @@ fn flush_received_messages(
     slot: &PeerSlot,
     mess_buff: &mut Vec<QueuedFrame>,
     receive_thread_cvar: &Arc<(Mutex<bool>, Condvar)>,
+    peers: &PeerList,
 ) {
     if mess_buff.is_empty() {
         return;
     }
     let (lock, cvar) = &**receive_thread_cvar;
     let mut started = lock.lock().unwrap_or_else(|e| e.into_inner());
-    slot.state.lock().unwrap_or_else(|e| e.into_inner()).messages.append(mess_buff);
+    {
+        let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Counted with the queue, under its lock: a second flush into a queue not taken yet
+        // adds nothing, and the receive thread takes the queue and uncounts it as one.
+        if state.messages.is_empty() {
+            peers.queued();
+        }
+        state.messages.append(mess_buff);
+    }
     // Always wake: skipping notify when *started is already true can miss
     // the receive thread entering wait_timeout → ~LISTENER wait spikes.
     *started = true;
     cvar.notify_one();
+}
+
+/// The receive thread's buffers after a pass, emptied first: each one is filled from an empty
+/// one, so what it still holds is the last message, and [`Vec::shrink_to`] alone would keep it.
+fn release_large_buffers<T>(bufs: &mut [&mut Vec<T>], keep: usize) {
+    for buf in bufs.iter_mut() {
+        let buf: &mut Vec<T> = buf;
+        if buf.capacity() > keep {
+            buf.clear();
+            buf.shrink_to(keep);
+        }
+    }
 }
 
 fn receive_thread_notify(receive_thread_cvar: &Arc<(Mutex<bool>, Condvar)>){
