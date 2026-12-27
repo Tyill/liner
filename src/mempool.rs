@@ -7,42 +7,60 @@ use crate::settings;
 
 pub struct Mempool{
     buff: Vec<Vec<u8>>,
-    free_mem: BTreeMap<usize, (usize, Vec<usize>)>, // key: size, value: count, free pos
+    // key: size, value: free positions. `alloc` scans the buckets from the requested size
+    // up, so empty buckets in between are useless steps under the pool lock: a bucket is
+    // dropped with its last free position — all but one, see `has_empty_bucket`.
+    free_mem: BTreeMap<usize, Vec<usize>>,
+    // An empty bucket is in the map. One is kept: a block just taken is often freed again
+    // in the same size, and a dropped bucket costs a map insert to bring back. The next
+    // bucket to empty is dropped, so the scan steps over one empty bucket at most.
+    has_empty_bucket: bool,
     free_len: usize,
     free_count: usize,
 }
 
-impl Mempool{   
+impl Mempool{
     pub fn new()->Mempool{
         Mempool{
             buff: Vec::new(),
             free_mem: BTreeMap::new(),
+            has_empty_bucket: false,
             free_len: 0,
             free_count: 0,
         }
     }
     pub fn alloc(&mut self, req_size: usize)->(usize, usize){    
-        let Some((&length, _)) = self
-            .free_mem
-            .range(req_size..)
-            .find(|(_, entry)| !entry.1.is_empty())
-        else {
+        // The smallest free block that fits, its last free position.
+        let found = {
+            let mut sizes = self.free_mem.range_mut(req_size..);
+            let bucket = if self.has_empty_bucket {
+                sizes.find(|(_, positions)| !positions.is_empty())
+            } else {
+                sizes.next()
+            };
+            bucket.map(|(&length, positions)| {
+                let pos = positions.pop().unwrap();
+                (length, pos, positions.is_empty())
+            })
+        };
+        let Some((length, pos, emptied)) = found else {
             return self.new_mem(req_size);
         };
-        let pos = self.free_mem.get_mut(&length).unwrap().1.pop().unwrap();
+        if emptied {
+            // The size of a split block has no free positions left: the block is now the
+            // request and its tail. An exact fit leaves its bucket empty: one such
+            // bucket is kept (see `has_empty_bucket`), the next one is dropped.
+            if length > req_size || self.has_empty_bucket {
+                self.free_mem.remove(&length);
+            } else {
+                self.has_empty_bucket = true;
+            }
+        }
         let endlen = length - req_size;
         if endlen > 0 {
             // We split a free block of size `length` into:
             // - an allocated block of size `req_size`
             // - a free tail block of size `endlen`
-            // The original `length` block no longer exists as a segment.
-            self.free_mem_remove_len(length);
-            if !self.free_mem.contains_key(&req_size){
-                self.free_mem.insert(req_size, (1, Vec::new()));
-            }else{
-                let count = &mut self.free_mem.get_mut(&req_size).unwrap().0;
-                *count += 1;
-            }
             self.free_mem_insert_pos(endlen, pos + req_size);
         }
         self.free_mem_len_decrease(req_size);
@@ -59,7 +77,6 @@ impl Mempool{
         for  _ in 0..req_size / settings::MEMPOOL_CHUNK_SIZE_BYTE + 1{
             self.buff.push(vec![0; settings::MEMPOOL_CHUNK_SIZE_BYTE]);
         }
-        self.free_mem_insert_empty_pos(req_size);
         let endlen = (req_size / settings::MEMPOOL_CHUNK_SIZE_BYTE + 1) * settings::MEMPOOL_CHUNK_SIZE_BYTE - req_size;
         if endlen > 0{
             let nsz = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
@@ -82,9 +99,15 @@ impl Mempool{
         {
             return None;
         }
+        // The bucket `alloc` keeps empty is dropped here: the pass below takes free
+        // positions out of the buckets without looking at the flag.
+        if self.has_empty_bucket {
+            self.free_mem.retain(|_, positions| !positions.is_empty());
+            self.has_empty_bucket = false;
+        }
         // Free blocks by position: (position, length).
         let mut free_mem_pos: BTreeMap<usize, usize> = BTreeMap::new();
-        for (len, (_, positions)) in &self.free_mem {
+        for (len, positions) in &self.free_mem {
             for pos in positions {
                 free_mem_pos.insert(*pos, *len);
             }
@@ -117,11 +140,9 @@ impl Mempool{
             i > 0 && pos < glued[i - 1].0 + glued[i - 1].1
         };
         if !glued.is_empty() {
-            self.free_mem.retain(|_, (count, positions)| {
-                let before = positions.len();
+            self.free_mem.retain(|_, positions| {
                 positions.retain(|pos| !is_glued(*pos));
-                *count = count.saturating_sub(before - positions.len());
-                *count != 0
+                !positions.is_empty()
             });
         }
         let mut min_free_len = 0;
@@ -134,7 +155,6 @@ impl Mempool{
         let mut req_pos = 0;
         for &(pos, len) in &glued {
             if !has_req_mem && req_size > 0 && len == min_free_len && min_free_len >= req_size {
-                self.free_mem_insert_empty_pos(req_size);
                 let endlen = len - req_size;
                 if endlen > 0 {
                     self.free_mem_insert_pos(endlen, pos + req_size);
@@ -172,15 +192,18 @@ impl Mempool{
         }
         let mut free_len_all = 0;
         let mut free_mem_pos: BTreeMap<usize, usize> = BTreeMap::new(); // pos, len
-        for m in &self.free_mem{
-            if !m.1.1.is_empty(){
-                for pos in &m.1.1{
-                    free_mem_pos.insert(*pos, *m.0);
-                    free_len_all += m.0;
-                }
+        for (len, positions) in &self.free_mem{
+            for pos in positions{
+                free_mem_pos.insert(*pos, *len);
+                free_len_all += *len;
             }
         }
         self.free_len = free_len_all;     // на всякий обновим
+        // The bucket `alloc` keeps empty is dropped here, as the current one drops it.
+        if self.has_empty_bucket {
+            self.free_mem.retain(|_, positions| !positions.is_empty());
+            self.has_empty_bucket = false;
+        }
         let mut min_free_len: usize = 0;
         let mut free_mem: Vec<(usize, usize)> = Vec::new();
         {
@@ -194,11 +217,11 @@ impl Mempool{
                 let has_new_len = start_free_pos + new_free_len == free_pos && count > 0;
                 if has_new_len{
                     if new_free_len == prev_free_len{
-                        if let Some(index) = self.free_mem[&prev_free_len].1.iter().position(|v| *v == start_free_pos) {
+                        if let Some(index) = self.free_mem[&prev_free_len].iter().position(|v| *v == start_free_pos) {
                             self.free_mem_remove_pos(prev_free_len, index);
                         }
                     }
-                    if let Some(index) = self.free_mem[&free_len].1.iter().position(|v| *v == free_pos) {
+                    if let Some(index) = self.free_mem[&free_len].iter().position(|v| *v == free_pos) {
                         self.free_mem_remove_pos(free_len, index);
                     }
                     new_free_len += free_len;
@@ -224,7 +247,6 @@ impl Mempool{
         for m in free_mem{
             let (free_pos, free_len) = m;
             if !has_req_mem && req_size > 0 && free_len == min_free_len && min_free_len >= req_size{
-                self.free_mem_insert_empty_pos(req_size);
                 let endlen = free_len - req_size;
                 if endlen > 0 {                    
                     self.free_mem_insert_pos(endlen, free_pos + req_size);
@@ -250,30 +272,24 @@ impl Mempool{
         }     
     }
     fn free_mem_insert_pos(&mut self, free_len: usize, free_pos: usize){
-        if let btree_map::Entry::Vacant(e) = self.free_mem.entry(free_len) {
-            e.insert((1, vec![free_pos]));
-        }else{
-            self.free_mem.get_mut(&free_len).unwrap().1.push(free_pos);
-            let count = &mut self.free_mem.get_mut(&free_len).unwrap().0;
-            *count += 1;
-        }
-    }
-    fn free_mem_insert_empty_pos(&mut self, req_size: usize){
-        if let btree_map::Entry::Vacant(e) = self.free_mem.entry(req_size) {
-            e.insert((1, Vec::new()));
-        }else{
-            let count = &mut self.free_mem.get_mut(&req_size).unwrap().0;
-            *count += 1;
+        match self.free_mem.entry(free_len) {
+            btree_map::Entry::Vacant(e) => {
+                e.insert(vec![free_pos]);
+            }
+            btree_map::Entry::Occupied(e) => {
+                let positions = e.into_mut();
+                if positions.is_empty() {
+                    // The bucket `alloc` kept empty: there is none left.
+                    self.has_empty_bucket = false;
+                }
+                positions.push(free_pos);
+            }
         }
     }
     fn free_mem_remove_pos(&mut self, free_len: usize, index: usize){
-        self.free_mem.get_mut(&free_len).unwrap().1.swap_remove(index);
-        self.free_mem_remove_len(free_len)
-    }
-    fn free_mem_remove_len(&mut self, free_len: usize){
-        let count = &mut self.free_mem.get_mut(&free_len).unwrap().0;
-        *count -= 1;
-        if *count == 0{
+        let positions = self.free_mem.get_mut(&free_len).unwrap();
+        positions.swap_remove(index);
+        if positions.is_empty() {
             self.free_mem.remove(&free_len);
         }
     }
@@ -288,16 +304,11 @@ impl Mempool{
         if length == 0 {
             return;
         }
-        // Size-class bucket can be missing after coalescing removed the last free
-        // entry of this size while same-sized allocations were still live, or if
-        // accounting drifted. Recreate it — never silently drop a free.
+        // A bucket is gone once its last free block is taken or glued, while
+        // same-sized allocations are still live: `free` makes it again.
         // No contains() — Message::freed already guards double-free; O(n) scan
         // on every free was hurting receive throughput under load.
-        // Keep count >= free positions: a recreated bucket did not count its live
-        // segments, and coalescing would drop the key while positions remain.
-        let entry = self.free_mem.entry(length).or_insert_with(|| (0, Vec::new()));
-        entry.1.push(pos);
-        entry.0 = entry.0.max(entry.1.len());
+        self.free_mem_insert_pos(length, pos);
         self.free_len += length;
         self.free_count += 1;
         if self.free_count > settings::MEMPOOL_FREE_COUNT_FOR_RESIZE{
@@ -321,12 +332,9 @@ impl Mempool{
             // Iterate from the end (largest free_len first) to maximize shrink per step.
             let free_lens: Vec<usize> = self.free_mem.keys().copied().collect();
             for free_len in free_lens.into_iter().rev() {
-                let Some((_, positions)) = self.free_mem.get(&free_len) else {
+                let Some(positions) = self.free_mem.get(&free_len) else {
                     continue;
                 };
-                if positions.is_empty() {
-                    continue;
-                }
 
                 let shrink_candidate = positions.iter().enumerate().find_map(|(index, pos)| {
                     let ends_at_buffer = *pos + free_len == buff_len_bytes;
@@ -625,32 +633,53 @@ mod tests {
         let (_p2, l2) = mp.alloc(128);
         assert_eq!(l2, 128);
 
-        // The original 512-size segment should no longer exist.
-        // (It becomes one allocated 128 segment + one free 384 tail segment.)
+        // It becomes one allocated 128 segment + one free 384 tail segment: the sizes
+        // 512 and 128 have no free positions, so they have no buckets.
         assert!(!mp.free_mem.contains_key(&512));
-        assert!(mp.free_mem.contains_key(&128));
-        assert!(mp.free_mem.contains_key(&384));
+        assert!(!mp.free_mem.contains_key(&128));
+        assert_eq!(mp.free_mem.get(&384).map(Vec::as_slice), Some(&[p + 128][..]));
     }
 
+    /// An exact fit takes the position and leaves the bucket empty, but only one empty
+    /// bucket is kept: the next size to empty is dropped, and `free` brings a bucket back.
     #[test]
-    fn alloc_exact_keeps_size_bucket_but_consumes_position() {
+    fn alloc_exact_keeps_one_empty_size_bucket() {
         let mut mp = Mempool::new();
-
         let (p, l) = mp.alloc(256);
-        assert_eq!(l, 256);
+        let (q, m) = mp.alloc(512);
         mp.free(p, l);
+        mp.free(q, m);
 
-        // We should have a bucket for 256 with exactly one position.
-        assert!(mp.free_mem.contains_key(&256));
-        assert_eq!(mp.free_mem.get(&256).unwrap().1.len(), 1);
+        assert_eq!(mp.alloc(l), (p, l));
+        assert_eq!(mp.free_mem.get(&l).map(Vec::as_slice), Some(&[][..]));
+        assert!(mp.has_empty_bucket);
 
-        // Allocate exactly 256: consumes the position but bucket (count) remains as "empty size".
-        let (p2, l2) = mp.alloc(256);
-        assert_eq!(l2, 256);
-        assert_eq!(p2, p);
+        assert_eq!(mp.alloc(m), (q, m));
+        assert!(!mp.free_mem.contains_key(&m));
 
-        assert!(mp.free_mem.contains_key(&256));
-        assert_eq!(mp.free_mem.get(&256).unwrap().1.len(), 0);
+        // Freed again: the bucket of 256 is refilled, the one of 512 is made again.
+        mp.free(p, l);
+        mp.free(q, m);
+        assert!(!mp.has_empty_bucket);
+        assert_eq!(mp.free_mem.get(&l).map(Vec::as_slice), Some(&[p][..]));
+        assert_eq!(mp.free_mem.get(&m).map(Vec::as_slice), Some(&[q][..]));
+        assert_eq!(mp.alloc(m), (q, m));
+        assert_eq!(mp.alloc(l), (p, l));
+    }
+
+    /// Of the free blocks that fit, the one of the smallest size is taken.
+    #[test]
+    fn alloc_takes_the_smallest_free_block_that_fits() {
+        let mut mp = Mempool::new();
+        let big = mp.alloc(8192);
+        let small = mp.alloc(4096);
+        mp.free(big.0, big.1);
+        mp.free(small.0, small.1);
+
+        // 4096 fits better than 8192: the rest of it (1096 bytes) stays free.
+        assert_eq!(mp.alloc(3000), (small.0, 3000));
+        assert_eq!(mp.free_mem[&1096].as_slice(), [small.0 + 3000]);
+        assert_eq!(mp.free_mem[&8192].as_slice(), [big.0]);
     }
 
     #[test]
@@ -695,7 +724,7 @@ mod tests {
         mp.buff = vec![vec![0; chunk]; 4];
         mp.free_len = 2 * chunk;
         mp.free_count = 0;
-        mp.free_mem = BTreeMap::from([(chunk, (2, vec![2 * chunk, 3 * chunk]))]);
+        mp.free_mem = BTreeMap::from([(chunk, vec![2 * chunk, 3 * chunk])]);
 
         mp.shrink_free_tail_for_test();
 
@@ -871,7 +900,7 @@ mod tests {
         mp.free_mem.clear();
         mp.free_len = 0;
         mp.free(p, l);
-        assert!(mp.free_mem.get(&l).is_some_and(|e| e.1.contains(&p)));
+        assert!(mp.free_mem.get(&l).is_some_and(|positions| positions.contains(&p)));
         let (p2, l2) = mp.alloc(128);
         assert_eq!((p2, l2), (p, l));
     }
@@ -883,29 +912,31 @@ mod tests {
         let (p2, _) = mp.alloc(128);
         let _live = mp.alloc(128);
         assert_eq!(p2, p1 + l);
-        // Drift: the bucket vanished while its segments were still live.
-        mp.free_mem.remove(&l);
+        // The bucket of this size is gone while its segments are still live.
+        assert!(!mp.free_mem.contains_key(&l));
         mp.free(p1, l);
         mp.free(p2, l);
-        assert!(mp.free_mem[&l].0 >= mp.free_mem[&l].1.len());
+        assert_eq!(mp.free_mem[&l].as_slice(), [p1, p2]);
         mp.check_free_mem(0);
-        assert!(mp.free_mem.get(&(2 * l)).is_some_and(|e| e.1.contains(&p1)));
+        // Glued into one block: no bucket of size `l` is left.
+        assert!(!mp.free_mem.contains_key(&l));
+        assert!(mp.free_mem.get(&(2 * l)).is_some_and(|e| e.contains(&p1)));
         assert_eq!(mp.alloc(2 * l), (p1, 2 * l));
     }
 
 
     /// Free memory, chunks and free blocks with their positions in order.
-    /// Free blocks of one length: how many segments of this length exist, and the free positions.
-    type FreeBlocks = BTreeMap<usize, (usize, Vec<usize>)>;
+    /// Free blocks of one length: the free positions.
+    type FreeBlocks = BTreeMap<usize, Vec<usize>>;
 
     fn snapshot(mp: &Mempool) -> (usize, usize, FreeBlocks) {
         let free_mem = mp
             .free_mem
             .iter()
-            .map(|(len, (count, positions))| {
+            .map(|(len, positions)| {
                 let mut positions = positions.clone();
                 positions.sort_unstable();
-                (*len, (*count, positions))
+                (*len, positions)
             })
             .collect();
         (mp.free_len, mp.buff.len(), free_mem)
@@ -988,11 +1019,23 @@ mod tests {
                         free_mem: current.free_mem.clone(),
                         free_len: current.free_len,
                         free_count: current.free_count,
+                        has_empty_bucket: current.has_empty_bucket,
                     };
                     let got = current.check_free_mem(req);
                     let expected = reference.check_free_mem_reference(req);
                     assert_eq!(got, expected, "step {step}, request {req}");
                     assert_eq!(snapshot(&current), snapshot(&reference), "step {step}, request {req}");
+                    for pool in [&current, &reference] {
+                        let empty = pool
+                            .free_mem
+                            .values()
+                            .filter(|positions| positions.is_empty())
+                            .count();
+                        assert!(
+                            empty <= 1 && pool.has_empty_bucket == (empty == 1),
+                            "{empty} empty size buckets, step {step}, request {req}"
+                        );
+                    }
                     current.free_count = 0;
                     // The reserved block is allocated from now on, until freed like the others.
                     if let Some(block) = got {
