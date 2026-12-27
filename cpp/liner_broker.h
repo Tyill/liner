@@ -3,6 +3,7 @@
 #include "../include/liner.h"
 
 #include <string>
+#include <string_view>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -48,7 +49,7 @@ public:
   }
   LinerBroker& operator=(LinerBroker&& other) noexcept {
       if (this != &other) {
-          deleteClient(m_hClient);
+          deleteClient();
           m_hClient = other.m_hClient;
           m_receiveCb = std::move(other.m_receiveCb);
           m_statusCb = std::move(other.m_statusCb);
@@ -61,13 +62,20 @@ public:
   // Deletes the client; its threads are joined, so no callback runs after it. The library
   // refuses the delete while another call on the same handle is in flight (`LNR_ERR_BUSY`) or
   // from inside a user callback, also one of another client (`LNR_ERR_INVALID_ARG`). There is
-  // no safe moment to wait for: the error code and message go to stderr and the process ends
-  // with `std::terminate()`.
+  // no safe moment to wait for: the error code and message go to stderr and the process goes on
+  // alive: the client and the callbacks stored by this object are not freed, they are leaked.
   ~LinerBroker(){
-      deleteClient(m_hClient);
+      deleteClient();
   }
-  using ReceiveCBack = std::function<void(const std::string& to, const std::string& from, const std::string& data)>;
-  using StatusCBack = std::function<void(int kind, const std::string& topic, const std::string& peer, const std::string& message)>;
+
+public:
+  /// The receive callback, called as `cb(to, from, data)`: the topics and the message as views
+  /// of the library's buffers, valid until the callback returns. `data` is not copied, keeps
+  /// embedded NULs (its size is the byte count) and is not terminated with a NUL: copy it into
+  /// a `std::string` to keep it. Needs C++17.
+  using ReceiveCBack = std::function<void(std::string_view to, std::string_view from, std::string_view data)>;
+  /// The status callback: its texts are views too, valid until the callback returns.
+  using StatusCBack = std::function<void(int kind, std::string_view topic, std::string_view peer, std::string_view message)>;
   
   /// Start listener/sender threads. Exceptions thrown by `cb` are caught at the FFI boundary.
   /// Idempotent while already running (keeps the existing callback). False when the client is
@@ -75,10 +83,17 @@ public:
   /// without a library call (the last error stays as it was), while another `run` or
   /// `setStatusCallback` of this object is in flight on any thread, this one included: a log
   /// callback raised by that call.
+  /// An empty `cb` is an empty `std::function`, a null function pointer included. Its parameters must be `std::string_view`; a callable
+  /// taking `const std::string&` does not compile: copy `data` into a `std::string` inside the callback to keep it.
   bool run(ReceiveCBack cb){
       if (!m_hClient || !cb){
           return false;
       }
+      return startReceive(std::move(cb));
+  }
+
+private:
+  bool startReceive(ReceiveCBack cb){
       // Taken without waiting and held through the library call and its bookkeeping: two
       // starts on one object would otherwise both take the library's "already running"
       // answer for a replacement and free the callback its listener thread still uses.
@@ -111,6 +126,7 @@ public:
       return true;
   }
 
+public:
   /// Stop listener/sender; `clear*` and `run` are allowed again afterwards.
   /// One call, no wait: false at once when the client is null, when the library refuses the
   /// call from inside a user callback (also one of another client, `LNR_ERR_INVALID_ARG`) or
@@ -286,19 +302,23 @@ public:
   }
 
   private:
-    /// Deletes `handle`; a refused delete ends the process (see the destructor).
-    static void deleteClient(lnr_hClient handle){
-        if (!handle){
-            return;
+    /// Deletes the client, unless the library refuses (see the destructor): the error code and
+    /// message go to stderr, the client stays alive and the receive and status callbacks are
+    /// let go instead of freed. True when the client is deleted.
+    bool deleteClient(){
+        if (!m_hClient){
+            return true;
         }
-        if (lnr_delete_client(handle)){
-            return;
+        if (lnr_delete_client(m_hClient)){
+            return true;
         }
-        const char* message = lnr_last_error_message(handle);
-        std::fprintf(stderr, "LinerBroker: lnr_delete_client refused, error %d (%s): terminating\n",
-                     lnr_last_error_code(handle), message ? message : "");
+        const char* message = lnr_last_error_message(m_hClient);
+        std::fprintf(stderr, "LinerBroker: lnr_delete_client refused, error %d (%s): the client and its callbacks stay alive, not freed\n",
+                     lnr_last_error_code(m_hClient), message ? message : "");
         std::fflush(stderr);
-        std::terminate();
+        m_receiveCb.release();
+        m_statusCb.release();
+        return false;
     }
     explicit LinerBroker(lnr_hClient h) : m_hClient(h) {}
     // `udata` is the address of the stored callback. It outlives its use by the library: a
@@ -307,8 +327,9 @@ public:
     static void receiveCb(const char* to, const char* from, const char* data, size_t data_size, void* udata){
         if (udata){
             try {
-                (*static_cast<ReceiveCBack*>(udata))(to ? to : "", from ? from : "",
-                                                     std::string(data, data_size));
+                (*static_cast<ReceiveCBack*>(udata))(
+                    to ? to : "", from ? from : "",
+                    data ? std::string_view(data, data_size) : std::string_view());
             } catch (...) {
             }
         }

@@ -24,22 +24,22 @@ int main(int argc, char* argv[])
     clock_t send_begin = clock();
     clock_t send_end = clock();
 
-    client1.run([&receive_count_1](const std::string& to, const std::string& from, const std::string& data){
+    client1.run([&receive_count_1](std::string_view to, std::string_view from, std::string_view data){
         ++receive_count_1;
         std::cout << "client1 " << to << " receive_count_1 "  << receive_count_1 << std::endl;
     });
-    client2.run([&receive_count_2](const std::string& to, const std::string& from, const std::string& data){
+    client2.run([&receive_count_2](std::string_view to, std::string_view from, std::string_view data){
         ++receive_count_2;
         std::cout << "client2 " << to << " receive_count_2 "  << receive_count_2 << std::endl;
     });
-    client3.run([&receive_count_3](const std::string& to, const std::string& from, const std::string& data){
+    client3.run([&receive_count_3](std::string_view to, std::string_view from, std::string_view data){
         ++receive_count_3;
         std::cout << "client3 " << to << " receive_count_3 "  << receive_count_3 << std::endl;
     });
 
-    server1.run([](const std::string& to, const std::string& from, const std::string& data){});
-    server2.run([](const std::string& to, const std::string& from, const std::string& data){});
-    server3.run([](const std::string& to, const std::string& from, const std::string& data){});
+    server1.run([](std::string_view to, std::string_view from, std::string_view data){});
+    server2.run([](std::string_view to, std::string_view from, std::string_view data){});
+    server3.run([](std::string_view to, std::string_view from, std::string_view data){});
  
     std::string data(MESS_SIZE, 'x');
     for (int i = 0; i < SEND_CYCLE_COUNT; ++i){
