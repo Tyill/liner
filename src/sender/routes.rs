@@ -176,7 +176,7 @@ impl Sender {
             return 0;
         };
         mess.iter()
-            .map(|slot| slot.as_ref().map(|v| v.len() as u64).unwrap_or(0))
+            .map(|slot| slot.len() as u64)
             .sum()
     }
 
@@ -188,11 +188,7 @@ impl Sender {
         };
         let mut rows = Vec::with_capacity(self.addrs_for.len());
         for (addr, &ix) in &self.addrs_for {
-            let n = mess
-                .get(ix)
-                .and_then(|s| s.as_ref())
-                .map(|v| v.len() as u64)
-                .unwrap_or(0);
+            let n = mess.get(ix).map(|v| v.len() as u64).unwrap_or(0);
             rows.push((addr.clone(), n));
         }
         rows

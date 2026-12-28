@@ -14,7 +14,10 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut events = mio::Events::with_capacity(64);
         let mut connects = Connects::default();
-        let mut prev_time: [u64; 2] = [common::current_time_ms(); 2];
+        // When the periodic round of the connect queue is due, and the next read of the
+        // listener's last acked numbers: on the clock of the loop.
+        let mut round_at = Instant::now();
+        let mut ack_read_at = Instant::now();
         // Earliest retry of an address in reconnect backoff (see [`ReconnectBackoff`]).
         let mut retry_at: Option<Instant> = None;
         // The ping step runs at most once per maintenance period: under load every send wakes
@@ -24,16 +27,19 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
         let mut writable_work: Vec<usize> = Vec::new();
         // Messages for the pool after a write step: emptied by the step that has some, the
         // same vector for the whole run of the thread.
-        let mut freed: Vec<Message> = Vec::new();
+        let mut scratch = WriteScratch::default();
         while !ctx.is_close.load(Ordering::Acquire) {
-            let now = Instant::now();
-            let mut timeout = MAINTENANCE;
-            if let Some(at) = retry_at {
-                timeout = timeout.min(at.saturating_duration_since(now));
-            }
-            if let Some(at) = connects.next_deadline() {
-                timeout = timeout.min(at.saturating_duration_since(now));
-            }
+            // The clock of the timeout: read only when the loop has a timer to wait for. In a
+            // settled state (no retry, no connect pending) the turn keeps the one clock of
+            // after the poll.
+            let deadline = match (retry_at, connects.next_deadline()) {
+                (Some(retry), Some(connect)) => Some(retry.min(connect)),
+                (Some(at), None) | (None, Some(at)) => Some(at),
+                (None, None) => None,
+            };
+            let timeout = deadline.map_or(MAINTENANCE, |at| {
+                at.saturating_duration_since(Instant::now()).min(MAINTENANCE)
+            });
             if let Err(err) = io.poll.poll(&mut events, Some(timeout)) {
                 if err.kind() != std::io::ErrorKind::Interrupted {
                     print_error!(&format!("sender poll, {}, {}", err, err.kind()));
@@ -45,6 +51,8 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
             // issued after we drain a queue cannot be coalesced into a stale `true` and lost
             // until the maintenance timeout.
             ctx.wake_pending.store(false, Ordering::SeqCst);
+            // The clock of the turn: every timer of the loop.
+            let now = Instant::now();
             writable_ready.clear();
             for event in &events {
                 let token = event.token();
@@ -52,7 +60,7 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
                     continue;
                 }
                 if token.0 >= CONNECT_TOKEN {
-                    if let Some(at) = connects.advance(token, &mut io, &mut streams, &ctx, Instant::now()) {
+                    if let Some(at) = connects.advance(token, &mut io, &mut streams, &ctx, now) {
                         retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
                     }
                     continue;
@@ -66,13 +74,11 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
                     }
                 }
             }
-            let now = Instant::now();
             if let Some(at) = connects.expire(&mut io, &mut streams, &ctx, now) {
                 // (`Option::min` is not it: it gives `None` when either side is `None`.)
                 retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
             }
-            let ctime = common::current_time_ms();
-            if check_available_stream(&ctx.is_new_addr, ctime, &mut prev_time[0])
+            if check_available_stream(&ctx.is_new_addr, now, &mut round_at)
                 || retry_at.is_some_and(|at| at <= now)
             {
                 // `start` returns the earliest retry left in the queue (the loop wakes for it);
@@ -82,7 +88,9 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
             if test_take_panic_wdelay() {
                 panic!("injected wdelay panic");
             }
-            writable_streams(&streams, &ctx.messages, &mut writable_work);
+            writable_streams(&streams, &mut writable_work);
+            // Whether a write step ran in this turn: then the scratch of the thread is in use.
+            let mut stepped = false;
             for n in 0..writable_work.len() {
                 let ix = writable_work[n];
                 let Some(stream) = streams.get_mut(ix) else {
@@ -95,15 +103,23 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
                 if waiting_for_room && !writable_ready.contains(&ix) {
                     continue;
                 }
-                write_stream(stream, &ctx, &mut freed);
+                write_slot(stream, &ctx, &mut scratch);
+                stepped = true;
             }
-            if timeout_update_last_mess_number(ctime, &mut prev_time[1]){
+            if timeout_update_last_mess_number(now, &mut ack_read_at){
                 update_last_mess_number(&mut streams, &ctx);
             }
             check_streams_close(&mut streams, &ctx);
-            if ping_turn_at.elapsed() >= MAINTENANCE {
+            if now.saturating_duration_since(ping_turn_at) >= MAINTENANCE {
+                // When to run the step is decided on the clock of the turn. The step reads
+                // the clock fresh: taken before the write steps and the store reads of the
+                // turn, it would send the next ping that much earlier than an interval after
+                // the last one.
                 ping_turn_at = Instant::now();
                 ping_idle_streams(&mut streams, ping_turn_at);
+                if !stepped {
+                    shrink_idle(&ctx, &mut scratch);
+                }
             }
             sync_write_interest(&mut io, &mut streams);
         }
@@ -148,23 +164,16 @@ impl Io<'_> {
 }
 
 /// Slots the next write step is for: a frame is waiting for room, or messages arrived for an
-/// open connection. Indices only: the messages lock is not held across a write. They go to
-/// `out`, cleared first: the thread hands the same vector in every turn.
-pub(super) fn writable_streams(streams: &WriteStreamList, messages: &Arc<Mutex<MessList>>, out: &mut Vec<usize>) {
+/// open connection. Indices only: the messages lock is not held across a write, and is not
+/// taken here at all — a slot is looked at without it, by its count ([`slot_count_queued`]).
+/// They go to `out`, cleared first: the thread hands the same vector in every turn.
+pub(super) fn writable_streams(streams: &WriteStreamList, out: &mut Vec<usize>) {
     out.clear();
-    let mess_lock = messages.lock().unwrap_or_else(|e| e.into_inner());
-    for (ix, mess) in mess_lock.iter().enumerate() {
-        let Some(s) = streams.get(ix) else {
-            continue;
-        };
+    for (ix, s) in streams.iter().enumerate() {
         if s.has_close_request || s.is_closed {
             continue;
         }
-        let fresh = mess
-            .as_ref()
-            .and_then(|m| m.last())
-            .is_some_and(|last| last.number_mess > s.last_send_mess_number);
-        if s.is_active || fresh {
+        if s.is_active || slot_count_queued(&s.unacked_count) != 0 {
             out.push(ix);
         }
     }
@@ -196,19 +205,17 @@ impl WriteStream {
 
     /// The connection is closing with buffered frames unsent: the buffer is void, its messages
     /// go back to the head of the slot in order, to be persisted with the rest.
-    fn abort_pending(&mut self, ctx: &WriteCtx) {
+    pub(super) fn abort_pending(&mut self, ctx: &WriteCtx) {
         self.is_active = false;
-        let mut pending_mess = self.write_buf.take_messages();
+        let pending_mess = self.write_buf.take_messages();
         self.sync_unacked_count();
         if pending_mess.is_empty() {
             return;
         }
         let mut ml = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = ml.get_mut(self.ix) {
-            if let Some(mut queued) = slot.take() {
-                pending_mess.append(&mut queued);
-            }
-            *slot = Some(pending_mess);
+            slot_prepend(slot, pending_mess);
+            slot_count_set_queued(&self.unacked_count, slot.len());
         } else {
             print_error!(&format!("abort_pending: messages index out of bounds {}", self.ix));
             match ctx.mempools.lock().unwrap_or_else(|e| e.into_inner()).get(self.ix) {
@@ -248,21 +255,24 @@ pub(super) fn sync_write_interest(io: &mut Io, streams: &mut WriteStreamList) {
     }
 }
 
-pub(super) fn check_available_stream(is_new_addr: &Arc<AtomicBool>, ctime: u64, prev_time: &mut u64)->bool{
+pub(super) fn check_available_stream(is_new_addr: &Arc<AtomicBool>, now: Instant, prev_time: &mut Instant)->bool{
     if is_new_addr.load(Ordering::Relaxed)
-        || (ctime - *prev_time) > settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS
+        || now.saturating_duration_since(*prev_time)
+            > Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS)
     {
         is_new_addr.store(false, Ordering::Relaxed);
-        *prev_time = ctime;
+        *prev_time = now;
         true
     }else{
         false
     }
 }
 
-pub(super) fn timeout_update_last_mess_number(ctime: u64, prev_time: &mut u64)->bool{
-    if ctime - *prev_time > settings::UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS{
-        *prev_time = ctime;
+pub(super) fn timeout_update_last_mess_number(now: Instant, prev_time: &mut Instant)->bool{
+    if now.saturating_duration_since(*prev_time)
+        > Duration::from_millis(settings::UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS)
+    {
+        *prev_time = now;
         true
     }else{
         false
@@ -289,6 +299,14 @@ pub(super) fn update_last_mess_number(streams: &mut WriteStreamList, ctx: &Write
         }
     }
     for (ix, s) in streams.iter_mut().enumerate() {
+        // Nothing of the slot waits for an ack: no store read and no queue lock. A message a
+        // reconnect loaded from the store is back in the slot and counted there.
+        if s.unacked.is_empty()
+            && !s.write_buf.has_messages()
+            && slot_count_queued(&s.unacked_count) == 0
+        {
+            continue;
+        }
         // The store lock is released before the result is handled: the error goes to
         // `status_cb`, which may call back into the store.
         let last_number = {
@@ -311,22 +329,18 @@ pub(super) fn update_last_mess_number(streams: &mut WriteStreamList, ctx: &Write
             }
         };
         let mut mess_for_free = s.apply_ack(last_mess_number);
-        {
+        // The queue is not taken while its count says nothing was put there.
+        if slot_count_queued(&s.unacked_count) != 0 {
             let mut mess_lock = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = mess_lock.get_mut(ix) {
-                if let Some(mess) = slot.take() {
-                    let mut mess_for_send = Vec::new();
-                    for m in mess {
-                        if last_mess_number < m.number_mess {
-                            mess_for_send.push(m);
-                        } else {
-                            mess_for_free.push(m);
-                        }
-                    }
-                    if !mess_for_send.is_empty() {
-                        *slot = Some(mess_for_send);
-                    }
-                }
+                // Numbers ascend in the slot: what the ack covers is its head. The slot
+                // keeps its allocation.
+                let covered = slot
+                    .iter()
+                    .position(|m| m.number_mess > last_mess_number)
+                    .unwrap_or(slot.len());
+                mess_for_free.extend(slot.drain(..covered));
+                slot_count_set_queued(&s.unacked_count, slot.len());
             }
         }
         if !mess_for_free.is_empty(){
@@ -334,13 +348,24 @@ pub(super) fn update_last_mess_number(streams: &mut WriteStreamList, ctx: &Write
             // on `ctx.mempools.lock()..` keeps its guard until the end of the whole `match`, so
             // the copy is taken in a statement of its own: `ctx.mempools` is not held over the
             // freeing.
-            let mempool = s.mempool.clone().or_else(|| {
-                ctx.mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix).cloned()
-            });
-            match mempool {
-                Some(mempool) => Message::free_all(&mut mess_for_free, &mempool),
+            match s.mempool.as_ref() {
+                Some(mempool) => Message::free_all(&mut mess_for_free, mempool),
                 None => {
-                    print_error!(&format!("update_last_mess_number: mempool index out of bounds {}", ix));
+                    let mempool = ctx
+                        .mempools
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(ix)
+                        .cloned();
+                    match mempool {
+                        Some(mempool) => Message::free_all(&mut mess_for_free, &mempool),
+                        None => {
+                            print_error!(&format!(
+                                "update_last_mess_number: mempool index out of bounds {}",
+                                ix
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -750,10 +775,8 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
             let mut mess_lock = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(slot) = mess_lock.get_mut(ix) {
                 mess_from_db.append(&mut prev_unacked);
-                if let Some(mut mess_for_send) = slot.take() {
-                    mess_from_db.append(&mut mess_for_send);
-                }
-                *slot = Some(mess_from_db);
+                slot_prepend(slot, mess_from_db);
+                slot_count_set_queued(&addr.unacked_count, slot.len());
             } else {
                 for m in prev_unacked {
                     m.free(&mempool);
@@ -765,10 +788,8 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
             if !prev_unacked.is_empty() {
                 let mut mess_lock = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = mess_lock.get_mut(ix) {
-                    if let Some(mut mess_for_send) = slot.take() {
-                        prev_unacked.append(&mut mess_for_send);
-                    }
-                    *slot = Some(prev_unacked);
+                    slot_prepend(slot, prev_unacked);
+                    slot_count_set_queued(&addr.unacked_count, slot.len());
                 } else {
                     for m in prev_unacked {
                         m.free(&mempool);
@@ -802,22 +823,19 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
     // Drop already-ACKed messages loaded from the store so reconnect cannot
     // re-inflate the mempool with persisted at-least-once payloads.
     if last_ack_mess_number > 0 {
+        let mut acked = Vec::new();
         let mut mess_lock = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = mess_lock.get_mut(ix) {
-            if let Some(mut queued) = slot.take() {
-                let mut keep = Vec::new();
-                for m in queued.drain(..) {
-                    if last_ack_mess_number < m.number_mess {
-                        keep.push(m);
-                    } else {
-                        m.free(&mempool);
-                    }
-                }
-                if !keep.is_empty() {
-                    *slot = Some(keep);
-                }
-            }
+            // Numbers ascend in the slot: what the ack covers is its head.
+            let covered = slot
+                .iter()
+                .position(|m| m.number_mess > last_ack_mess_number)
+                .unwrap_or(slot.len());
+            acked.extend(slot.drain(..covered));
+            slot_count_set_queued(&addr.unacked_count, slot.len());
         }
+        drop(mess_lock);
+        Message::free_all(&mut acked, &mempool);
     }
     let wire = Arc::new(Mutex::new(PeerWire::new(&ack, ctx.topic_keys.clone())));
     ctx.peers.connected(ix, &addr.address, &ack, &wire);
@@ -840,6 +858,8 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
         backoff: addr.backoff.connected(),
         opened_at: Instant::now(),
         wire: Some(wire),
+        wire_gen: 0,
+        peer_keys: None,
         last_write: Instant::now(),
         pong_wait_since: None,
         mempool: None,
@@ -904,9 +924,12 @@ fn connect_failed(mut addr: Address, err: &std::io::Error, _streams: &mut WriteS
     {
         let mut mess_lock = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = mess_lock.get_mut(addr.ix) {
-            if let Some(mess) = slot.take() {
-                // Release messages before db — append_new_state/emit hold db then messages.
-                drop(mess_lock);
+            let mess: Vec<Message> = slot.drain(..).collect();
+            slot_count_set_queued(&addr.unacked_count, 0);
+            // Release messages before db — append_new_state/emit hold db then messages.
+            drop(mess_lock);
+            // An empty slot is not saved: the store would be asked for its last number for nothing.
+            if !mess.is_empty() {
                 save_mess_to_db(mess, &ctx.db, addr.ix, addr.connection_key, &ctx.mempools, &ctx.status_emitter);
             }
         } else {
@@ -919,18 +942,56 @@ fn connect_failed(mut addr: Address, err: &std::io::Error, _streams: &mut WriteS
 }
 
 
-/// Holds every message drained from the slot (and any pending write buffer) while a step
-/// writes, so an unwind returns them in exact ascending order. Borrows the thread's queue and
-/// the pool of the slot: nothing is cloned for a step.
+/// Scratch of the sender thread for its write steps, one for the whole run of the thread:
+/// nothing is allocated for a step once the first ones have set the capacities.
+#[derive(Default)]
+pub(super) struct WriteScratch {
+    /// Messages the steps are through with: emptied into the pool by the step that put some
+    /// there.
+    pub(super) free: Vec<Message>,
+    /// Messages of a step that were written: classified as unacked, requeued or freed when
+    /// the step is over.
+    pub(super) buff: VecDeque<Message>,
+    /// What a step took off the slot and has not looked at yet.
+    pub(super) batch: VecDeque<Message>,
+}
+
+/// What a write step reads of the thread's context.
+struct StepEnv<'a> {
+    messages: &'a Arc<Mutex<MessList>>,
+    mempools: &'a Arc<Mutex<MempoolList>>,
+    status_emitter: &'a StatusEmitter,
+    peers: &'a PeerTables,
+    topic_keys: &'a TopicKeys,
+}
+
+impl<'a> From<&'a WriteCtx> for StepEnv<'a> {
+    fn from(ctx: &'a WriteCtx) -> Self {
+        StepEnv {
+            messages: &ctx.messages,
+            mempools: &ctx.mempools,
+            status_emitter: &ctx.status_emitter,
+            peers: &ctx.peers,
+            topic_keys: &ctx.topic_keys,
+        }
+    }
+}
+
+/// Holds every message of the step (the batch taken off the slot, the pending write buffer
+/// and what was written) while a step writes, so an unwind returns them in exact ascending
+/// order. Borrows the thread's vectors, the queue and the pool of the slot: nothing is
+/// allocated or cloned for a step.
 struct WriteBatchGuard<'a> {
     ix: usize,
     messages: &'a Arc<Mutex<MessList>>,
+    /// Messages of the slot, outside the queue lock.
+    count: &'a SlotCount,
     mempool: &'a Arc<Mutex<Mempool>>,
     to_requeue: Vec<Message>,
-    buff: VecDeque<Message>,
+    buff: &'a mut VecDeque<Message>,
+    batch: &'a mut VecDeque<Message>,
     write_buf: WriteBuffer,
     current: Option<Message>,
-    in_flight: std::vec::IntoIter<Message>,
 }
 
 impl Drop for WriteBatchGuard<'_> {
@@ -945,16 +1006,16 @@ impl Drop for WriteBatchGuard<'_> {
         if let Some(m) = self.current.take() {
             recovered.push(m);
         }
-        recovered.extend(self.in_flight.by_ref());
+        recovered.extend(self.batch.drain(..));
         if recovered.is_empty() {
             return;
         }
         let mut ml = self.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = ml.get_mut(self.ix) {
-            if let Some(mut queued) = slot.take() {
-                recovered.append(&mut queued);
-            }
-            *slot = Some(recovered);
+            // Ahead of what the queue got meanwhile: these were taken earlier, their numbers
+            // are lower, and a step sends a slot in ascending order only.
+            slot_prepend(slot, recovered);
+            slot_count_set_queued(self.count, slot.len());
         } else {
             print_error!(&format!("write_stream: messages index out of bounds {}", self.ix));
             for m in recovered {
@@ -964,15 +1025,22 @@ impl Drop for WriteBatchGuard<'_> {
     }
 }
 
-/// One non-blocking step of writing through the data socket of a slot: any unsent bytes left
-/// from the last step, then everything queued for the peer, coalesced in [`WriteStream::write_buf`]
-/// up to [`settings::WRITE_BUFFER_CAPACITY`] per write. What the socket did not take stays with
-/// the connection and the rest of the batch goes back to the slot: both are written by the next step.
-/// `free` is the caller's, one for the thread: the step puts there the messages it is through
-/// with and empties it into the pool before it returns.
-pub(super) fn write_stream(s: &mut WriteStream, ctx: &WriteCtx, free: &mut Vec<Message>) {
+/// One non-blocking step of writing through the data socket of a slot ([`step`]) on the
+/// scratch of the thread, with the thread's errors reported.
+pub(super) fn write_slot(
+    s: &mut WriteStream,
+    ctx: &WriteCtx,
+    scratch: &mut WriteScratch,
+) {
+    let env = StepEnv::from(ctx);
     let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        write_step(s, &ctx.messages, &ctx.mempools, &ctx.status_emitter, free);
+        step(
+            s,
+            &env,
+            &mut scratch.free,
+            &mut scratch.buff,
+            &mut scratch.batch,
+        );
     }));
     if let Err(payload) = step {
         let msg = format!(
@@ -982,7 +1050,7 @@ pub(super) fn write_stream(s: &mut WriteStream, ctx: &WriteCtx, free: &mut Vec<M
         print_error!(&msg);
         // What the step did not get to return to the pool is dropped, as it was before the
         // unwind: it must not go into the pool of the next step.
-        free.clear();
+        scratch.free.clear();
         // Nothing stays in flight: the connection closes with its messages back in the slot.
         s.abort_pending(ctx);
         s.has_close_request = true;
@@ -990,11 +1058,97 @@ pub(super) fn write_stream(s: &mut WriteStream, ctx: &WriteCtx, free: &mut Vec<M
     }
 }
 
-pub(super) fn write_step(s: &mut WriteStream,
-              messages: &Arc<Mutex<MessList>>,
-              mempools: &Arc<Mutex<MempoolList>>,
-              status_emitter: &StatusEmitter,
-              free: &mut Vec<Message>) {
+/// A step a test calls itself: vectors of its own, the wire keys never kept from the call
+/// before, and the count of a slot the test filled by hand published as a queued message
+/// does it.
+#[cfg(test)]
+pub(super) fn write_step(
+    s: &mut WriteStream,
+    messages: &Arc<Mutex<MessList>>,
+    mempools: &Arc<Mutex<MempoolList>>,
+    status_emitter: &StatusEmitter,
+    free: &mut Vec<Message>,
+) {
+    publish_slot_count(s, messages);
+    s.peer_keys = None;
+    step(
+        s,
+        &StepEnv {
+            messages,
+            mempools,
+            status_emitter,
+            peers: &PeerTables::default(),
+            topic_keys: &TopicKeys::default(),
+        },
+        free,
+        &mut VecDeque::new(),
+        &mut VecDeque::new(),
+    );
+}
+
+/// A step a test calls itself with a context of its own ([`write_step`]).
+#[cfg(test)]
+pub(super) fn write_stream(s: &mut WriteStream, ctx: &WriteCtx, free: &mut Vec<Message>) {
+    publish_slot_count(s, &ctx.messages);
+    s.peer_keys = None;
+    step(
+        s,
+        &StepEnv::from(ctx),
+        free,
+        &mut VecDeque::new(),
+        &mut VecDeque::new(),
+    );
+}
+
+#[cfg(test)]
+fn publish_slot_count(s: &WriteStream, messages: &Arc<Mutex<MessList>>) {
+    let mut ml = messages.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = ml.get_mut(s.ix) {
+        slot_count_set_queued(&s.unacked_count, slot.len());
+    }
+}
+
+/// `connection_key` and the topic map of the wire for the batch at hand. From the stream's
+/// copy `keys` while it is current (the generation of `peers` is the one it was taken under,
+/// and the map was built with every topic key there is), else the wire is locked to take a
+/// new one. `None` without a wire. Taken after the batch is off the slot: a message admitted
+/// by a replaced wire comes with the generation already moved.
+fn peer_keys<'a>(
+    wire: &Option<Arc<Mutex<PeerWire>>>,
+    gen: &mut u64,
+    keys: &'a mut Option<(i32, TopicMap)>,
+    peers: &PeerTables,
+    topic_keys: &TopicKeys,
+) -> Option<(i32, &'a TopicMap)> {
+    let now_gen = peers.gen.load(Ordering::Acquire);
+    let keys_len = topic_keys.len.load(Ordering::Acquire);
+    if !keys
+        .as_ref()
+        .is_some_and(|(_, map)| *gen == now_gen && map.built_for >= keys_len)
+    {
+        *keys = wire.as_ref().map(|wire| {
+            let mut w = wire.lock().unwrap_or_else(|e| e.into_inner());
+            (w.connection_key, w.topic_map())
+        });
+        *gen = now_gen;
+    }
+    keys.as_ref().map(|(key, map)| (*key, map))
+}
+
+/// One non-blocking step of writing through the data socket of a slot: any unsent bytes left
+/// from the last step, then everything queued for the peer, coalesced in the write buffer up
+/// to [`settings::WRITE_BUFFER_CAPACITY`] per write. What the socket did not take stays with
+/// the connection and the rest of the batch goes back to the slot: both are written by the
+/// next step. The queue is taken once per batch and looked at without its lock in between;
+/// the pool once per fill of the buffer. `free`, `buff` and `batch` are the thread's vectors
+/// ([`WriteScratch`]).
+fn step(
+    s: &mut WriteStream,
+    env: &StepEnv,
+    free: &mut Vec<Message>,
+    buff: &'_ mut VecDeque<Message>,
+    batch: &'_ mut VecDeque<Message>,
+) {
     if s.has_close_request || test_write_stream_paused(&s.address) {
         return;
     }
@@ -1009,7 +1163,12 @@ pub(super) fn write_step(s: &mut WriteStream,
     if s.mempool.is_none() {
         // A `match` on `mempools.lock()..` keeps its guard until the end of the whole `match`, so
         // the pool is taken in a statement of its own: the list is not held over the error report.
-        let mempool = mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix).cloned();
+        let mempool = env
+            .mempools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ix)
+            .cloned();
         match mempool {
             Some(mempool) => s.mempool = Some(mempool),
             None => {
@@ -1022,31 +1181,33 @@ pub(super) fn write_step(s: &mut WriteStream,
     }
     let mempool = s.mempool.as_ref().expect("the pool of the slot is set above");
     let tcp = s.stream.as_mut().expect("an open connection has a socket");
-    // Holds every message drained from the slot (and any pending write buffer) so an unwind
-    // returns them in exact ascending order.
+    let messages = env.messages;
+    let status_emitter = env.status_emitter;
+    // Holds every message of the step so an unwind returns them in exact ascending order.
     let mut guard = WriteBatchGuard {
         ix,
         messages,
+        count: &s.unacked_count,
         mempool,
         to_requeue: Vec::new(),
-        buff: VecDeque::new(),
+        buff,
+        batch,
         write_buf: std::mem::take(&mut s.write_buf),
         current: None,
-        in_flight: Vec::new().into_iter(),
     };
     let mut is_shutdown = false;
     'step: {
         // Any bytes the socket had no room for on the previous step go first.
         if !guard.write_buf.is_empty() {
             let had_messages = guard.write_buf.has_messages();
-            match guard.write_buf.flush(tcp, &mut guard.buff, &mut s.pong_wait_since) {
+            match guard.write_buf.flush(tcp, guard.buff, &mut s.pong_wait_since) {
                 Ok(true) => {}
                 Ok(false) => break 'step,
                 Err(err) => {
                     if had_messages && status_emitter.is_enabled() {
                         emit_flush_failed(status_emitter, &s.address, &err);
                     }
-                    guard.write_buf.drain_messages_into(&mut guard.buff);
+                    guard.write_buf.drain_messages_into(guard.buff);
                     is_shutdown = true;
                     break 'step;
                 }
@@ -1062,30 +1223,46 @@ pub(super) fn write_step(s: &mut WriteStream,
             SocketRead::Pong => s.pong_wait_since = None,
             SocketRead::Silent => {}
         }
-        loop{
-            let mess_for_send = {
+        // Messages the peer did not list the topic of: freed together after the batch.
+        let mut dropped = Vec::new();
+        loop {
+            // The queue is not taken again while its count says nothing was put there.
+            if slot_count_queued(guard.count) == 0 {
+                break;
+            }
+            {
                 let mut ml = messages.lock().unwrap_or_else(|e| e.into_inner());
                 if test_take_panic_write_messages() {
                     panic!("injected write_messages panic");
                 }
-                ml.get_mut(ix).and_then(|s| s.take())
-            };
-            let Some(batch) = mess_for_send else {
+                if let Some(slot) = ml.get_mut(ix) {
+                    // The slot keeps its allocation: the batch is the vector of the thread.
+                    std::mem::swap(&mut *guard.batch, slot);
+                    slot_count_set_queued(guard.count, 0);
+                }
+            }
+            if guard.batch.is_empty() {
                 break;
-            };
+            }
             if is_shutdown {
-                guard.buff.extend(batch);
+                guard.buff.extend(guard.batch.drain(..));
                 break;
             }
             // Taken after the batch: at least the hello-ack every message of the batch
-            // was admitted by (`ensure_send_route`). The key map is a snapshot: the wire
-            // is locked once to take it, then it is a lookup per message, without a lock.
-            let peer_keys = s.wire.as_ref().map(|wire| {
-                let mut w = wire.lock().unwrap_or_else(|e| e.into_inner());
-                (w.connection_key, w.topic_map())
-            });
-            guard.in_flight = batch.into_iter();
-            for mess in guard.in_flight.by_ref() {
+            // was admitted by (`ensure_send_route`). The key map is a snapshot: it is a
+            // lookup per message, without a lock.
+            let peer_keys = peer_keys(
+                &s.wire,
+                &mut s.wire_gen,
+                &mut s.peer_keys,
+                env.peers,
+                env.topic_keys,
+            );
+            // The pool for the frames of this batch: taken before the first one, let go
+            // before a flush, an error report or the end of the batch. `None` taken and
+            // refused (poisoned): the frame is not appended.
+            let mut pool: Option<std::sync::MutexGuard<'_, Mempool>> = None;
+            while let Some(mess) = guard.batch.pop_front() {
                 let num_mess = mess.number_mess;
                 let topic_key = match peer_keys.as_ref(){
                     Some((connection_key, map)) => match map.get(mess.listener_topic_key){
@@ -1094,6 +1271,7 @@ pub(super) fn write_step(s: &mut WriteStream,
                         // is dropped here, never sent under a key of our own numbering.
                         None => {
                             last_send_mess_number = num_mess;
+                            let _ = pool.take();
                             // The status names the topic of the message: one stream
                             // carries every topic of the peer, the route's label is only
                             // the first of them.
@@ -1114,7 +1292,7 @@ pub(super) fn write_step(s: &mut WriteStream,
                                 StatusMsg::TopicNotListedByPeer,
                                 &[&num_mess.to_string()],
                             );
-                            mess.free(mempool);
+                            dropped.push(mess);
                             continue;
                         }
                     },
@@ -1124,16 +1302,33 @@ pub(super) fn write_step(s: &mut WriteStream,
                     last_send_mess_number = num_mess;
                     guard.current = Some(mess);
                     if test_take_panic_write_task() {
+                        let _ = pool.take();
                         panic!("injected write task panic");
                     }
-                    let ok = guard.current.as_ref().unwrap().append_wire_frame(
-                        mempool,
-                        topic_key,
-                        &mut guard.write_buf.buf,
-                    );
+                    let frame = guard.current.as_ref().unwrap();
+                    let ok = match pool.as_mut() {
+                        Some(mp) => frame.append_wire_frame_locked(
+                            mp,
+                            topic_key,
+                            &mut guard.write_buf.buf,
+                        ),
+                        None => match mempool.lock() {
+                            Ok(mut mp) => {
+                                let ok = frame.append_wire_frame_locked(
+                                    &mut mp,
+                                    topic_key,
+                                    &mut guard.write_buf.buf,
+                                );
+                                pool = Some(mp);
+                                ok
+                            }
+                            Err(_) => false,
+                        },
+                    };
                     if !ok {
+                        let _ = pool.take();
                         is_shutdown = true;
-                        guard.write_buf.drain_messages_into(&mut guard.buff);
+                        guard.write_buf.drain_messages_into(guard.buff);
                         if let Some(m) = guard.current.take() {
                             guard.buff.push_back(m);
                         }
@@ -1149,14 +1344,15 @@ pub(super) fn write_step(s: &mut WriteStream,
                     let end = guard.write_buf.buf.len();
                     guard.write_buf.push_frame(end, guard.current.take());
                     if guard.write_buf.unsent_len() >= settings::WRITE_BUFFER_CAPACITY {
-                        match guard.write_buf.flush(tcp, &mut guard.buff, &mut s.pong_wait_since) {
+                        let _ = pool.take();
+                        match guard.write_buf.flush(tcp, guard.buff, &mut s.pong_wait_since) {
                             Ok(true) => {}
                             Ok(false) => break 'step,
                             Err(err) => {
                                 if status_emitter.is_enabled() {
                                     emit_flush_failed(status_emitter, &s.address, &err);
                                 }
-                                guard.write_buf.drain_messages_into(&mut guard.buff);
+                                guard.write_buf.drain_messages_into(guard.buff);
                                 is_shutdown = true;
                                 break 'step;
                             }
@@ -1166,16 +1362,18 @@ pub(super) fn write_step(s: &mut WriteStream,
                     guard.buff.push_back(mess);
                 }
             }
+            drop(pool);
+            Message::free_all(&mut dropped, mempool);
         }
         if !is_shutdown && !guard.write_buf.is_empty() {
-            match guard.write_buf.flush(tcp, &mut guard.buff, &mut s.pong_wait_since) {
+            match guard.write_buf.flush(tcp, guard.buff, &mut s.pong_wait_since) {
                 Ok(true) => {}
                 Ok(false) => break 'step,
                 Err(err) => {
                     if status_emitter.is_enabled() {
                         emit_flush_failed(status_emitter, &s.address, &err);
                     }
-                    guard.write_buf.drain_messages_into(&mut guard.buff);
+                    guard.write_buf.drain_messages_into(guard.buff);
                     is_shutdown = true;
                     break 'step;
                 }
@@ -1209,6 +1407,8 @@ pub(super) fn write_step(s: &mut WriteStream,
     }
     s.sync_unacked_count();
     s.last_send_mess_number = last_send_mess_number;
+    // The clock of the turn is taken before the steps of the other slots: dated from it, the
+    // first ping after a long turn would go out early by the length of the turn.
     s.last_write = Instant::now();
     s.is_active = !s.write_buf.is_empty();
     if is_shutdown {
@@ -1216,6 +1416,36 @@ pub(super) fn write_step(s: &mut WriteStream,
         s.has_close_request = true;
     }
     Message::free_all(free, mempool);
+}
+
+/// The room an idle turn leaves a slot's queue and the vectors of the thread: what a queue of
+/// this many messages needs. The room shrinks down to it, below it nothing is given back: a
+/// small queue does not allocate again on its next message.
+const IDLE_CAPACITY: usize = 64;
+
+/// Gives back, on a turn without a write step, the room a burst grew: the queue of a slot
+/// left empty ([`WriteScratch`] keeps the batch of a step, the slot keeps its allocation, so
+/// neither allocates on a step) and the vectors of the thread, down to
+/// [`IDLE_CAPACITY`]. A slot that still holds messages is left as it is. Whether a slot is
+/// empty is seen in the slot itself, under the queue lock: a slot without a stream is
+/// shrunk as well.
+pub(super) fn shrink_idle(ctx: &WriteCtx, scratch: &mut WriteScratch) {
+    {
+        let mut ml = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in ml.iter_mut() {
+            if slot.capacity() > IDLE_CAPACITY && slot.is_empty() {
+                slot.shrink_to(IDLE_CAPACITY);
+            }
+        }
+    }
+    if scratch.free.capacity() > IDLE_CAPACITY {
+        scratch.free.shrink_to(IDLE_CAPACITY);
+    }
+    for vec in [&mut scratch.buff, &mut scratch.batch] {
+        if vec.capacity() > IDLE_CAPACITY {
+            vec.shrink_to(IDLE_CAPACITY);
+        }
+    }
 }
 
 fn emit_flush_failed(status_emitter: &StatusEmitter, address: &str, err: &std::io::Error) {
@@ -1386,9 +1616,8 @@ pub(super) fn check_streams_close(streams: &mut WriteStreamList, ctx: &WriteCtx)
             {
                 let mut ml = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = ml.get_mut(ix) {
-                    if let Some(mut queued) = slot.take() {
-                        mess.append(&mut queued);
-                    }
+                    mess.extend(slot.drain(..));
+                    slot_count_set_queued(&stream.unacked_count, 0);
                 } else {
                     print_error!(&format!("check_streams_close: messages index out of bounds {}", ix));
                 }
@@ -1571,8 +1800,9 @@ pub(super) fn close_streams(streams: &mut WriteStreamList, ctx: &WriteCtx){
                     drained
                 })
                 .unwrap_or_default();
-            if let Some(mut queued) = mess.take() {
-                mess_for_send.append(&mut queued);
+            mess_for_send.extend(mess.drain(..));
+            if let Some(st) = streams.get_mut(ix) {
+                slot_count_set_queued(&st.unacked_count, 0);
             }
             if mess_for_send.is_empty() {
                 continue;

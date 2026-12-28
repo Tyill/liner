@@ -46,6 +46,9 @@ impl Sender {
         at_least_once_delivery: bool,
     ) -> EnqueueResult {
         let PreparedRoute{ ix, .. } = route;
+        if self.slot_is_full(ix, settings::max_send_queue()) {
+            return EnqueueResult::Busy;
+        }
         let (number_mess, mess) = match self.message_for(addr_to, route, data, compressed, at_least_once_delivery) {
             Ok(made) => made,
             Err(res) => return res,
@@ -77,18 +80,24 @@ impl Sender {
         let mut results = std::mem::take(&mut self.unqueued_results);
         made.clear();
         results.clear();
+        let cap = settings::max_send_queue();
         for (addr, route) in addrs.iter().zip(routes) {
-            let res = match self.message_for(addr, *route, data, compressed, at_least_once_delivery) {
-                Ok((number_mess, mess)) => {
-                    made.push((results.len(), route.ix, number_mess, mess));
-                    EnqueueResult::Ok
+            // A slot that looks full is left before its message is made: nothing is
+            // allocated and copied for the queue to refuse.
+            let res = if self.slot_is_full(route.ix, cap) {
+                EnqueueResult::Busy
+            } else {
+                match self.message_for(addr, *route, data, compressed, at_least_once_delivery) {
+                    Ok((number_mess, mess)) => {
+                        made.push((results.len(), route.ix, number_mess, mess));
+                        EnqueueResult::Ok
+                    }
+                    Err(res) => res,
                 }
-                Err(res) => res,
             };
             results.push(res);
         }
         // The queue for the putting only: no pool lock and no copy under it.
-        let cap = settings::max_send_queue();
         let mut wake = false;
         {
             let mut queue = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
@@ -193,21 +202,26 @@ impl Sender {
         }
         EnqueueResult::Ok
     }
+
+    /// Whether slot `ix` looks full: its message is then not made at all. A look without
+    /// the queue lock, on the slot's count; [`queue_message`] checks again under it.
+    fn slot_is_full(&self, ix: usize, cap: usize) -> bool {
+        cap > 0
+            && self.unacked_counts.get(ix).is_some_and(|count| {
+                slot_count_written(count) + slot_count_queued(count) >= cap
+            })
+    }
 }
 
 /// Puts `mess` on the queue of slot `ix`; the message is dropped when it is not taken.
 /// `Ok(true)`: the queue was empty before, the sender thread is to be woken.
 fn queue_message(
     queue: &mut MessList,
-    unacked_counts: &[Arc<std::sync::atomic::AtomicUsize>],
+    unacked_counts: &[Arc<SlotCount>],
     mess: Message,
     ix: usize,
     cap: usize,
 ) -> Result<bool, EnqueueResult> {
-    let unacked = unacked_counts
-        .get(ix)
-        .map(|c| c.load(Ordering::Acquire))
-        .unwrap_or(0);
     let Some(slot) = queue.get_mut(ix) else {
         print_error!(&format!(
             "send_mess_notify: messages index out of bounds: {}",
@@ -216,22 +230,16 @@ fn queue_message(
         drop(mess); // Drop → free_inner
         return Err(EnqueueResult::Fail);
     };
-    let depth = slot.as_ref().map(|v| v.len()).unwrap_or(0) + unacked;
+    let depth = slot.len() + unacked_counts.get(ix).map(|c| slot_count_written(c)).unwrap_or(0);
     if cap > 0 && depth >= cap {
         drop(mess);
         return Err(EnqueueResult::Busy);
     }
-    let was_empty = match slot.as_mut() {
-        Some(mbuff) => {
-            let empty = mbuff.is_empty();
-            mbuff.push(mess);
-            empty
-        }
-        None => {
-            *slot = Some(vec![mess]);
-            true
-        }
-    };
+    let was_empty = slot.is_empty();
+    slot.push_back(mess);
+    if let Some(count) = unacked_counts.get(ix) {
+        slot_count_set_queued(count, slot.len());
+    }
     Ok(was_empty)
 }
 
@@ -314,11 +322,11 @@ impl Sender {
         self.slot_addrs.push(addr_to.to_string());
         self.slot_listener_names.push(listener_name);
         self.peer_mempools.push(mempool.clone());
-        self.unacked_counts.push(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        self.unacked_counts.push(Arc::new(SlotCount::default()));
         self.ctx.mempools.lock().unwrap_or_else(|e| e.into_inner()).push(mempool);
         {
             let mut messages = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
-            messages.push(Some(Vec::new()));
+            messages.push(VecDeque::new());
             self.ctx.slot_connection_keys
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())

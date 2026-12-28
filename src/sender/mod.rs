@@ -3,7 +3,6 @@ use crate::message::Message;
 use crate::store::Store;
 use crate::{print_error, print_debug};
 use crate::settings;
-use crate::common;
 use crate::hello::{self, Hello, HelloAck, HelloResult};
 use crate::status::{
     StatusEmitter, StatusMsg, LNR_SENDER_ROUTE_LOST, LNR_SENDER_SEND_ERROR, LNR_SENDER_STORE_ERROR,
@@ -55,6 +54,7 @@ struct PeerWire{
 
 /// Topic keys of the sender's store: topic -> key. The length is published without the lock,
 /// so the writer sees a new topic with one atomic load.
+#[derive(Default)]
 struct TopicKeys{
     map: Mutex<HashMap<String, i32>>,
     len: std::sync::atomic::AtomicUsize,
@@ -254,10 +254,16 @@ struct WriteStream{
     /// (`last_mess_number`). Ascending `number_mess`. Kept out of the send slot so each
     /// write does not rescan them; counted toward `max_send_queue` via `unacked_count`.
     unacked: VecDeque<Message>,
-    unacked_count: Arc<std::sync::atomic::AtomicUsize>,
+    /// Depth of this slot outside the queue lock: written ([`slot_count_written`]) and queued
+    /// ([`slot_count_queued`]).
+    unacked_count: Arc<SlotCount>,
     /// `None` until the connection's hello-ack is read (see `Connects`). Shared with
     /// [`WriteCtx::peers`]: replaced in place when a later hello-ack lists more topics.
     wire: Option<Arc<Mutex<PeerWire>>>,
+    /// [`Self::wire`] as the last batch took it, `connection_key` and the topic map, with the
+    /// generation of [`PeerTables`] it is good for (see `write::peer_keys`).
+    wire_gen: u64,
+    peer_keys: Option<(i32, TopicMap)>,
     /// The pool of the slot's messages, kept from the first write step of a connection on:
     /// [`WriteCtx::mempools`] only grows, so a step takes neither its lock nor a reference.
     mempool: Option<Arc<Mutex<Mempool>>>,
@@ -293,16 +299,16 @@ impl WriteStream {
             last_write: Instant::now(),
             pong_wait_since: None,
             wire: None,
+            wire_gen: 0,
+            peer_keys: None,
             mempool: None,
             unacked: VecDeque::new(),
-            unacked_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            unacked_count: Arc::new(SlotCount::default()),
         }
     }
     fn sync_unacked_count(&self) {
-        self.unacked_count.store(
-            self.unacked.len() + self.write_buf.message_count(),
-            Ordering::Release,
-        );
+        let written = self.unacked.len() + self.write_buf.message_count();
+        self.unacked_count.written.store(written, Ordering::Release);
     }
     /// Record the listener ACK; returns the unacked messages it covers (caller frees them).
     fn apply_ack(&mut self, last_mess_number: u64) -> Vec<Message> {
@@ -318,6 +324,9 @@ impl WriteStream {
 /// and flushed once buffered bytes reach [`settings::WRITE_BUFFER_CAPACITY`] or at the end of a
 /// write step. If the socket returns `WouldBlock`, the unsent tail `buf[sent..]` and the frames
 /// not yet fully written stay here until the socket is writable again.
+/// Frames an idle buffer keeps room for after a burst of small ones.
+const IDLE_FRAMES: usize = 64;
+
 #[derive(Default)]
 struct WriteBuffer {
     buf: Vec<u8>,
@@ -392,6 +401,9 @@ impl WriteBuffer {
     fn shrink(&mut self) {
         if self.buf.capacity() > settings::WRITE_BUFFER_CAPACITY {
             self.buf.shrink_to(settings::WRITE_BUFFER_CAPACITY);
+        }
+        if self.frames.capacity() > IDLE_FRAMES {
+            self.frames.shrink_to(IDLE_FRAMES);
         }
     }
 
@@ -482,12 +494,59 @@ struct Address{
     address: String,
     topic: RouteTopic,
     listener_name: String,
-    unacked_count: Arc<std::sync::atomic::AtomicUsize>,
+    unacked_count: Arc<SlotCount>,
     backoff: ReconnectBackoff,
 }
 
 type MempoolList = Vec<Arc<Mutex<Mempool>>>;
-type MessList = Vec<Option<Vec<Message>>>; 
+/// The send slots, by peer slot: the messages queued for the peer, ascending. A slot keeps
+/// its allocation: a write step swaps its content out.
+type MessList = Vec<VecDeque<Message>>;
+
+/// Messages of a connection that is gone go back ahead of what the slot holds; the slot
+/// keeps its allocation.
+fn slot_prepend(slot: &mut VecDeque<Message>, front: Vec<Message>) {
+    for mess in front.into_iter().rev() {
+        slot.push_front(mess);
+    }
+}
+
+/// Messages of a slot outside the queue lock, for `max_send_queue` and for the sender thread
+/// to know whether a slot is worth a take of the queue. Each count has one writing side: the
+/// sender thread stores `written` ([`WriteStream::sync_unacked_count`]), whoever changed the
+/// slot stores `queued` under the queue lock ([`slot_count_set_queued`]).
+pub(super) struct SlotCount {
+    /// Written and not ACKed yet.
+    written: std::sync::atomic::AtomicUsize,
+    /// Waiting in the send slot as the last change of the slot left them; zero when it was
+    /// left empty.
+    queued: std::sync::atomic::AtomicUsize,
+}
+
+impl Default for SlotCount {
+    fn default() -> Self {
+        SlotCount {
+            written: std::sync::atomic::AtomicUsize::new(0),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Messages of the slot written and not ACKed yet, as the last step left them.
+fn slot_count_written(count: &SlotCount) -> usize {
+    count.written.load(Ordering::Acquire)
+}
+
+/// Messages waiting in the send slot as the last change of the slot left them; zero when it
+/// was left empty.
+fn slot_count_queued(count: &SlotCount) -> usize {
+    count.queued.load(Ordering::Acquire)
+}
+
+/// After the slot changed, under the queue lock.
+fn slot_count_set_queued(count: &SlotCount, queued: usize) {
+    count.queued.store(queued, Ordering::Release);
+} 
 /// The sender thread's own: nothing outside it holds a stream, so the entries are not locked.
 type WriteStreamList = Vec<WriteStream>;
 
@@ -574,7 +633,7 @@ pub struct Sender{
     last_mess_number: Vec<u64>,
     connection_key: Vec<i32>,
     peer_mempools: Vec<Arc<Mutex<Mempool>>>,
-    unacked_counts: Vec<Arc<std::sync::atomic::AtomicUsize>>,
+    unacked_counts: Vec<Arc<SlotCount>>,
     /// Peers known by address only (`add_peer_addr`) that have not answered a hello yet.
     pending_peers: Vec<String>,
     /// Subset of `pending_peers` whose failed greeting was already reported.

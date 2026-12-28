@@ -333,9 +333,20 @@ impl Message{
         keys: Option<(i32, i32)>,
         out: &mut Vec<u8>,
     ) -> bool {
-        let Ok(mp) = mempool.lock() else {
+        let Ok(mut mp) = mempool.lock() else {
             return false;
         };
+        self.append_wire_frame_locked(&mut mp, keys, out)
+    }
+
+    /// [`Self::append_wire_frame`] under a take of the pool the caller holds: the frames of
+    /// a batch go out under one.
+    pub fn append_wire_frame_locked(
+        &self,
+        mp: &mut Mempool,
+        keys: Option<(i32, i32)>,
+        out: &mut Vec<u8>,
+    ) -> bool {
         let prefix_len = std::mem::size_of::<u32>();
         let start = out.len();
         let total = prefix_len + self.mem_alloc_length;
@@ -345,7 +356,6 @@ impl Message{
         // The body is not zeroed first: the vector grows over the bytes as the mempool
         // hands them over.
         mp.read_data_into(self.mem_alloc_pos, self.mem_alloc_length, out);
-        drop(mp);
         let body = &mut out[body_start..];
         if let Some((connection_key, listener_topic_key)) = keys {
             let key_len = std::mem::size_of::<i32>();
