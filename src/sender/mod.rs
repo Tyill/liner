@@ -178,11 +178,18 @@ impl PeerTables{
         self.unverified.lock().unwrap_or_else(|e| e.into_inner()).retain(|(slot, _)| *slot != ix);
         let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
         refused.retain(|(slot, _), _| *slot != ix);
+        // The lines are logged after the lock: `log_cb` may call back into the library and
+        // take `refused` itself.
+        let mut dropped = Vec::new();
         for topic in pending{
             if !ack.topics.iter().any(|(_, t)| t == &topic){
-                print_error!(&format!("peer {} does not accept topic {}, route dropped", addr, topic));
+                dropped.push(format!("peer {} does not accept topic {}, route dropped", addr, topic));
                 refused.insert((ix, topic), wire.clone());
             }
+        }
+        drop(refused);
+        for line in dropped {
+            print_error!(&line);
         }
         {
             let mut wires = self.wires.lock().unwrap_or_else(|e| e.into_inner());

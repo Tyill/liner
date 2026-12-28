@@ -1,9 +1,10 @@
 use super::*;
 
+/// Whether a frame's topic is the listener's internal one. `internal_topic_key` is the key of
+/// that topic as read once for a pass or a read (`< 0`: there is none).
 #[inline]
-pub(super) fn is_internal_message(mess: &Message, internal_topic_key: &Arc<AtomicI32>) -> bool {
-    let ik = internal_topic_key.load(Ordering::Relaxed);
-    ik >= 0 && mess.listener_topic_key == ik
+pub(super) fn is_internal_message(listener_topic_key: i32, internal_topic_key: i32) -> bool {
+    internal_topic_key >= 0 && listener_topic_key == internal_topic_key
 }
 
 /// Best-effort internal events do not advance the peer's ack cursor, whereas
@@ -11,8 +12,8 @@ pub(super) fn is_internal_message(mess: &Message, internal_topic_key: &Arc<Atomi
 /// `subscribed`/`unsubscribed`) must advance it so the sender can ack and
 /// evict them from `unacked` / persistent store.
 #[inline]
-pub(super) fn advances_ack_cursor(mess: &Message, internal_topic_key: &Arc<AtomicI32>) -> bool {
-    !is_internal_message(mess, internal_topic_key) || mess.at_least_once_delivery()
+pub(super) fn advances_ack_cursor(listener_topic_key: i32, internal_topic_key: i32, at_least_once: bool) -> bool {
+    !is_internal_message(listener_topic_key, internal_topic_key) || at_least_once
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -31,22 +32,32 @@ pub(super) fn do_receive_cb(peers: &PeerList,
     if is_close.load(Ordering::Acquire) {
         return;
     }
+    // The internal topic's key for the whole pass: not one atomic load per frame.
+    let internal_topic_key = internal_topic_key.load(Ordering::Relaxed);
     // One snapshot of the slots per pass: the list is not locked while a slot is worked on.
     // `batch` is empty here and on return: the frames of each slot are drained from it.
     for slot in peers.snapshot().iter() {
         if is_close.load(Ordering::Acquire) {
             break;
         }
-        let (epoch, topic_from) = {
+        // Read without the lock, cleared under it: a slot with nothing queued costs a load.
+        if !slot.has_messages.load(Ordering::Acquire) {
+            continue;
+        }
+        // The slot outlives the pass: the topic is borrowed, not cloned per pass.
+        let topic_from = slot.sender_topic.as_c_str();
+        let epoch = {
             let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.messages.is_empty() {
+                slot.has_messages.store(false, Ordering::Release);
                 continue;
             }
-            // The queue's allocation stays with the slot; the batch is the receive thread's.
+            // The queue's allocation goes with the frames; the batch is the receive thread's.
             std::mem::swap(&mut state.messages, batch);
+            slot.has_messages.store(false, Ordering::Release);
             // Under the same lock as the count of the flush that filled the queue.
             peers.dequeued();
-            (state.epoch, state.sender_topic.clone())
+            state.epoch
         };
         let mut last_mess_num = 0;
         for frame in batch.drain(..) {
@@ -60,7 +71,7 @@ pub(super) fn do_receive_cb(peers: &PeerList,
             }
             match frame {
                 QueuedFrame::Message(m) => {
-                    let should_advance = advances_ack_cursor(&m, internal_topic_key);
+                    let should_advance = advances_ack_cursor(m.listener_topic_key, internal_topic_key, m.at_least_once_delivery());
                     let m_num = m.number_mess;
                     // No table lock is held while `receive_cb` runs: the topic comes from the
                     // receive thread's copy of the table. The callback can be slow, and
@@ -69,9 +80,12 @@ pub(super) fn do_receive_cb(peers: &PeerList,
                         let decoded = m.take_data_result(&slot.mempool, buff_data, decomp_scratch);
                         match decoded {
                             Ok(mlen) => {
+                                // The same flag as for `status_cb` and `log_cb`: stop, delete and
+                                // callback setters are refused from the receive callback.
+                                let _in_user_cb = crate::status::enter_user_callback();
                                 receive_cb(
                                     topic_to.as_c_str().as_ptr(),
-                                    topic_from.as_c_str().as_ptr(),
+                                    topic_from.as_ptr(),
                                     buff_data[..mlen].as_ptr(),
                                     mlen,
                                     udata.0,
@@ -133,9 +147,8 @@ pub(super) fn do_receive_cb(peers: &PeerList,
                 }
             }
         }
-        // `topic_from` must live until after `for frame in batch.drain(..)` (as_ptr in receive_cb).
-        drop(topic_from);
-        {
+        // One take of the lock for the pass over the slot. Nothing to move: no take at all.
+        if last_mess_num > 0 {
             let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.epoch == epoch && state.last_mess_num < last_mess_num {
                 state.last_mess_num = last_mess_num;
@@ -158,6 +171,7 @@ pub(super) fn drop_oversized_frame(
     is_close: &Arc<AtomicBool>,
 ) {
     let ck = slot.connection_key;
+    let sender_topic = slot.sender_topic.to_string_lossy().into_owned();
     print_error!(&format!(
         "listener dropped oversized wire frame #{} (connection_key {}): {}",
         number_mess,
@@ -165,13 +179,12 @@ pub(super) fn drop_oversized_frame(
         FrameDropReason::TooLarge.as_str()
     ));
     // Lock order: db, then slot.state (matches start_session / update_last_mess_number).
-    let (sender_topic, write_err) = if let Some(db) = db {
+    let write_err = if let Some(db) = db {
         let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
-        let (should_write, saved, target, topic) = {
+        let (should_write, saved, target) = {
             let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            let topic = state.sender_topic.to_string_lossy().into_owned();
             if state.epoch != epoch {
-                (false, 0, 0, topic)
+                (false, 0, 0)
             } else {
                 if state.last_mess_num < ack_num {
                     state.last_mess_num = ack_num;
@@ -179,7 +192,7 @@ pub(super) fn drop_oversized_frame(
                 let do_write = ck >= 0
                     && !state.store_reset
                     && state.last_mess_num_saved < state.last_mess_num;
-                (do_write, state.last_mess_num_saved, state.last_mess_num, topic)
+                (do_write, state.last_mess_num_saved, state.last_mess_num)
             }
         };
         let err = if should_write {
@@ -203,13 +216,13 @@ pub(super) fn drop_oversized_frame(
         } else {
             None
         };
-        (topic, err)
+        err
     } else {
         let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.epoch == epoch && state.last_mess_num < ack_num {
             state.last_mess_num = ack_num;
         }
-        (state.sender_topic.to_string_lossy().into_owned(), None)
+        None
     };
     if let Some(err) = write_err {
         print_error!(&format!("couldn't db.set_last_mess_number: {}", err));

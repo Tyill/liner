@@ -106,10 +106,10 @@ impl Conns {
                         const MAX_AWAITING_HANDSHAKES: usize = 256;
                         if self.awaiting_count >= MAX_AWAITING_HANDSHAKES {
                             let mut oldest: Option<(usize, std::time::Instant)> = None;
-                            for (i, conn) in self.slots.iter().enumerate() {
-                                if let Some(Conn::AwaitingHello { accepted_at, .. }) = conn {
-                                    if oldest.is_none_or(|(_, t)| *accepted_at < t) {
-                                        oldest = Some((i, *accepted_at));
+                            for &i in &self.half_open {
+                                if let Some(Conn::AwaitingHello { accepted_at, .. }) = self.slots[i] {
+                                    if oldest.is_none_or(|(_, t)| accepted_at < t) {
+                                        oldest = Some((i, accepted_at));
                                     }
                                 }
                             }
@@ -118,16 +118,18 @@ impl Conns {
                                     let _ = poll.registry().deregister(&mut tcp);
                                     self.release(Token(oldest_ix));
                                     self.awaiting_count -= 1;
+                                    self.forget_half_open(oldest_ix);
                                 }
                             }
                         }
                         self.slots[ix] = Some(Conn::AwaitingHello {
                             tcp,
                             accepted_at: std::time::Instant::now(),
-                            buf: [0; hello::HELLO_FRAME_LEN],
+                            buf: Box::new([0; hello::HELLO_FRAME_LEN]),
                             filled: 0,
                         });
                         self.awaiting_count += 1;
+                        self.half_open.push(ix);
                         #[cfg(test)]
                         {
                             self.accepted += 1;
@@ -170,6 +172,7 @@ impl Conns {
                 print_error!("hello ack write: the peer is gone or did not drain its ack in time");
                 let _ = poll.registry().deregister(&mut tcp);
                 self.release(token);
+                self.forget_half_open(token.0);
             }
         }
     }
@@ -177,6 +180,8 @@ impl Conns {
     /// The hello-ack of `tcp` is out: read the frames of the connection, or close it when the
     /// hello was refused (`slot` is `None`).
     fn bind_after_hello(&mut self, poll: &Poll, token: Token, mut tcp: TcpStream, slot: Option<Arc<PeerSlot>>) {
+        // From here the connection is bound or closed, half-open no more.
+        self.forget_half_open(token.0);
         let Some(slot) = slot else {
             let _ = poll.registry().deregister(&mut tcp);
             self.release(token);
@@ -200,6 +205,20 @@ impl Conns {
                 read_closed: bool,
                 ctx: &ReadCtx,
                 slots: &mut Slots) {
+        // A bound TCP is read where it lies: it has a readiness per read, and moving a
+        // `Conn` out and back for each costs a copy of the largest kind.
+        if let Some(place @ Some(Conn::Bound { .. })) = self.slots.get_mut(token.0) {
+            let Conn::Bound { tcp, slot, frame } = place.as_mut().unwrap() else {
+                unreachable!();
+            };
+            if !read_conn(tcp, slot, frame, &mut self.read_scratch, &mut self.read_queue, ctx) {
+                frame.abort(&slot.mempool);
+                let _ = poll.registry().deregister(tcp);
+                *place = None;
+                self.release(token);
+            }
+            return;
+        }
         let Some(conn) = self.slots.get_mut(token.0).and_then(|conn| conn.take()) else {
             return;
         };
@@ -215,7 +234,7 @@ impl Conns {
                     return;
                 }
                 HelloRead::Drop => None,
-                HelloRead::Done => match Hello::decode(&buf) {
+                HelloRead::Done => match Hello::decode(&buf[..]) {
                 Err(err) => {
                     print_error!(&format!("hello rejected: {}", err));
                     let result = match err {
@@ -243,6 +262,7 @@ impl Conns {
             let Some((ack, slot)) = answer else {
                 let _ = poll.registry().deregister(&mut tcp);
                 self.release(token);
+                self.forget_half_open(token.0);
                 return;
             };
             let mut wire = Vec::with_capacity(hello::ack_frame_len(ack.len()));
@@ -257,6 +277,7 @@ impl Conns {
                         print_error!(&format!("hello ack write: couldn't wait for writability: {}", err));
                         let _ = poll.registry().deregister(&mut tcp);
                         self.release(token);
+                        self.forget_half_open(token.0);
                         return;
                     }
                     self.writing_acks += 1;
@@ -266,20 +287,9 @@ impl Conns {
                     print_error!("hello ack write: the peer is gone");
                     let _ = poll.registry().deregister(&mut tcp);
                     self.release(token);
+                    self.forget_half_open(token.0);
                 }
             }
-            return;
-        }
-        let Conn::Bound { mut tcp, slot, mut frame } = conn else {
-            unreachable!();
-        };
-        let is_open = read_conn(&mut tcp, &slot, &mut frame, &mut self.read_scratch, &mut self.read_queue, ctx);
-        if is_open {
-            self.put_back(token, Conn::Bound { tcp, slot, frame });
-        } else {
-            frame.abort(&slot.mempool);
-            let _ = poll.registry().deregister(&mut tcp);
-            self.release(token);
         }
     }
 
@@ -292,13 +302,14 @@ impl Conns {
         }
         let limit = Duration::from_millis(settings::LISTENER_HANDSHAKE_TIMEOUT_MS);
         let now = std::time::Instant::now();
-        self.live()
-            .filter_map(|conn| match conn {
-                Conn::AwaitingHello { accepted_at, .. } => {
-                    Some(limit.saturating_sub(now.saturating_duration_since(*accepted_at)))
+        self.half_open
+            .iter()
+            .filter_map(|&ix| match self.slots[ix] {
+                Some(Conn::AwaitingHello { accepted_at, .. }) => {
+                    Some(limit.saturating_sub(now.saturating_duration_since(accepted_at)))
                 }
-                Conn::WritingAck { deadline, .. } => Some(deadline.saturating_duration_since(now)),
-                Conn::Bound { .. } => None,
+                Some(Conn::WritingAck { deadline, .. }) => Some(deadline.saturating_duration_since(now)),
+                _ => None,
             })
             .min()
     }
@@ -312,32 +323,37 @@ impl Conns {
         let limit = Duration::from_millis(settings::LISTENER_HANDSHAKE_TIMEOUT_MS);
         let now = std::time::Instant::now();
         let (mut evicted_awaiting, mut evicted_writing) = (0usize, 0usize);
-        let expired: Vec<usize> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(ix, conn)| match conn {
+        // From the end of the list: an evicted index goes out by the swap with the last one,
+        // which this order has looked at already. No index is collected first.
+        let mut k = self.half_open.len();
+        while k > 0 {
+            k -= 1;
+            let ix = self.half_open[k];
+            let expired = match self.slots[ix] {
                 Some(Conn::AwaitingHello { accepted_at, .. }) => {
-                    if now.saturating_duration_since(*accepted_at) < limit {
-                        return None;
+                    if now.saturating_duration_since(accepted_at) < limit {
+                        false
+                    } else {
+                        evicted_awaiting += 1;
+                        true
                     }
-                    evicted_awaiting += 1;
-                    Some(ix)
                 }
                 Some(Conn::WritingAck { deadline, .. }) => {
-                    if now < *deadline {
-                        return None;
+                    if now < deadline {
+                        false
+                    } else {
+                        print_error!("hello ack write: the peer did not drain its ack in time, closed");
+                        evicted_writing += 1;
+                        true
                     }
-                    print_error!("hello ack write: the peer did not drain its ack in time, closed");
-                    evicted_writing += 1;
-                    Some(ix)
                 }
-                _ => None,
-            })
-            .collect();
-        for ix in expired {
-            let conn = self.slots[ix].take();
-            match conn {
+                _ => false,
+            };
+            if !expired {
+                continue;
+            }
+            self.half_open.swap_remove(k);
+            match self.slots[ix].take() {
                 Some(Conn::AwaitingHello { mut tcp, .. }) | Some(Conn::WritingAck { mut tcp, .. }) => {
                     let _ = poll.registry().deregister(&mut tcp);
                 }
@@ -345,12 +361,12 @@ impl Conns {
             }
             self.release(Token(ix));
         }
-        self.awaiting_count = self.awaiting_count.saturating_sub(evicted_awaiting);
-        self.writing_acks = self.writing_acks.saturating_sub(evicted_writing);
+        self.awaiting_count -= evicted_awaiting;
+        self.writing_acks -= evicted_writing;
     }
 
     /// Drop every TCP bound to `connection_key`, one still receiving its hello-ack included.
-    fn close_slot(&mut self, poll: &Poll, connection_key: i32) {
+    pub(super) fn close_slot(&mut self, poll: &Poll, connection_key: i32) {
         let mut closed_acks = 0usize;
         for ix in 0..self.slots.len() {
             let Some(conn) = self.slots[ix].take() else {
@@ -373,6 +389,7 @@ impl Conns {
                 }
                 Conn::WritingAck { mut tcp, .. } => {
                     closed_acks += 1;
+                    self.forget_half_open(ix);
                     let _ = poll.registry().deregister(&mut tcp);
                 }
                 _ => {}

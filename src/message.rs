@@ -1,4 +1,4 @@
-use crate::{bytestream, print_error};
+use crate::{bytestream, bytestream::FeedRefused, print_error};
 use crate::mempool::Mempool;
 use crate::settings;
 use std::cell::Cell;
@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 #[cfg(test)]
 static TAKES_LEFT_TO_DROP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-const COMPRESS: u8 = 0x01;
-const AT_LEAST_ONCE_DELIVERY: u8 = 0x02;
+pub(crate) const COMPRESS: u8 = 0x01;
+pub(crate) const AT_LEAST_ONCE_DELIVERY: u8 = 0x02;
 
 /// Wire header: u64 number + i32 connection_key + i32 topic_key + u8 flags.
 pub(crate) const HEADER_LEN: usize = 8 + 4 + 4 + 1;
@@ -37,9 +37,10 @@ pub struct FrameHeader {
 
 impl FrameHeader {
     /// The header of the frame at `mem_alloc_pos`, `mem_alloc_length` long. The caller leaves
-    /// room for it: the reader refuses a shorter frame before an allocation. `None` when the
-    /// payload overruns the frame (reported, the frame freed).
-    pub fn read(mp: &mut Mempool, mem_alloc_pos: usize, mem_alloc_length: usize) -> Option<Self> {
+    /// room for it: the reader refuses a shorter frame before an allocation. `Err` when the
+    /// payload overruns the frame: the frame is freed by the read, its line goes to the caller,
+    /// which logs it once it holds no pool lock.
+    pub(crate) fn read(mp: &mut Mempool, mem_alloc_pos: usize, mem_alloc_length: usize) -> Result<Self, FeedRefused> {
         let number_mess_pos = mem_alloc_pos;
         let number_mess_len = std::mem::size_of::<u64>();
         let number_mess = mp.read_u64(number_mess_pos);
@@ -56,17 +57,14 @@ impl FrameHeader {
 
         let data_pos = data_pos();
         let payload_len = mp.read_u32(mem_alloc_pos + data_pos) as usize;
-        let need = data_pos + std::mem::size_of::<u32>() + payload_len;
+        // Saturating: a length near `u32::MAX` overflows on a 32-bit target, and is an overrun.
+        let need = data_pos.saturating_add(std::mem::size_of::<u32>()).saturating_add(payload_len);
         if need > mem_alloc_length {
-            print_error!(&format!(
-                "message payload overruns alloc: need {}, have {}",
-                need, mem_alloc_length
-            ));
             // Freed under the pool lock the header was read with.
             mp.free(mem_alloc_pos, mem_alloc_length);
-            return None;
+            return Err(FeedRefused::PayloadOverrunsAlloc { need, have: mem_alloc_length });
         }
-        Some(FrameHeader {
+        Ok(FrameHeader {
             number_mess,
             connection_key,
             listener_topic_key,
@@ -256,7 +254,16 @@ impl Message{
             return None;
         }
         let mut mp = mempool.lock().ok()?;
-        let header = FrameHeader::read(&mut mp, mem_alloc_pos, mem_alloc_length)?;
+        let header = match FrameHeader::read(&mut mp, mem_alloc_pos, mem_alloc_length) {
+            Ok(header) => header,
+            // The frame is freed by the read; the line goes out with the pool let go.
+            Err(refused) => {
+                let line = refused.log_line();
+                drop(mp);
+                print_error!(&line);
+                return None;
+            }
+        };
         Some(Self::from_header(mempool, mem_alloc_pos, mem_alloc_length, header))
     }
 
@@ -394,32 +401,59 @@ impl Message{
     /// `free`: the allocation goes back to the pool under the lock taken here, on every path
     /// that got as far as that lock. A path that did not leaves it to the message's own drop.
     fn decode_result(&self, free: bool, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+        if free {
+            Self::decode_in_pool(mempool, self.mem_alloc_pos, self.mem_alloc_length, self.flags, Some(&mut |mp| self.free_locked(mp)), out, scratch)
+        } else {
+            Self::decode_in_pool(mempool, self.mem_alloc_pos, self.mem_alloc_length, self.flags, None, out, scratch)
+        }
+    }
+
+    /// The payload of the frame at `mem_alloc_pos`, `mem_alloc_length` long in the pool behind
+    /// `mempool`, which is taken here: [`Message::decode_result`] with the fields of a message
+    /// or of a frame queued without one (`listener::QueuedMessage`). `out` gets the payload,
+    /// compressed or not. `free` gives the frame back to the pool under that lock, on every
+    /// path from here on; the lock is let go before a refusal is reported or a compressed
+    /// payload is unpacked: the log callback may go back into a sender that takes the same pool.
+    pub(crate) fn decode_in_pool(
+        mempool: &Mutex<Mempool>,
+        mem_alloc_pos: usize,
+        mem_alloc_length: usize,
+        flags: u8,
+        mut free: Option<&mut dyn FnMut(&mut Mempool)>,
+        out: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<usize, FrameDropReason> {
         let data_pos = data_pos();
         let size_u32 = std::mem::size_of::<u32>();
-        if self.mem_alloc_length < data_pos + size_u32 {
-            print_error!("get_data: alloc shorter than header+len");
-            return Err(FrameDropReason::InvalidFrame);
-        }
-        let compressed = self.is_compressed();
-        let Ok(mut mp) = mempool.lock() else {
+        let shorter_than_header = mem_alloc_length < data_pos + size_u32;
+        let compressed = flags & COMPRESS > 0;
+        let Ok(mut guard) = mempool.lock() else {
             return Err(FrameDropReason::DecodeError);
         };
-        let data_len = mp.read_u32(self.mem_alloc_pos + data_pos) as usize;
-        if data_pos + size_u32 + data_len > self.mem_alloc_length {
-            print_error!("get_data: payload overruns alloc");
-            if free {
-                self.free_locked(&mut mp);
+        let mp = &mut *guard;
+        let data_len = if shorter_than_header { 0 } else { mp.read_u32(mem_alloc_pos + data_pos) as usize };
+        // Saturating: a length near `u32::MAX` overflows on a 32-bit target, and is an overrun.
+        let payload_end = data_pos.saturating_add(size_u32).saturating_add(data_len);
+        if shorter_than_header || payload_end > mem_alloc_length {
+            if let Some(free) = free.as_mut() {
+                free(mp);
+            }
+            drop(guard);
+            if shorter_than_header {
+                print_error!("get_data: alloc shorter than header+len");
+            } else {
+                print_error!("get_data: payload overruns alloc");
             }
             return Err(FrameDropReason::InvalidFrame);
         }
-        let payload_off = self.mem_alloc_pos + data_pos + size_u32;
+        let payload_off = mem_alloc_pos + data_pos + size_u32;
         if compressed {
             scratch.clear();
             mp.read_data_into(payload_off, data_len, scratch);
-            if free {
-                self.free_locked(&mut mp);
+            if let Some(free) = free.as_mut() {
+                free(mp);
             }
-            drop(mp);
+            drop(guard);
             // Vec as Write appends; leftover bytes would leak into the callback length.
             out.clear();
             let max_payload = settings::max_message_size();
@@ -462,8 +496,8 @@ impl Message{
             // zeroed to be written over at once.
             out.clear();
             mp.read_data_into(payload_off, data_len, out);
-            if free {
-                self.free_locked(&mut mp);
+            if let Some(free) = free.as_mut() {
+                free(mp);
             }
             Ok(data_len)
         }
@@ -472,8 +506,15 @@ impl Message{
     pub fn at_least_once_delivery(&self)->bool{
         self.flags & AT_LEAST_ONCE_DELIVERY > 0
     }
+    #[cfg(test)]
     fn is_compressed(&self)->bool{
         self.flags & COMPRESS > 0
+    }
+    /// The flags and the place of the frame's bytes: for a frame queued without the message
+    /// (`listener::QueuedMessage`, tests).
+    #[cfg(test)]
+    pub(crate) fn frame_place(&self) -> (u8, usize, usize) {
+        (self.flags, self.mem_alloc_pos, self.mem_alloc_length)
     }
     /// The key read from the header when the message was built. `mempool` is not locked for it.
     pub fn connection_key(&self, _mempool: &Arc<Mutex<Mempool>>)->i32{
@@ -626,7 +667,7 @@ mod tests {
     #[test]
     fn get_data_compressed_clears_output_before_decode() {
         let _lock = settings::test_limits_lock();
-        let prev = settings::compress_threshold();
+        let _restore_threshold = RestoreThreshold(settings::compress_threshold());
         assert!(settings::set_compress_threshold(32));
         let payload = vec![7u8; 2000];
         let mempool = Arc::new(Mutex::new(Mempool::new()));
@@ -636,13 +677,20 @@ mod tests {
         let len = msg.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(len, payload.len());
         assert_eq!(&out[..len], payload.as_slice());
-        assert!(settings::set_compress_threshold(prev));
+    }
+
+    /// Gives the compress threshold back when the test ends, by an assertion or a panic.
+    struct RestoreThreshold(usize);
+    impl Drop for RestoreThreshold {
+        fn drop(&mut self) {
+            assert!(settings::set_compress_threshold(self.0));
+        }
     }
 
     #[test]
     fn compress_threshold_change_affects_message_new() {
         let _lock = settings::test_limits_lock();
-        let prev = settings::compress_threshold();
+        let _restore_threshold = RestoreThreshold(settings::compress_threshold());
         let payload = vec![0u8; 2000];
 
         assert!(settings::set_compress_threshold(usize::MAX));
@@ -663,7 +711,50 @@ mod tests {
             wire_c.len(),
             wire_raw.len()
         );
-        assert!(settings::set_compress_threshold(prev));
+    }
+
+    /// A frame whose payload length overruns it: `from_alloc` frees the frame and reports
+    /// the line with the pool let go, so the log callback may take the same pool.
+    #[test]
+    fn from_alloc_reports_an_overrunning_payload_without_the_pool_lock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        struct RestoreLogCb;
+        impl Drop for RestoreLogCb {
+            fn drop(&mut self) {
+                crate::log::clear_log_cb();
+            }
+        }
+        static UNDER_LOCK: AtomicBool = AtomicBool::new(false);
+        static LINES: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn on_log(msg: *const i8, udata: *mut libc::c_void) {
+            let line = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy();
+            if !line.contains("message payload overruns alloc") {
+                return;
+            }
+            LINES.fetch_add(1, Ordering::SeqCst);
+            // The line is logged on this thread, so a pool still taken here is taken by the read.
+            if unsafe { &*(udata as *const Mutex<Mempool>) }.try_lock().is_err() {
+                UNDER_LOCK.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let _hook_lock = crate::log::test_log_hook_lock();
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        // The least frame a message has, its payload length pointing far past its end.
+        let frame_len = HEADER_LEN + std::mem::size_of::<u32>();
+        let (pos, _) = mempool.lock().unwrap().alloc(frame_len);
+        mempool.lock().unwrap().write_num(pos + data_pos(), 9999u32);
+        crate::log::set_log_cb(
+            Some(on_log),
+            crate::UData(std::ptr::from_ref(mempool.as_ref()) as *mut libc::c_void),
+        );
+        let _restore = RestoreLogCb;
+
+        let message = Message::from_alloc(&mempool, pos, frame_len);
+
+        assert!(message.is_none());
+        assert_eq!(LINES.load(Ordering::SeqCst), 1, "the refusal is reported once");
+        assert!(!UNDER_LOCK.load(Ordering::SeqCst), "the line was logged with the pool taken");
     }
 
     #[test]
@@ -722,7 +813,7 @@ mod tests {
     fn incompressible_payload_at_limit_stays_uncompressed_and_within_limit() {
         let _lock = settings::test_limits_lock();
         let prev_max = settings::max_message_size();
-        let prev_thr = settings::compress_threshold();
+        let _restore_threshold = RestoreThreshold(settings::compress_threshold());
         assert!(settings::set_max_message_size(65_536));
         assert!(settings::set_compress_threshold(512));
 
@@ -754,7 +845,6 @@ mod tests {
         assert_eq!(&out[..len], payload.as_slice());
 
         assert!(settings::set_max_message_size(prev_max));
-        assert!(settings::set_compress_threshold(prev_thr));
     }
 
     #[test]
@@ -805,7 +895,7 @@ mod tests {
     #[test]
     fn take_data_result_frees_the_message_with_the_read_it_decodes_with() {
         let _lock = settings::test_limits_lock();
-        let prev_threshold = settings::compress_threshold();
+        let _restore_threshold = RestoreThreshold(settings::compress_threshold());
         assert!(settings::set_compress_threshold(32));
         let mempool = Arc::new(Mutex::new(Mempool::new()));
         let raw = Message::new(mempool.clone(), 3, 7, 1, b"raw payload", false).unwrap();
@@ -834,6 +924,65 @@ mod tests {
 
         drop(Message::new(mempool.clone(), 3, 7, 4, b"dropped", false).unwrap());
         assert_eq!(mempool.lock().unwrap().debug_free_count(), before + 4);
-        assert!(settings::set_compress_threshold(prev_threshold));
+    }
+
+    /// `take_data_result` lets the pool go before it reports a refusal: the log callback may go
+    /// back into a sender that takes the same pool.
+    #[test]
+    fn take_data_result_reports_a_refusal_outside_the_pool_lock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        static UNDER_LOCK: AtomicBool = AtomicBool::new(false);
+        static LINES: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            // The log callback is global: lines of other tests come here from their threads.
+            static OWN_THREAD: std::cell::Cell<Option<std::thread::ThreadId>> =
+                const { std::cell::Cell::new(None) };
+        }
+
+        extern "C" fn on_log(msg: *const i8, udata: *mut libc::c_void) {
+            if OWN_THREAD.with(|t| t.get()) != Some(std::thread::current().id()) {
+                return;
+            }
+            let _line = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy();
+            LINES.fetch_add(1, Ordering::SeqCst);
+            // The line is logged on this thread, so a pool still taken here is taken by the read.
+            if unsafe { &*(udata as *const Mutex<Mempool>) }.try_lock().is_err() {
+                UNDER_LOCK.store(true, Ordering::SeqCst);
+            }
+        }
+        struct RestoreLogCb;
+        impl Drop for RestoreLogCb {
+            fn drop(&mut self) {
+                crate::log::clear_log_cb();
+            }
+        }
+
+        // Both test locks, in the order of the tests that take both: the log hook first, the
+        // limits second (the other order deadlocks with a test waiting for the hook lock).
+        let _hook_lock = crate::log::test_log_hook_lock();
+        let _limits = settings::test_limits_lock();
+        let _restore_threshold = RestoreThreshold(settings::compress_threshold());
+        assert!(settings::set_compress_threshold(32));
+        OWN_THREAD.with(|t| t.set(Some(std::thread::current().id())));
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        crate::log::set_log_cb(Some(on_log), crate::UData(std::ptr::from_ref(&*mempool) as *mut libc::c_void));
+        let _restore = RestoreLogCb;
+
+        // Three damaged messages: a payload length past its frame, a compressed one whose
+        // bytes are not a zstd stream, and a frame shorter than its own header and length.
+        let overrun = Message::new(mempool.clone(), 3, 7, 1, b"overrun", false).unwrap();
+        mempool.lock().unwrap().write_num(overrun.mem_alloc_pos + data_pos(), u32::MAX);
+        let not_zstd = Message::new(mempool.clone(), 3, 7, 2, &[0x5Au8; 2048], false).unwrap();
+        assert!(not_zstd.is_compressed());
+        mempool.lock().unwrap().write_data(not_zstd.mem_alloc_pos + data_pos() + std::mem::size_of::<u32>(), &[0u8; 16]);
+        let mut shorter = Message::new(mempool.clone(), 3, 7, 3, b"shorter than told", false).unwrap();
+        shorter.mem_alloc_length = 8;
+
+        let (mut out, mut scratch) = (Vec::new(), Vec::new());
+        for damaged in [overrun, not_zstd, shorter] {
+            assert!(damaged.take_data_result(&mempool, &mut out, &mut scratch).is_err());
+        }
+        assert_eq!(LINES.load(Ordering::SeqCst), 3, "each refusal is reported once");
+        assert!(!UNDER_LOCK.load(Ordering::SeqCst), "a line was logged while the pool was taken");
     }
 }

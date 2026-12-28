@@ -1,6 +1,8 @@
 use crate::bytestream::{FeedOutcome, FrameReadState};
 use crate::hello::{self, Hello, HelloAck, HelloResult};
-use crate::message::{FrameDropReason, Message};
+use crate::message::{AT_LEAST_ONCE_DELIVERY, FrameDropReason};
+#[cfg(test)]
+use crate::message::Message;
 use crate::mempool::Mempool;
 use crate::store::Store;
 use crate::settings::{self, INTERNAL_CHANNEL_TOPIC};
@@ -34,8 +36,14 @@ use self::read::*;
 /// and `receive_thread`. Created once on first frame and kept across reconnects.
 struct PeerSlot {
     connection_key: i32,
+    /// The topic of the sender's hello: the `from` of its frames and of the listener's reports
+    /// on it. Set once, on first sight of the key.
+    sender_topic: Arc<CString>,
     mempool: Arc<Mutex<Mempool>>,
     state: Mutex<PeerState>,
+    /// The queue under `state` is not empty. Set and cleared under that lock, read without
+    /// it: a slot with nothing queued costs the receive thread a load, not a take of the lock.
+    has_messages: std::sync::atomic::AtomicBool,
     /// Replay filter for this peer: the highest number accepted from any of its TCPs, so a
     /// resend on a new TCP is not delivered twice while the stored ack lags. Lowered only by
     /// a store reset. Written and read by the stream thread alone; atomic only because the
@@ -44,12 +52,59 @@ struct PeerSlot {
 }
 
 enum QueuedFrame {
-    Message(Message),
+    Message(QueuedMessage),
     DroppedOversized { number_mess: u64 },
 }
 
+/// A frame of its slot's pool on its way to the receive thread: the header the frame reader
+/// read, and the place of the frame's bytes. The pool is the slot's, known on both sides of the
+/// hand-over, so no handle of it goes with the frame: whoever lets go of a frame gives it back
+/// through `slot.mempool`, under that lock.
+struct QueuedMessage {
+    number_mess: u64,
+    listener_topic_key: i32,
+    flags: u8,
+    mem_pos: usize,
+    mem_len: usize,
+}
+
+impl QueuedMessage {
+    fn at_least_once_delivery(&self) -> bool {
+        self.flags & AT_LEAST_ONCE_DELIVERY > 0
+    }
+
+    /// [`Message::free`]: the frame goes back to its pool, once.
+    fn free(&self, mempool: &Mutex<Mempool>) {
+        if let Ok(mut mp) = mempool.lock() {
+            mp.free(self.mem_pos, self.mem_len);
+        }
+    }
+
+    /// [`Message::take_data_result`] for a frame of `mempool`: the payload in `out`, the frame
+    /// back in the pool under the one take of it, which ends before the payload is unpacked or
+    /// a refusal is reported.
+    fn take_data_result(self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+        let (pos, len) = (self.mem_pos, self.mem_len);
+        crate::message::Message::decode_in_pool(mempool, pos, len, self.flags, Some(&mut |mp| mp.free(pos, len)), out, scratch)
+    }
+
+    /// The payload of the frame, which stays queued: [`Message::get_data_result`] for it (tests).
+    #[cfg(test)]
+    fn get_data(&self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+        crate::message::Message::decode_in_pool(mempool, self.mem_pos, self.mem_len, self.flags, None, out, scratch)
+    }
+
+    /// A frame as a sender makes one: what the tests of the receive path queue.
+    #[cfg(test)]
+    fn new(mempool: &Arc<Mutex<Mempool>>, listener_topic_key: i32, number_mess: u64, data: &[u8], at_least_once: bool) -> Option<Self> {
+        let message = Message::new(mempool.clone(), 0, listener_topic_key, number_mess, data, at_least_once)?;
+        let (flags, mem_pos, mem_len) = message.frame_place();
+        std::mem::forget(message);
+        Some(Self { number_mess, listener_topic_key, flags, mem_pos, mem_len })
+    }
+}
+
 struct PeerState {
-    sender_topic: Arc<CString>,
     /// Queued frames waiting for `receive_thread`.
     messages: Vec<QueuedFrame>,
     /// Highest number delivered to the callback: the ack to save.
@@ -62,12 +117,13 @@ struct PeerState {
 }
 
 impl PeerSlot {
-    fn new(connection_key: i32) -> Arc<Self> {
+    fn new(connection_key: i32, topic: &str) -> Arc<Self> {
         Arc::new(Self {
             connection_key,
+            sender_topic: topic_cstring(topic),
             mempool: Arc::new(Mutex::new(Mempool::new())),
+            has_messages: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(PeerState {
-                sender_topic: topic_cstring(""),
                 messages: Vec::new(),
                 last_mess_num: 0,
                 last_mess_num_saved: 0,
@@ -76,6 +132,22 @@ impl PeerSlot {
             }),
             cursor: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Queue `frame` for the receive thread, as a flush of the stream thread does (tests).
+    #[cfg(test)]
+    fn queue(&self, frame: QueuedFrame) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.queue_locked(&mut state, frame);
+    }
+
+    /// [`Self::queue`] on a queue the caller has locked (tests).
+    #[cfg(test)]
+    fn queue_locked(&self, state: &mut PeerState, frame: QueuedFrame) {
+        if state.messages.is_empty() {
+            self.has_messages.store(true, Ordering::Release);
+        }
+        state.messages.push(frame);
     }
 }
 
@@ -251,7 +323,9 @@ enum Conn {
         tcp: TcpStream,
         accepted_at: std::time::Instant,
         /// Hello frame under reading: `buf[..filled]` is what arrived so far.
-        buf: [u8; hello::HELLO_FRAME_LEN],
+        /// Outside the enum: of its three kinds this is the wide one, and every readiness
+        /// of a bound TCP moved a copy of the widest through the stack.
+        buf: Box<[u8; hello::HELLO_FRAME_LEN]>,
         filled: usize,
     },
     Bound {
@@ -295,6 +369,10 @@ struct Conns {
     awaiting_count: usize,
     /// Connections in `Conn::WritingAck`.
     writing_acks: usize,
+    /// The half-open connections by index, both kinds, in no order: a hello frame still
+    /// awaited, an ack still going out. In once, from `accept` to bound or closed. The
+    /// handshake timeouts are looked for here, not through every connection of the listener.
+    half_open: Vec<usize>,
     /// Socket read buffer of `read_conn`: taken once per poll event, not zeroed on the stack.
     read_scratch: Vec<u8>,
     /// Frames of one `read_conn` on their way to the receive thread.
@@ -311,6 +389,7 @@ impl Default for Conns {
             accepted: 0,
             awaiting_count: 0,
             writing_acks: 0,
+            half_open: Vec::new(),
             read_scratch: vec![0; settings::LISTENER_READ_BUFFER_SIZE],
             read_queue: Vec::with_capacity(settings::LISTENER_RECEIVE_FLUSH_BATCH),
         }
@@ -344,7 +423,15 @@ impl Conns {
         self.freed.push(token.0);
     }
 
+    /// `ix` is bound or closed: no longer half-open.
+    fn forget_half_open(&mut self, ix: usize) {
+        if let Some(k) = self.half_open.iter().position(|&i| i == ix) {
+            self.half_open.swap_remove(k);
+        }
+    }
+
     /// The open TCPs.
+    #[cfg(test)]
     fn live(&self) -> impl Iterator<Item = &Conn> {
         self.slots.iter().flatten()
     }
@@ -353,6 +440,11 @@ impl Conns {
     /// given to new TCPs.
     pub(super) fn end_of_events(&mut self) {
         self.free.append(&mut self.freed);
+        debug_assert_eq!(
+            self.awaiting_count + self.writing_acks,
+            self.half_open.len(),
+            "half-open connections: the list and the counts went apart"
+        );
     }
 
     #[cfg(test)]
@@ -568,9 +660,12 @@ impl Listener {
                 let mut topic_cache = TopicCache::new(&listener_topic_);
                 while !is_close_.load(Ordering::Acquire){
                     let (lock, cvar) = &*receive_thread_cvar_;
-                    let mut has_new_mess;
-                    {
+                    // Frames waiting: the pass starts at once, without the lock of the wake-up.
+                    let mut has_new_mess = peers_recv.has_pending();
+                    if !has_new_mess {
                         let mut _started = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        // A flush ends with its queue, before it wakes: one that ended since
+                        // the check above is seen under the lock.
                         has_new_mess = peers_recv.has_pending();
                         if !has_new_mess{
                             *_started = false;
@@ -592,15 +687,21 @@ impl Listener {
                             topic_cache = TopicCache::new(&listener_topic_);
                         }
                         do_receive_cb(&peers_recv, &listener_topic_, &mut topic_cache, &internal_topic_key_recv, &is_close_, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata, &mut batch);
-                        // A large message grew the buffers; the small ones after it do not need
-                        // the memory. The batch is sized in frames.
-                        release_large_buffers(
-                            &mut [&mut buff_data, &mut decomp_scratch],
-                            settings::LISTENER_DECODE_BUFFER_KEEP,
-                        );
-                        // A batch of up to one flush keeps its allocation for the next pass, where
-                        // it becomes its slot's queue; what a burst left goes back.
-                        release_large_buffers(&mut [&mut batch], settings::LISTENER_RECEIVE_FLUSH_BATCH);
+                        // Caught up: nothing is waiting any more. While frames keep coming the
+                        // buffers stay as they are: released after every pass, a large message
+                        // would have the next one page its room in again, and a queue fed faster
+                        // than it is taken would see its batch shrunk and grown on every pass.
+                        if !peers_recv.has_pending() {
+                            // A large message grew the buffers; the small ones after it do not
+                            // need the memory.
+                            release_large_buffers(
+                                &mut [&mut buff_data, &mut decomp_scratch],
+                                settings::LISTENER_DECODE_BUFFER_KEEP,
+                            );
+                            // A batch of up to one flush keeps its allocation for the next pass,
+                            // where it becomes its slot's queue; what a burst left goes back.
+                            release_large_buffers(&mut [&mut batch], settings::LISTENER_RECEIVE_FLUSH_BATCH);
+                        }
                     }
                     let ctime = common::current_time_ms();
                     if !is_close_.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
@@ -753,20 +854,26 @@ fn flush_received_messages(
     if mess_buff.is_empty() {
         return;
     }
-    let (lock, cvar) = &**receive_thread_cvar;
-    let mut started = lock.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         // Counted with the queue, under its lock: a second flush into a queue not taken yet
         // adds nothing, and the receive thread takes the queue and uncounts it as one.
         if state.messages.is_empty() {
+            slot.has_messages.store(true, Ordering::Release);
             peers.queued();
+            // An empty queue takes the frames with the buffer they are in: its allocation
+            // goes to the receive thread with them and comes back with the next pass, instead
+            // of being copied into flush by flush.
+            std::mem::swap(&mut state.messages, mess_buff);
+        } else {
+            state.messages.append(mess_buff);
         }
-        state.messages.append(mess_buff);
     }
+    let (lock, cvar) = &**receive_thread_cvar;
     // Always wake: skipping notify when *started is already true can miss
     // the receive thread entering wait_timeout → ~LISTENER wait spikes.
-    *started = true;
+    // The queue is let go first: the lock of the wake-up is not held over a slot's.
+    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
     cvar.notify_one();
 }
 

@@ -51,6 +51,45 @@ pub enum FeedOutcome {
     Shutdown,
 }
 
+/// Bytes that are not a frame, as [`FrameReadState::feed_locked`] hands them back: the caller
+/// logs them once it holds no pool lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FeedRefused {
+    /// Wire frame length `0`, past `max_message_size`, or below the least a message has.
+    Length(usize),
+    /// A frame of the ping length whose body is not a ping.
+    NotAPing,
+    /// A frame whose payload length does not fit the frame: the frame freed by the header read.
+    PayloadOverrunsAlloc { need: usize, have: usize },
+}
+
+impl FeedRefused {
+    /// The log line of the refusal.
+    pub(crate) fn log_line(&self) -> String {
+        match self {
+            Self::Length(len) if *len > settings::max_message_size() => format!(
+                "invalid bytestream length: {} (max {})",
+                len,
+                settings::max_message_size()
+            ),
+            Self::Length(0) => format!("invalid bytestream length: 0 (max {})", settings::max_message_size()),
+            Self::Length(len) => format!(
+                "invalid bytestream length: {} (min {})",
+                len,
+                HEADER_LEN + std::mem::size_of::<u32>()
+            ),
+            Self::PayloadOverrunsAlloc { need, have } => {
+                format!("message payload overruns alloc: need {}, have {}", need, have)
+            }
+            Self::NotAPing => format!(
+                "message too short: {} (min {})",
+                hello::PING_BODY_LEN,
+                HEADER_LEN + std::mem::size_of::<u32>()
+            ),
+        }
+    }
+}
+
 impl Default for FrameReadState {
     fn default() -> Self {
         Self::new()
@@ -117,48 +156,67 @@ impl FrameReadState {
     /// Body of a frame of the ping length. By its magic it is a ping, or no message at all: a
     /// data frame is never that short. The reader closes the connection on the latter, as it
     /// did before the ping existed.
-    fn feed_ping(&mut self, data: &[u8]) -> (usize, FeedOutcome) {
+    fn feed_ping(&mut self, data: &[u8]) -> (usize, FeedOutcome, Option<FeedRefused>) {
         if data.is_empty() {
-            return (0, FeedOutcome::NeedMore);
+            return (0, FeedOutcome::NeedMore, None);
         }
         let take = (hello::PING_BODY_LEN - self.ping_got as usize).min(data.len());
         let start = self.ping_got as usize;
         self.ping_buf[start..start + take].copy_from_slice(&data[..take]);
         self.ping_got += take as u8;
         if (self.ping_got as usize) < hello::PING_BODY_LEN {
-            return (take, FeedOutcome::NeedMore);
+            return (take, FeedOutcome::NeedMore, None);
         }
         let body = self.ping_buf;
         *self = Self::new();
         if hello::is_ping_body(&body) {
-            return (take, FeedOutcome::Ping);
+            return (take, FeedOutcome::Ping, None);
         }
-        print_error!(&format!(
-            "message too short: {} (min {})",
-            hello::PING_BODY_LEN,
-            HEADER_LEN + std::mem::size_of::<u32>()
-        ));
-        (take, FeedOutcome::Shutdown)
+        // Reported by the caller, outside the pool it holds.
+        (take, FeedOutcome::Shutdown, Some(FeedRefused::NotAPing))
     }
 
     /// Consume a prefix of `data`. Returns bytes used and whether a frame finished,
     /// more input is needed, or the stream should be closed.
+    #[cfg(test)]
     pub fn feed(&mut self, data: &[u8], mempool: &Arc<Mutex<Mempool>>) -> (usize, FeedOutcome) {
         if data.is_empty() {
             return (0, FeedOutcome::NeedMore);
         }
+        let Ok(mut mp) = mempool.lock() else {
+            print_error!("FrameReadState: mempool lock poisoned");
+            *self = Self::new();
+            return (0, FeedOutcome::Shutdown);
+        };
+        let (consumed, outcome, refused) = self.feed_locked(data, &mut mp);
+        drop(mp);
+        if let Some(refused) = refused {
+            print_error!(&refused.log_line());
+        }
+        (consumed, outcome)
+    }
+
+    /// [`Self::feed`] under a pool the caller has taken and keeps, as a reader does across a
+    /// whole read: the frame is allocated and written under it and nothing else is, so the
+    /// reader lets go of it around its own logging, replies and hand-overs and takes it again.
+    /// Bytes that are not a frame come back in the third element: the caller logs them once
+    /// the pool is let go, the log callback does not run under the pool's lock. The outcome is
+    /// the same as `feed` would give, in the same call.
+    pub(crate) fn feed_locked(&mut self, data: &[u8], mp: &mut Mempool) -> (usize, FeedOutcome, Option<FeedRefused>) {
+        if data.is_empty() {
+            return (0, FeedOutcome::NeedMore, None);
+        }
         let mut consumed = 0usize;
 
         if self.skip_remaining > 0 {
-            return self.feed_skip(data);
+            let (used, outcome) = self.feed_skip(data);
+            return (used, outcome, None);
         }
 
         if self.in_ping {
             return self.feed_ping(data);
         }
 
-        // Set when this call allocated the payload: the pool is still taken for its first bytes.
-        let mut pool = None;
         if self.msize == 0 {
             let need = 4 - self.hdr_got as usize;
             let take = need.min(data.len());
@@ -167,24 +225,12 @@ impl FrameReadState {
             self.hdr_got += take as u8;
             consumed += take;
             if self.hdr_got < 4 {
-                return (consumed, FeedOutcome::NeedMore);
+                return (consumed, FeedOutcome::NeedMore, None);
             }
             let msg_len = u32::from_be_bytes(self.hdr) as usize;
-            if msg_len == 0 {
-                print_error!(&format!(
-                    "invalid bytestream length: {} (max {})",
-                    msg_len,
-                    settings::max_message_size()
-                ));
-                *self = Self::new();
-                return (consumed, FeedOutcome::Shutdown);
-            }
+            // The log line goes back with the outcome, not out from under the pool: the same
+            // three refusals as before, and an oversized frame still drained for its number.
             if msg_len > settings::max_message_size() {
-                print_error!(&format!(
-                    "invalid bytestream length: {} (max {})",
-                    msg_len,
-                    settings::max_message_size()
-                ));
                 // If the frame is large enough to contain a u64 message number, drain
                 // its body without allocating so the listener can advance the cursor,
                 // report the drop, and keep reading subsequent frames on the same TCP.
@@ -192,59 +238,32 @@ impl FrameReadState {
                     self.skip_remaining = msg_len;
                     self.skip_num_got = 0;
                     let (used, outcome) = self.feed_skip(&data[consumed..]);
-                    return (consumed + used, outcome);
+                    return (consumed + used, outcome, Some(FeedRefused::Length(msg_len)));
                 }
                 *self = Self::new();
-                return (consumed, FeedOutcome::Shutdown);
+                return (consumed, FeedOutcome::Shutdown, Some(FeedRefused::Length(msg_len)));
             }
             if msg_len == hello::PING_BODY_LEN {
                 self.in_ping = true;
                 self.ping_got = 0;
-                let (used, outcome) = self.feed_ping(&data[consumed..]);
-                return (consumed + used, outcome);
+                let (used, outcome, refused) = self.feed_ping(&data[consumed..]);
+                return (consumed + used, outcome, refused);
             }
-            // A frame without room for the wire header is not a message: refused before it
-            // is allocated, and before the pool is taken, so that the log callback does not
-            // run under the pool's lock.
-            if msg_len < HEADER_LEN + std::mem::size_of::<u32>() {
-                print_error!(&format!(
-                    "invalid bytestream length: {} (min {})",
-                    msg_len,
-                    HEADER_LEN + std::mem::size_of::<u32>()
-                ));
+            if msg_len == 0 || msg_len < HEADER_LEN + std::mem::size_of::<u32>() {
                 *self = Self::new();
-                return (consumed, FeedOutcome::Shutdown);
+                return (consumed, FeedOutcome::Shutdown, Some(FeedRefused::Length(msg_len)));
             }
-            let Ok(mut mp) = mempool.lock() else {
-                print_error!("FrameReadState: mempool lock poisoned");
-                *self = Self::new();
-                return (consumed, FeedOutcome::Shutdown);
-            };
             let (mem_pos, mem_alloc_length) = mp.alloc(msg_len);
             assert_eq!(msg_len, mem_alloc_length);
             self.msize = msg_len;
             self.mem_pos = mem_pos;
             self.mem_fill = 0;
-            pool = Some(mp);
         }
 
         let rest = &data[consumed..];
         let remain = self.msize - self.mem_fill;
         let take = remain.min(rest.len());
         if take > 0 {
-            // One take of the pool for a frame that starts in this call: the allocation and
-            // its first bytes. A frame continued from an earlier call takes the pool here.
-            let mut mp = match pool.take() {
-                Some(mp) => mp,
-                None => match mempool.lock() {
-                    Ok(mp) => mp,
-                    Err(_) => {
-                        print_error!("FrameReadState: mempool lock poisoned");
-                        self.abort(mempool);
-                        return (consumed, FeedOutcome::Shutdown);
-                    }
-                },
-            };
             mp.write_data(self.mem_pos + self.mem_fill, &rest[..take]);
             self.mem_fill += take;
             consumed += take;
@@ -253,17 +272,16 @@ impl FrameReadState {
                 // bytes: the message built from it does not take the pool for it again.
                 let mem_pos = self.mem_pos;
                 let mem_len = self.msize;
-                let header = FrameHeader::read(&mut mp, mem_pos, mem_len);
-                drop(mp);
+                let header = FrameHeader::read(mp, mem_pos, mem_len);
                 *self = Self::new();
                 return match header {
-                    Some(header) => (consumed, FeedOutcome::Frame { mem_pos, mem_len, header }),
-                    // Not a message: reported, the frame freed by the read.
-                    None => (consumed, FeedOutcome::Shutdown),
+                    Ok(header) => (consumed, FeedOutcome::Frame { mem_pos, mem_len, header }, None),
+                    // Not a message: the frame freed by the read, the line logged by the caller.
+                    Err(refused) => (consumed, FeedOutcome::Shutdown, Some(refused)),
                 };
             }
         }
-        (consumed, FeedOutcome::NeedMore)
+        (consumed, FeedOutcome::NeedMore, None)
     }
 }
 
@@ -862,56 +880,6 @@ mod tests {
         }
         let (mem_pos, _) = mp.lock().unwrap().alloc(4);
         assert_eq!(mem_pos, 0);
-    }
-
-    /// The line about a frame too short for a header is not logged under the pool lock: the
-    /// log callback may go back into a sender that takes the same pool.
-    #[test]
-    fn too_short_frame_is_reported_without_the_pool_lock() {
-        static UNDER_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        static LOG_LINES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        thread_local! {
-            // The log callback is global: lines of other tests come here from their threads.
-            static OWN_THREAD: std::cell::Cell<Option<std::thread::ThreadId>> =
-                const { std::cell::Cell::new(None) };
-        }
-
-        extern "C" fn on_log(_msg: *const i8, udata: *mut std::ffi::c_void) {
-            if OWN_THREAD.with(|t| t.get()) != Some(std::thread::current().id()) {
-                return;
-            }
-            let mp = unsafe { &*(udata as *const Arc<Mutex<Mempool>>) };
-            LOG_LINES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if mp.try_lock().is_err() {
-                UNDER_LOCK.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-        }
-        struct RestoreLogCb;
-        impl Drop for RestoreLogCb {
-            fn drop(&mut self) {
-                crate::log::clear_log_cb();
-            }
-        }
-
-        let _hook_lock = crate::log::test_log_hook_lock();
-        OWN_THREAD.with(|t| t.set(Some(std::thread::current().id())));
-        let mp = mp();
-        crate::log::set_log_cb(
-            Some(on_log),
-            crate::UData(std::ptr::from_ref(&mp) as *mut std::ffi::c_void),
-        );
-        let _restore = RestoreLogCb;
-
-        let mut st = FrameReadState::new();
-        let body_len = HEADER_LEN + 3;
-        let mut wire = (body_len as u32).to_be_bytes().to_vec();
-        wire.resize(4 + body_len, 0x11);
-        assert_eq!(st.feed(&wire, &mp), (4, FeedOutcome::Shutdown));
-        assert_eq!(LOG_LINES.load(std::sync::atomic::Ordering::SeqCst), 1, "the too short frame is not reported");
-        assert!(
-            !UNDER_LOCK.load(std::sync::atomic::Ordering::SeqCst),
-            "the line was logged while the pool was taken"
-        );
     }
 
     #[test]

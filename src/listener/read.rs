@@ -38,9 +38,7 @@ impl Slots {
         if let Some(slot) = self.entries.get(&connection_key) {
             return Some((slot.clone(), start_session(slot, ctx)));
         }
-        let slot = PeerSlot::new(connection_key);
-        slot.state.lock().unwrap_or_else(|e| e.into_inner()).sender_topic =
-            topic_cstring(hello.topic());
+        let slot = PeerSlot::new(connection_key, hello.topic());
         ctx.peers.push(slot.clone());
         let start = start_session(&slot, ctx);
         self.entries.insert(connection_key, slot.clone());
@@ -48,20 +46,41 @@ impl Slots {
     }
 }
 
+/// Why `read_conn` let go of the slot's pool between two frames of one read.
+enum PoolPause {
+    /// The read is used up, or the frame reader waits for more bytes.
+    Read,
+    /// A ping came in: a pong is due.
+    Pong,
+    /// The queue of frames goes to the receive thread, full or ended by an oversized frame.
+    /// The log line of a wire length that is no frame goes first, if the frame reader left one.
+    Flush(Option<String>),
+    /// The stream is to be closed. The log line says why, when the frame reader said.
+    Close(Option<String>),
+}
+
 /// Read everything available on a bound TCP into its slot. Returns `false` once the TCP is done.
-/// The slot's replay cursor (`PeerSlot::cursor`) is read and moved here and in `start_session`,
-/// both on the stream thread. `scratch` and `mess_buff`
+/// The slot's pool is taken for the frames of one read at a time and let go around everything
+/// that is not the frame reader's own work: a log line, a pong, the hand-over to the receive
+/// thread, which takes the slot's lock there and the pool when it decodes.
+/// The slot's replay cursor (`PeerSlot::cursor`) is read here on the way in and written on the
+/// way out; it is moved here and in `start_session`, both on the stream thread.
+/// `scratch` and `mess_buff`
 /// are the stream thread's buffers (`Conns`), reused event to event: `scratch` is the read buffer
 /// of `LISTENER_READ_BUFFER_SIZE`, `mess_buff` the queue of frames, empty on entry and on exit.
 pub(super) fn read_conn(tcp: &mut TcpStream,
-             slot: &Arc<PeerSlot>,
+             slot: &PeerSlot,
              frame: &mut FrameReadState,
              scratch: &mut [u8],
              mess_buff: &mut Vec<QueuedFrame>,
              ctx: &ReadCtx) -> bool {
     let ReadCtx { receive_thread_cvar, internal_topic_key, .. } = ctx;
     let mempool = &slot.mempool;
-    let cursor = &slot.cursor;
+    // Read once for the frames of this call, not once per frame: a change of the internal
+    // topic takes effect on the next read.
+    let internal_topic_key = internal_topic_key.load(Ordering::Relaxed);
+    // Only this thread moves the cursor: what it saw by the end of the call is stored once.
+    let mut seen = slot.cursor.load(Ordering::Relaxed);
     let mut is_shutdown = false;
     loop {
         let n = match tcp.read(scratch) {
@@ -84,67 +103,101 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
             }
         };
         let mut off = 0;
-        while off < n {
-            let (used, outcome) = frame.feed(&scratch[off..n], mempool);
-            if used == 0 {
-                break;
-            }
-            off += used;
-            match outcome {
-                FeedOutcome::NeedMore => break,
-                FeedOutcome::Ping => {
+        while off < n && !is_shutdown {
+            let pause = 'pool: {
+                let Ok(mut mp) = mempool.lock() else {
+                    print_error!("read_conn: mempool lock poisoned");
+                    is_shutdown = true;
+                    break 'pool PoolPause::Close(None);
+                };
+                loop {
+                    let (used, outcome, refused) = frame.feed_locked(&scratch[off..n], &mut mp);
+                    if used == 0 {
+                        break 'pool PoolPause::Read;
+                    }
+                    off += used;
+                    // Logged by the caller, once the pool is let go.
+                    let log = refused.map(|refused| refused.log_line());
+                    match outcome {
+                        // An oversized frame is refused by its length alone, before its number
+                        // arrives: the line goes out now, it is not reported a second time.
+                        FeedOutcome::NeedMore => {
+                            break 'pool match log {
+                                Some(log) => PoolPause::Flush(Some(log)),
+                                None => PoolPause::Read,
+                            };
+                        }
+                        FeedOutcome::Ping => break 'pool PoolPause::Pong,
+                        FeedOutcome::Shutdown => break 'pool PoolPause::Close(log),
+                        FeedOutcome::TooLarge { number_mess } => {
+                            seen = seen.max(number_mess);
+                            mess_buff.push(QueuedFrame::DroppedOversized { number_mess });
+                            break 'pool PoolPause::Flush(log);
+                        }
+                        // The header came with the frame, read under the take of the pool that
+                        // wrote its last bytes. A frame that is no message (`Shutdown`) is
+                        // freed and reported by the frame reader already.
+                        FeedOutcome::Frame { mem_pos, mem_len, header } => {
+                            // Every frame of a connection carries the `connection_key` of its
+                            // hello-ack. One with another key is not this sender's: it is not
+                            // delivered and does not move the ack cursor, and the connection is
+                            // closed so the sender reconnects and gets its key again.
+                            if header.connection_key != slot.connection_key {
+                                mp.free(mem_pos, mem_len);
+                                break 'pool PoolPause::Close(Some(format!(
+                                    "frame #{} with connection_key {} on the connection of connection_key {}: closed",
+                                    header.number_mess,
+                                    header.connection_key,
+                                    slot.connection_key
+                                )));
+                            }
+                            let internal = is_internal_message(header.listener_topic_key, internal_topic_key);
+                            // Replay filter is for application payloads. Internal subscribe/unsubscribe
+                            // events must still run after a peer restarts (message numbers reset to 1)
+                            // or the same peer reconnects with a new TCP session.
+                            if !internal && header.number_mess <= seen {
+                                mp.free(mem_pos, mem_len);
+                                continue;
+                            }
+                            if advances_ack_cursor(header.listener_topic_key, internal_topic_key, header.flags & AT_LEAST_ONCE_DELIVERY > 0)
+                                && header.number_mess > seen
+                            {
+                                seen = header.number_mess;
+                            }
+                            mess_buff.push(QueuedFrame::Message(QueuedMessage {
+                                number_mess: header.number_mess,
+                                listener_topic_key: header.listener_topic_key,
+                                flags: header.flags,
+                                mem_pos,
+                                mem_len,
+                            }));
+                            if mess_buff.len() >= settings::LISTENER_RECEIVE_FLUSH_BATCH {
+                                break 'pool PoolPause::Flush(None);
+                            }
+                        }
+                    }
+                }
+            };
+            match pause {
+                PoolPause::Read => break,
+                PoolPause::Pong => {
                     // The sender keeps the connection from idling; the same frame back proves the
                     // listener is there. A pong that does not fit the socket is lost: the next
                     // ping gets its own.
                     let mut sent = 0;
                     let _ = push_hello_ack(tcp, hello::ping_frame(), &mut sent);
                 }
-                FeedOutcome::Shutdown => {
-                    is_shutdown = true;
-                    break;
-                }
-                FeedOutcome::TooLarge { number_mess } => {
-                    cursor.fetch_max(number_mess, Ordering::Relaxed);
-                    mess_buff.push(QueuedFrame::DroppedOversized { number_mess });
+                PoolPause::Flush(log) => {
+                    if let Some(line) = log {
+                        print_error!(&line);
+                    }
                     flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.peers);
                 }
-                // The header came with the frame, read under the take of the pool that wrote
-                // its last bytes. A frame that is no message (`Shutdown`) is freed and reported
-                // there already.
-                FeedOutcome::Frame { mem_pos, mem_len, header } => {
-                    let mess = Message::from_header(mempool, mem_pos, mem_len, header);
-                    // Every frame of a connection carries the `connection_key` of its hello-ack.
-                    // One with another key is not this sender's: it is not delivered and does
-                    // not move the ack cursor, and the connection is closed so the sender
-                    // reconnects and gets its key again.
-                    if header.connection_key != slot.connection_key {
-                        print_error!(&format!(
-                            "frame #{} with connection_key {} on the connection of connection_key {}: closed",
-                            header.number_mess,
-                            header.connection_key,
-                            slot.connection_key
-                        ));
-                        mess.free(mempool);
-                        is_shutdown = true;
-                        break;
+                PoolPause::Close(log) => {
+                    if let Some(line) = log {
+                        print_error!(&line);
                     }
-                    let internal = is_internal_message(&mess, internal_topic_key);
-                    // Replay filter is for application payloads. Internal subscribe/unsubscribe
-                    // events must still run after a peer restarts (message numbers reset to 1)
-                    // or the same peer reconnects with a new TCP session.
-                    let seen = cursor.load(Ordering::Relaxed);
-                    if internal || mess.number_mess > seen {
-                        // Only this thread moves the cursor: a plain store past what it read.
-                        if advances_ack_cursor(&mess, internal_topic_key) && mess.number_mess > seen {
-                            cursor.store(mess.number_mess, Ordering::Relaxed);
-                        }
-                        mess_buff.push(QueuedFrame::Message(mess));
-                        if mess_buff.len() >= settings::LISTENER_RECEIVE_FLUSH_BATCH {
-                            flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.peers);
-                        }
-                    } else {
-                        mess.free(mempool);
-                    }
+                    is_shutdown = true;
                 }
             }
         }
@@ -152,6 +205,7 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
             break;
         }
     }
+    slot.cursor.store(seen, Ordering::Relaxed);
     flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.peers);
     !is_shutdown
 }
@@ -189,6 +243,7 @@ pub(super) fn start_session(slot: &PeerSlot, ctx: &ReadCtx) -> SessionStart {
             ));
             if !state.messages.is_empty() {
                 ctx.peers.dequeued();
+                slot.has_messages.store(false, Ordering::Release);
             }
             for f in state.messages.drain(..) {
                 if let QueuedFrame::Message(m) = f {
@@ -224,7 +279,8 @@ pub(super) fn update_last_mess_number(peers: &PeerList,
                            status_emitter: &StatusEmitter,
                            is_close: &Arc<AtomicBool>){
     let snapshot = peers.snapshot();
-    let mut updates: Vec<(Arc<PeerSlot>, u64, u64, u64, Arc<CString>)> = Vec::new();
+    // (slot, ack saved, ack to save, epoch)
+    let mut updates: Vec<(Arc<PeerSlot>, u64, u64, u64)> = Vec::new();
     for slot in snapshot.iter() {
         let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         if slot.connection_key >= 0
@@ -236,7 +292,6 @@ pub(super) fn update_last_mess_number(peers: &PeerList,
                 state.last_mess_num_saved,
                 state.last_mess_num,
                 state.epoch,
-                state.sender_topic.clone(),
             ));
         }
     }
@@ -248,24 +303,24 @@ pub(super) fn update_last_mess_number(peers: &PeerList,
     // Store errors, reported after the store lock is released with no status deferral left on
     // this thread: the log callback may call back into the store, and a status it raises is
     // delivered at once.
-    let mut failed: Vec<(Arc<PeerSlot>, Arc<CString>, String)> = Vec::new();
+    let mut failed: Vec<(Arc<PeerSlot>, String)> = Vec::new();
     {
         let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
-        for (slot, saved, last_mess_num, epoch, sender_topic) in updates {
+        for (slot, saved, last_mess_num, epoch) in updates {
             let connection_key = slot.connection_key;
             match db.set_last_mess_number_from_listener(connection_key, saved, last_mess_num) {
                 Ok(written) => succeeded.push((slot, epoch, written.then_some(last_mess_num))),
-                Err(err) => failed.push((slot, sender_topic, err.to_string())),
+                Err(err) => failed.push((slot, err.to_string())),
             }
         }
     }
-    for (slot, sender_topic, err_s) in failed {
+    for (slot, err_s) in failed {
         print_error!(&format!("couldn't db.set_last_mess_number: {}", err_s));
         if !is_close.load(Ordering::Acquire) && status_emitter.is_enabled() {
             let ck = slot.connection_key.to_string();
             status_emitter.emit_msg(
                 LNR_LISTENER_STORE_ERROR,
-                sender_topic.to_str().unwrap_or(""),
+                slot.sender_topic.to_str().unwrap_or(""),
                 "",
                 StatusMsg::SetLastMessNumberFromListener,
                 &[&ck, &err_s],
@@ -290,7 +345,7 @@ pub(super) fn update_last_mess_number(peers: &PeerList,
 
 /// Stored ack of `slot`, `None` on a store error (reported).
 fn get_last_mess_number(db: &mut dyn Store, slot: &PeerSlot, ctx: &ReadCtx) -> Option<u64> {
-    let sender_topic = slot.state.lock().unwrap_or_else(|e| e.into_inner()).sender_topic.clone();
+    let sender_topic = &slot.sender_topic;
     match db.get_last_mess_number_for_listener(slot.connection_key){
         Ok(num)=>{
             Some(num)

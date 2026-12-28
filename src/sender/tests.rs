@@ -1351,6 +1351,8 @@ fn peer_readable_closes_an_idle_stream_whose_peer_closed_before_writing() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn close_streams_saves_the_frame_a_blocked_write_left_and_the_rest() {
+    // Frames past the limit a test of the receive path sets while it holds this lock.
+    let _limits = crate::settings::test_limits_lock();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     // Peer never reads: a big write fills the socket buffers and has no room.
@@ -2191,6 +2193,67 @@ fn sender_with_listed_peers(name: &str, peers: usize) -> (Sender, Vec<String>) {
     (sender, addrs)
 }
 
+/// A peer that does not list a topic asked of it: the line about the dropped route reaches
+/// `log_cb` after the lock of the refused routes is released. The callback may call back into
+/// the library and take the lock itself.
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_dropped_route_is_logged_without_the_refused_lock() {
+    use crate::UData;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    static UNDER_LOCK: AtomicBool = AtomicBool::new(false);
+    static DROPPED_LINES: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        // The log callback is global: lines of other tests come here from their threads.
+        static OWN_THREAD: std::cell::Cell<Option<std::thread::ThreadId>> =
+            const { std::cell::Cell::new(None) };
+    }
+    struct RestoreLogCb;
+    impl Drop for RestoreLogCb {
+        fn drop(&mut self) {
+            crate::log::clear_log_cb();
+        }
+    }
+
+    extern "C" fn on_log(msg: *const i8, udata: *mut libc::c_void) {
+        if OWN_THREAD.with(|t| t.get()) != Some(std::thread::current().id()) {
+            return;
+        }
+        let line = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+        if !line.contains("route dropped") {
+            return;
+        }
+        DROPPED_LINES.fetch_add(1, Ordering::SeqCst);
+        let ctx = unsafe { &*(udata as *const WriteCtx) };
+        // The line is logged on this thread: a lock still taken here is taken by `connected`.
+        if ctx.peers.refused.try_lock().is_err() {
+            UNDER_LOCK.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let _hook_lock = crate::log::test_log_hook_lock();
+    OWN_THREAD.with(|t| t.set(Some(std::thread::current().id())));
+    let ctx = idle_ctx("sender_route_dropped_outside_lock");
+    let addr = "127.0.0.1:1000";
+    ctx.peers.unverified.lock().unwrap().insert((0, "t_gone".to_owned()));
+    // The peer lists `t_peer`, not `t_gone`.
+    let mut ack = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
+    assert!(ack.push_topic(70, "t_peer"));
+    let wire = Arc::new(Mutex::new(PeerWire::new(&ack, ctx.topic_keys.clone())));
+    crate::log::set_log_cb(Some(on_log), UData(std::ptr::from_ref(&ctx) as *mut libc::c_void));
+    let _restore = RestoreLogCb;
+
+    ctx.peers.connected(0, addr, &ack, &wire);
+
+    assert_eq!(DROPPED_LINES.load(Ordering::SeqCst), 1, "the dropped route is logged once");
+    assert!(
+        !UNDER_LOCK.load(Ordering::SeqCst),
+        "the line was logged with the lock of the refused routes taken"
+    );
+    assert!(ctx.peers.is_refused(0, "t_gone", &wire));
+}
+
 /// A warm route takes `listed` from the `Sender`'s own cache; a slot that connected again
 /// (another hello-ack) voids it, and the answer follows the peer's new list of topics.
 #[cfg(feature = "sqlite")]
@@ -2878,6 +2941,8 @@ fn write_buffer_coalesces_small_frames_and_resumes_after_would_block() {
 fn write_buffer_abort_requeues_multiple_buffered_frames_in_order() {
     use std::io::Write;
 
+    // Frames past the limit a test of the receive path sets while it holds this lock.
+    let _limits = crate::settings::test_limits_lock();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let _client = StdTcpStream::connect(addr).unwrap();
