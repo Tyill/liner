@@ -3972,7 +3972,7 @@ fn status_raised_by_log_cb_under_a_state_lock_is_delivered_at_once() {
     struct RestoreLogCb;
     impl Drop for RestoreLogCb {
         fn drop(&mut self) {
-            crate::log::set_log_cb(None, UData::null());
+            crate::log::clear_log_cb();
         }
     }
 
@@ -4012,7 +4012,6 @@ fn status_raised_by_log_cb_under_a_state_lock_is_delivered_at_once() {
 
     let _hook_lock = crate::log::test_log_hook_lock();
     let _run_lock = client_run_test_lock();
-    let _restore = RestoreLogCb;
 
     let pid = std::process::id();
     let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -4031,6 +4030,9 @@ fn status_raised_by_log_cb_under_a_state_lock_is_delivered_at_once() {
         other_statuses: AtomicUsize::new(0),
         at_once: AtomicBool::new(false),
     });
+    // Declared after everything the hook's `udata` points to: on return and on unwind the hook
+    // is cleared first (the clear asks again while a delivery runs), then they are freed.
+    let _restore = RestoreLogCb;
     for (client, counter) in [(&guarded, &ctx.own_statuses), (&other, &ctx.other_statuses)] {
         assert!(client.set_status_cb(
             Some(status_counter),
@@ -4058,6 +4060,7 @@ fn status_raised_by_log_cb_under_a_state_lock_is_delivered_at_once() {
         ctx.other_statuses.load(Ordering::SeqCst)
     );
 
+    crate::log::clear_log_cb();
     drop(ctx);
     drop(other);
     drop(guarded);
@@ -4075,7 +4078,7 @@ fn store_error_of_connect_reaches_callbacks_without_the_store_lock() {
     struct RestoreLogCb;
     impl Drop for RestoreLogCb {
         fn drop(&mut self) {
-            crate::log::set_log_cb(None, UData::null());
+            crate::log::clear_log_cb();
         }
     }
 
@@ -4147,7 +4150,6 @@ fn store_error_of_connect_reaches_callbacks_without_the_store_lock() {
 
     let _hook_lock = crate::log::test_log_hook_lock();
     let _run_lock = client_run_test_lock();
-    let _restore = RestoreLogCb;
     let pid = std::process::id();
     let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("liner_connect_status_{pid}_{nanos}"));
@@ -4170,6 +4172,8 @@ fn store_error_of_connect_reaches_callbacks_without_the_store_lock() {
         UData(std::ptr::from_ref(&send) as *mut libc::c_void)
     ));
     let store: &Arc<Mutex<dyn Store>> = &send.inner.db;
+    // Declared after everything the `udata` of the callbacks points to, like in the test above.
+    let _restore = RestoreLogCb;
     crate::log::set_log_cb(Some(on_log_line), UData(std::ptr::from_ref(store) as *mut libc::c_void));
     assert!(recv.run(recv_flag, UData::null()));
     assert!(send.run(recv_noop, UData::null()));
@@ -4223,7 +4227,7 @@ fn store_error_of_connect_reaches_callbacks_without_the_store_lock() {
         "log_cb ran while the thread reporting the store error held the store lock"
     );
 
-    crate::log::set_log_cb(None, UData::null());
+    crate::log::clear_log_cb();
     assert!(send.set_status_cb(None, UData::null()));
     assert!(send.stop());
     assert!(recv.stop());

@@ -132,15 +132,35 @@ impl Drop for Deferring {
 
 /// Install or clear the global log callback. `None` restores stderr-only behavior.
 /// Not allowed inside a user callback (receive, status or log): `false`, nothing changes.
+/// While the callback runs on another thread, its queue drained included: `false`, nothing
+/// changes. The caller frees `udata` only once the clear returned `true`.
 pub fn set_log_cb(cb: Option<LogCbackIntern>, udata: UData) -> bool {
     if crate::status::in_user_callback() {
         crate::print_error!("set_log_cb is not allowed inside a user callback");
         return false;
     }
     let mut sink = log_sink().lock().unwrap_or_else(|e| e.into_inner());
+    // Checked under the lock of the pair. A delivery takes the pair under this lock only after
+    // it has taken the flag, and keeps the flag until its last call returned: refused here, a
+    // delivery holds the old pair right now.
+    if IN_LOG_CB_RUNNING.load(Ordering::Acquire) {
+        // `false` is the signal to retry: not logged, like the `Busy` of `set_status_cb`. A
+        // line raised here would go to the queue of that callback, which a retry loop would
+        // feed for as long as it asks.
+        return false;
+    }
     sink.cb = cb;
     sink.udata = udata;
     true
+}
+
+/// Clears the hook and asks again while a delivery of it runs on another thread, which
+/// [`set_log_cb`] refuses: for the teardown of code that frees `udata` right after.
+#[cfg(test)]
+pub fn clear_log_cb() {
+    while !set_log_cb(None, UData::null()) {
+        std::thread::yield_now();
+    }
 }
 
 /// Emit an error line: hook if set, otherwise `eprintln!`.
@@ -261,19 +281,142 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    /// Declared after everything the `udata` of the hook points to: on return and on unwind the
+    /// hook is cleared first (the clear asks again while a delivery runs), then they are freed.
     struct RestoreLogCb;
     impl Drop for RestoreLogCb {
         fn drop(&mut self) {
-            set_log_cb(None, UData::null());
+            clear_log_cb();
         }
+    }
+
+    /// A refusal of `set_log_cb` puts no line in the log: a retry loop (like the one of
+    /// [`clear_log_cb`]) would queue that line for the running callback, which delivers it and
+    /// is asked again, for as long as the loop retries.
+    #[test]
+    fn a_refused_set_log_cb_puts_no_line_in_the_queue_of_the_running_log_cb() {
+        struct Probe {
+            entered: AtomicBool,
+            go: AtomicBool,
+            /// Delivered lines that are this refusal.
+            refusals: AtomicUsize,
+        }
+        extern "C" fn slow_cb(msg: *const i8, udata: *mut libc::c_void) {
+            let probe = unsafe { &*(udata as *const Probe) };
+            probe.entered.store(true, Ordering::SeqCst);
+            while !probe.go.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+            let line = unsafe { std::ffi::CStr::from_ptr(msg) }.to_bytes();
+            // By the reason of the refusal, not by its exact wording.
+            let line = std::str::from_utf8(line).unwrap_or_default();
+            if line.contains("set_log_cb") && line.contains("another thread") {
+                probe.refusals.fetch_add(1, Ordering::SeqCst);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        struct Join(Option<std::thread::JoinHandle<()>>);
+        impl Drop for Join {
+            fn drop(&mut self) {
+                if let Some(worker) = self.0.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+
+        let _lock = test_log_hook_lock();
+        let probe = Box::new(Probe {
+            entered: AtomicBool::new(false),
+            go: AtomicBool::new(false),
+            refusals: AtomicUsize::new(0),
+        });
+        set_log_cb(
+            Some(slow_cb),
+            UData(&*probe as *const Probe as *mut libc::c_void),
+        );
+        // Below `probe`, so on unwind the hook is cleared before it is freed. The callback is
+        // released first, then its thread is joined: the clear waits for that callback.
+        let _restore = RestoreLogCb;
+        let emitter = Join(Some(std::thread::spawn(|| emit_error_line("own-refusal-probe"))));
+        let release = Release(&probe.go);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !probe.entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        assert!(probe.entered.load(Ordering::SeqCst), "the hook did not start");
+
+        // What `clear_log_cb` does, a few times, while the hook runs on the emitter.
+        for _ in 0..32 {
+            assert!(!set_log_cb(None, UData::null()));
+            std::thread::yield_now();
+        }
+        drop(release);
+        drop(emitter);
+
+        assert_eq!(
+            probe.refusals.load(Ordering::SeqCst),
+            0,
+            "a refused set_log_cb put its line in the queue of the running callback"
+        );
+    }
+
+    #[test]
+    fn set_log_cb_is_refused_while_the_callback_runs_on_another_thread() {
+        let _lock = test_log_hook_lock();
+
+        struct Gate {
+            entered: AtomicBool,
+            go: AtomicBool,
+        }
+        extern "C" fn gated_cb(_msg: *const i8, udata: *mut libc::c_void) {
+            let gate = unsafe { &*(udata as *const Gate) };
+            gate.entered.store(true, Ordering::SeqCst);
+            while !gate.go.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+        }
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let gate = Box::new(Gate {
+            entered: AtomicBool::new(false),
+            go: AtomicBool::new(false),
+        });
+        set_log_cb(
+            Some(gated_cb),
+            UData(&*gate as *const Gate as *mut libc::c_void),
+        );
+        let emitter = std::thread::spawn(|| emit_error_line("on another thread"));
+        while !gate.entered.load(Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
+        // Below `gate` and the emitter, so on unwind the callback is released first and the
+        // hook is cleared before `gate` is freed.
+        let _restore = RestoreLogCb;
+        // The callback is inside `gated_cb` on another thread until `release` is dropped.
+        let release = Release(&gate.go);
+
+        assert!(!set_log_cb(None, UData::null()));
+        assert!(!set_log_cb(Some(gated_cb), UData::null()));
+        drop(release);
+        emitter.join().unwrap();
     }
 
     #[test]
     fn log_cb_reentrancy_does_not_recurse_infinitely() {
         let _lock = test_log_hook_lock();
-        let _restore = RestoreLogCb;
-
         let calls = AtomicUsize::new(0);
+        let _restore = RestoreLogCb;
         extern "C" fn reentrant_cb(_msg: *const i8, udata: *mut libc::c_void) {
             let counter = unsafe { &*(udata as *const AtomicUsize) };
             counter.fetch_add(1, Ordering::SeqCst);
@@ -293,9 +436,8 @@ mod tests {
     #[test]
     fn log_cb_runs_inside_user_callback_flag() {
         let _lock = test_log_hook_lock();
-        let _restore = RestoreLogCb;
-
         let inside = AtomicUsize::new(0);
+        let _restore = RestoreLogCb;
         extern "C" fn probe_cb(_msg: *const i8, udata: *mut libc::c_void) {
             let inside = unsafe { &*(udata as *const AtomicUsize) };
             if crate::status::in_user_callback() {
@@ -316,10 +458,9 @@ mod tests {
     #[test]
     fn set_log_cb_is_refused_inside_the_log_cb() {
         let _lock = test_log_hook_lock();
-        let _restore = RestoreLogCb;
-
         // (calls of the hook, "the nested set was refused")
         let seen = (AtomicUsize::new(0), AtomicBool::new(false));
+        let _restore = RestoreLogCb;
         extern "C" fn probe_cb(_msg: *const i8, udata: *mut libc::c_void) {
             let seen = unsafe { &*(udata as *const (AtomicUsize, AtomicBool)) };
             if seen.0.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -353,9 +494,8 @@ mod tests {
         const ROUNDS: usize = 500;
 
         let _lock = test_log_hook_lock();
-        let _restore = RestoreLogCb;
-
         let counter = std::sync::Arc::new(AtomicUsize::new(0));
+        let _restore = RestoreLogCb;
         extern "C" fn count_hook(msg: *const i8, udata: *mut libc::c_void) {
             let line = unsafe { std::ffi::CStr::from_ptr(msg) }
                 .to_bytes()
@@ -407,9 +547,8 @@ mod tests {
     #[test]
     fn log_lines_raised_under_deferring_are_delivered_after_it() {
         let _lock = test_log_hook_lock();
-        let _restore = RestoreLogCb;
-
         let seen = Mutex::new(Vec::<String>::new());
+        let _restore = RestoreLogCb;
         extern "C" fn record_cb(msg: *const i8, udata: *mut libc::c_void) {
             let line = unsafe { std::ffi::CStr::from_ptr(msg) }
                 .to_str()
@@ -454,9 +593,8 @@ mod tests {
     #[test]
     fn log_hook_called_for_a_deferred_line_does_not_take_the_remaining_lines() {
         let _lock = test_log_hook_lock();
-        let _restore = RestoreLogCb;
-
         let seen = Mutex::new(Vec::<String>::new());
+        let _restore = RestoreLogCb;
         extern "C" fn nested_deferring_cb(msg: *const i8, udata: *mut libc::c_void) {
             let line = unsafe { std::ffi::CStr::from_ptr(msg) }
                 .to_str()
@@ -553,7 +691,6 @@ mod tests {
         }
 
         let _lock = test_log_hook_lock();
-        let _restore = RestoreLogCb;
 
         let probe = Arc::new(Probe {
             gate: Gate {
@@ -563,6 +700,7 @@ mod tests {
             },
             calls: Mutex::new(Vec::new()),
         });
+        let _restore = RestoreLogCb;
         set_log_cb(
             Some(gating_cb),
             UData(Arc::as_ptr(&probe) as *mut libc::c_void),
@@ -641,7 +779,6 @@ mod tests {
     #[test]
     fn log_sink_recovers_from_poisoned_mutex() {
         let _lock = test_log_hook_lock();
-        let _restore = RestoreLogCb;
 
         let _ = std::thread::spawn(|| {
             let _g = log_sink().lock().unwrap();
@@ -651,6 +788,7 @@ mod tests {
         assert!(log_sink().is_poisoned());
 
         let calls = AtomicUsize::new(0);
+        let _restore = RestoreLogCb;
         extern "C" fn ok_cb(_msg: *const i8, udata: *mut libc::c_void) {
             let counter = unsafe { &*(udata as *const AtomicUsize) };
             counter.fetch_add(1, Ordering::SeqCst);
@@ -663,7 +801,7 @@ mod tests {
         emit_error_line("after poison");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        set_log_cb(None, UData::null());
+        clear_log_cb();
         emit_error_line("after clear");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }

@@ -1984,7 +1984,7 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
     struct RestoreLogCb;
     impl Drop for RestoreLogCb {
         fn drop(&mut self) {
-            crate::log::set_log_cb(None, crate::UData::null());
+            crate::log::clear_log_cb();
         }
     }
 
@@ -2010,7 +2010,6 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
 
     let _hook_lock = crate::log::test_log_hook_lock();
     OWN_THREAD.with(|t| t.set(Some(std::thread::current().id())));
-    let _restore = RestoreLogCb;
 
     let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!(
@@ -2022,6 +2021,8 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
         Sqlite::new("log_cb_lock_test", db_path.to_str().unwrap()).unwrap(),
     ));
+    // Declared after `db`, the `udata` of the hook: on unwind the hook is cleared first.
+    let _restore = RestoreLogCb;
     let db_ptr = crate::UData((&db as *const Arc<Mutex<dyn Store>>) as *mut libc::c_void);
     crate::log::set_log_cb(Some(lock_store_from_log_cb), db_ptr);
     let ctx = ReadCtx {
@@ -3134,7 +3135,7 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
     struct RestoreLogCb;
     impl Drop for RestoreLogCb {
         fn drop(&mut self) {
-            crate::log::set_log_cb(None, crate::UData::null());
+            crate::log::clear_log_cb();
         }
     }
 
@@ -3173,7 +3174,6 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
     }
 
     let _hook_lock = crate::log::test_log_hook_lock();
-    let _restore = RestoreLogCb;
 
     let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("liner_probe4_{}_{nanos}", std::process::id()));
@@ -3191,6 +3191,8 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
         status_total: AtomicUsize::new(0),
         status_during_log: AtomicUsize::new(0),
     });
+    // Declared after `state`, the `udata` of both callbacks: on unwind they are cleared first.
+    let _restore = RestoreLogCb;
     let udata_ptr = (&*state as *const Ctx) as *mut libc::c_void;
     emitter.set_callback(Some(on_status), UData(udata_ptr));
     crate::log::set_log_cb(Some(on_log), UData(udata_ptr));
@@ -3265,7 +3267,7 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
     h.pump_until(|h| h.conns.accepted == 1 && h.conns.is_empty());
     check_step("attach", pl, pt, pd);
 
-    crate::log::set_log_cb(None, crate::UData::null());
+    crate::log::clear_log_cb();
     emitter.set_callback(None, UData::null());
     drop(h);
     drop(state);

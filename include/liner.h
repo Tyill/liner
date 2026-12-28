@@ -237,8 +237,9 @@ typedef void(*lnr_status_cb)(int kind, const char* topic, const char* peer, cons
 /// current callback.
 /// While another call on the same handle is in flight, returns FALSE, sets `LNR_ERR_BUSY` and
 /// keeps the current callback: retry after that call returns.
-/// It does not wait for a `cb` invocation that a background thread has already started: while
-/// running, keep the previous `udata` valid until such invocations finish (or until `lnr_stop`).
+/// While the status callback is still running on another thread, returns FALSE, sets
+/// `LNR_ERR_BUSY` and keeps the current callback: retry once it returned — only then may the
+/// memory the previous `udata` points to be freed.
 /// @return true - ok
 LINER_API BOOL lnr_set_status_cb(lnr_hClient client, lnr_status_cb cb, lnr_uData);
 
@@ -249,9 +250,9 @@ LINER_API BOOL lnr_set_status_cb(lnr_hClient client, lnr_status_cb cb, lnr_uData
 /// Like `lnr_status_cb`, it never runs on two threads at once: while it runs on one thread,
 /// lines raised on other threads are queued and delivered by that thread after `cb` returns,
 /// so `cb` must return promptly and may be called for lines of any thread, in any order.
-/// When changing or clearing `udata`, keep the previous `udata` valid until any
-/// concurrently started callback invocations finish (after `lnr_set_log_cb(NULL, NULL)`),
-/// including the queued lines delivered after that call.
+/// While the log callback is running on another thread, queued lines included, `lnr_set_log_cb`
+/// returns FALSE and keeps the current hook: retry once it returned — only then may the memory
+/// the previous `udata` points to be freed.
 /// Rust `extern "C"` callbacks must not unwind/panic (on rustc >= 1.81 a panic across `extern "C"` aborts).
 typedef void(*lnr_log_cb)(const char* message, lnr_uData);
 LINER_API BOOL lnr_set_log_cb(lnr_log_cb cb, lnr_uData);

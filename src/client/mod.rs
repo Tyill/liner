@@ -525,6 +525,8 @@ impl ClientRepr {
 
     /// Set or clear the status / background-error callback. Pass `None` to clear.
     /// Not allowed inside a user callback (receive, status or log): `false`, nothing changes.
+    /// While the callback of this client runs on another thread: `false`, `Busy`, nothing
+    /// changes — the memory `udata` points to is freed only after `true` came back.
     pub fn set_status_cb(&self, cb: Option<StatusCbackIntern>, udata: UData) -> bool {
         if crate::status::in_user_callback() {
             return set_fail(
@@ -533,10 +535,24 @@ impl ClientRepr {
                 "set_status_cb is not allowed inside a user callback",
             );
         }
-        self.status_emitter.set_callback(cb, udata);
+        // `Busy` is the signal to retry: not logged, like `set_ffi_busy`.
+        if !self.status_emitter.set_callback(cb, udata) {
+            tls_set_last_error(
+                self.client_id,
+                ErrorCode::Busy,
+                "set_status_cb: the status callback of this client is still running on another thread; retry after it returned",
+            );
+            return false;
+        }
         true
     }
 
+    /// For the tests of the C API: to raise a status on a thread of the test, where no call
+    /// of the library is in flight.
+    #[cfg(test)]
+    pub(crate) fn status_emitter(&self) -> &StatusEmitter {
+        &self.status_emitter
+    }
 }
 
 // Thread-local on purpose: `run` subscribes the internal channel on the thread that calls it,

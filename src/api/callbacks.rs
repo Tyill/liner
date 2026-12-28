@@ -73,7 +73,9 @@ impl UData {
 /// Local `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR` / `LNR_SENDER_STORE_ERROR` and
 /// `LNR_LISTENER_STORE_ERROR` are not filtered that way.
 ///
-/// Pass `cb == NULL` to clear. Safe before or after `lnr_run`.
+/// Pass `cb == NULL` to clear. Safe before or after `lnr_run`. While the status callback of
+/// this client is still running on another thread: `FALSE`, `LNR_ERR_BUSY`, nothing changes —
+/// retry once it returned: only then may the memory `udata` points to be freed.
 ///
 /// # Safety
 #[no_mangle]
@@ -97,8 +99,8 @@ pub unsafe extern "C" fn lnr_set_status_cb(
             );
             return false;
         }
-        client.set_status_cb(cb, UData(udata));
-        true
+        // `false` is the answer of the client: its callback may run on another thread.
+        client.set_status_cb(cb, UData(udata))
     })
 }
 
@@ -108,9 +110,12 @@ pub type AddrCbackC =
 
 /// Set or clear the global log callback. Pass `NULL` to restore stderr.
 ///
-/// Inside a user callback: `FALSE`, `LNR_ERR_INVALID_ARG` (logged), nothing changes. While
-/// any other call of this library is in flight on any thread: `FALSE`, `LNR_ERR_BUSY`
-/// (logged), nothing changes — retry after that call returns.
+/// Inside a user callback: `FALSE`, nothing changes, the refusal is logged. While any other
+/// call of this library is in flight on any thread: `FALSE`, nothing changes, the refusal is
+/// logged — retry after that call returns. While the log callback is still running on another
+/// thread, its queue drained included: `FALSE`, nothing changes, not logged — retry once it
+/// returned: only then may the memory `udata` points to be freed. The call has no handle for
+/// `LNR_ERR_*`: its answer is the returned value alone.
 ///
 /// # Safety
 #[no_mangle]

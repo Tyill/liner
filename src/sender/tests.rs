@@ -56,7 +56,7 @@ fn save_mess_to_db_reports_store_errors_without_the_store_lock() {
     struct RestoreLogCb;
     impl Drop for RestoreLogCb {
         fn drop(&mut self) {
-            crate::log::set_log_cb(None, crate::UData::null());
+            crate::log::clear_log_cb();
         }
     }
 
@@ -100,7 +100,6 @@ fn save_mess_to_db_reports_store_errors_without_the_store_lock() {
 
     let _hook_lock = crate::log::test_log_hook_lock();
     OWN_THREAD.with(|t| t.set(Some(std::thread::current().id())));
-    let _restore = RestoreLogCb;
 
     let pid = std::process::id();
     let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -109,6 +108,8 @@ fn save_mess_to_db_reports_store_errors_without_the_store_lock() {
         crate::store::sqlite::Sqlite::new("save_mess_lock_test", db_path.to_str().unwrap())
             .unwrap(),
     ));
+    // Declared after `db`, the `udata` of both callbacks: on unwind they are cleared first.
+    let _restore = RestoreLogCb;
     let mempool = Arc::new(Mutex::new(Mempool::new()));
     let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
     let emitter = StatusEmitter::new();

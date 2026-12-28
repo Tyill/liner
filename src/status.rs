@@ -191,11 +191,20 @@ impl StatusEmitter {
         self.shared.enabled.load(Ordering::Acquire)
     }
 
-    pub fn set_callback(&self, cb: Option<StatusCbackIntern>, udata: UData) {
+    /// `false` while the callback of this client runs on another thread, its queue drained
+    /// included: nothing changes. The caller frees `udata` only once `true` came back.
+    pub fn set_callback(&self, cb: Option<StatusCbackIntern>, udata: UData) -> bool {
         let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Checked under the lock of the pair. A delivery takes the pair under this lock only
+        // after it has taken the flag, and keeps the flag until its last call returned: refused
+        // here, a delivery holds the old pair right now.
+        if self.shared.in_status_cb.load(Ordering::Acquire) {
+            return false;
+        }
         inner.cb = cb;
         inner.udata = udata;
         self.shared.enabled.store(cb.is_some(), Ordering::Release);
+        true
     }
 
     /// Emit with a raw detail string (e.g. internal-channel event name).
@@ -694,6 +703,70 @@ mod junction_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_callback_is_refused_while_the_callback_runs_on_another_thread() {
+        struct Gate {
+            entered: AtomicBool,
+            go: AtomicBool,
+        }
+        extern "C" fn gated_cb(
+            _kind: i32,
+            _topic: *const i8,
+            _peer: *const i8,
+            _message: *const i8,
+            udata: *mut libc::c_void,
+        ) {
+            let gate = unsafe { &*(udata as *const Gate) };
+            gate.entered.store(true, Ordering::SeqCst);
+            while !gate.go.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+        }
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        struct Join(Option<std::thread::JoinHandle<()>>);
+        impl Drop for Join {
+            fn drop(&mut self) {
+                if let Some(worker) = self.0.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+
+        let emitter = StatusEmitter::new();
+        let gate = Box::new(Gate {
+            entered: AtomicBool::new(false),
+            go: AtomicBool::new(false),
+        });
+        assert!(emitter.set_callback(
+            Some(gated_cb),
+            UData(&*gate as *const Gate as *mut libc::c_void)
+        ));
+        // Below `gate`, so on unwind the worker is released and joined before `gate` is freed.
+        let worker_emitter = emitter.clone();
+        let worker = Join(Some(std::thread::spawn(move || {
+            worker_emitter.emit(1, "topic", "peer", "message")
+        })));
+        while !gate.entered.load(Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
+        let release = Release(&gate.go);
+
+        // The callback runs on the worker until `release` is dropped.
+        assert!(!emitter.set_callback(None, UData::null()));
+        assert!(!emitter.set_callback(Some(gated_cb), UData::null()));
+        assert!(emitter.is_enabled(), "a refused clear leaves the callback in place");
+
+        drop(release);
+        drop(worker);
+        assert!(emitter.set_callback(None, UData::null()));
+        assert!(!emitter.is_enabled());
+    }
 
     #[test]
     fn render_replaces_placeholders_in_order() {

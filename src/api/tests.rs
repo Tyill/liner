@@ -417,6 +417,139 @@ fn r6_null_receive_cb_and_empty_native_args_rejected() {
     }
 }
 
+/// While the status callback runs on another thread, `lnr_set_status_cb` answers `FALSE` and
+/// `LNR_ERR_BUSY` and leaves the callback in place: the caller keeps `udata` until `TRUE`.
+#[cfg(feature = "sqlite")]
+#[test]
+fn ffi_set_status_cb_is_refused_while_the_status_cb_runs_on_another_thread() {
+    use crate::error::ErrorCode;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+    use std::time::{Duration, Instant};
+
+    /// The callback runs on its thread until the test lets it go.
+    struct Gate {
+        entered: AtomicBool,
+        go: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    // No assertions inside callbacks: a panic in an `extern "C"` function aborts.
+    extern "C" fn gated_cb(
+        _: i32,
+        _: *const i8,
+        _: *const i8,
+        _: *const i8,
+        udata: *mut libc::c_void,
+    ) {
+        let gate = unsafe { &*(udata as *const Gate) };
+        gate.calls.fetch_add(1, SeqCst);
+        gate.entered.store(true, SeqCst);
+        while !gate.go.load(SeqCst) {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+    }
+
+    struct Release<'a>(&'a AtomicBool);
+    impl Drop for Release<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
+    /// Joins the thread on unwind too: its callback must return before `gate` is freed.
+    struct Join(Option<std::thread::JoinHandle<()>>);
+    impl Drop for Join {
+        fn drop(&mut self) {
+            if let Some(worker) = self.0.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    /// Clears the callback, then deletes the client: on unwind too.
+    struct Delete(*mut Client);
+    unsafe impl Send for Delete {}
+    impl Drop for Delete {
+        fn drop(&mut self) {
+            unsafe {
+                lnr_set_status_cb(self.0, None, std::ptr::null_mut());
+                lnr_delete_client(self.0);
+            }
+        }
+    }
+
+    let db_path = std::env::temp_dir().join(format!(
+        "liner_ffi_set_cb_busy_{}_{}.db",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    let db_c = CString::new(db_path.to_str().unwrap()).unwrap();
+    let name_c = CString::new("set_cb_busy").unwrap();
+    let topic_c = CString::new("set_cb_busy_t").unwrap();
+    let host_c = CString::new("127.0.0.1:0").unwrap();
+
+    unsafe {
+        let c = lnr_new_client_sqlite(
+            name_c.as_ptr(),
+            topic_c.as_ptr(),
+            host_c.as_ptr(),
+            db_c.as_ptr(),
+        );
+        assert!(!c.is_null());
+        let delete = Delete(c);
+        let gate = Box::new(Gate {
+            entered: AtomicBool::new(false),
+            go: AtomicBool::new(false),
+            calls: AtomicUsize::new(0),
+        });
+        assert!(lnr_set_status_cb(
+            c,
+            Some(gated_cb),
+            (&*gate as *const Gate) as *mut libc::c_void
+        ));
+
+        // Raises a status on a new thread; that thread makes no call of the library.
+        let raise = |c_addr: usize| {
+            Join(Some(std::thread::spawn(move || {
+                (*(c_addr as *const Client))
+                    .status_emitter()
+                    .emit(1, "topic", "peer", "message");
+            })))
+        };
+        let c_addr = c as usize;
+        // Below `gate`, so on unwind the callback is released, then joined, before `gate`
+        // is freed.
+        let worker = raise(c_addr);
+        let release = Release(&gate.go);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !gate.entered.load(SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(gate.entered.load(SeqCst), "the status callback did not start on its thread");
+
+        assert!(
+            !lnr_set_status_cb(c, None, std::ptr::null_mut()),
+            "the clear must be refused while the status callback runs on another thread"
+        );
+        assert_eq!(lnr_last_error_code(c), ErrorCode::Busy as i32);
+
+        drop(release);
+        drop(worker);
+
+        // The refused clear left the callback in place.
+        drop(raise(c_addr));
+        assert_eq!(gate.calls.load(SeqCst), 2, "the refused clear removed the callback");
+
+        // The callback returned: now the clear goes through.
+        assert!(lnr_set_status_cb(c, None, std::ptr::null_mut()));
+        drop(raise(c_addr));
+        assert_eq!(gate.calls.load(SeqCst), 2, "the callback runs after it was cleared");
+        drop(delete);
+    }
+
+    let _ = std::fs::remove_file(&db_path);
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
 fn ffi_delete_client_and_set_status_cb_are_refused_while_a_call_is_in_flight() {

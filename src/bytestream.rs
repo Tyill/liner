@@ -889,7 +889,7 @@ mod tests {
         struct RestoreLogCb;
         impl Drop for RestoreLogCb {
             fn drop(&mut self) {
-                crate::log::set_log_cb(None, crate::UData::null());
+                crate::log::clear_log_cb();
             }
         }
 
