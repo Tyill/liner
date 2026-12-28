@@ -24,6 +24,18 @@ fn test_ctx(
     ctx
 }
 
+/// A context for a step the test calls on no queues but one empty slot.
+#[cfg(feature = "sqlite")]
+fn idle_ctx(name: &str) -> WriteCtx {
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        crate::store::sqlite::Sqlite::new(name, ":memory:").unwrap(),
+    ));
+    let mempool = Arc::new(Mutex::new(Mempool::new()));
+    let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![VecDeque::new()]));
+    let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool]));
+    test_ctx(db, messages, mempools, StatusEmitter::new())
+}
+
 fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
@@ -715,7 +727,7 @@ fn ping_is_written_once_the_connection_has_been_silent_for_the_interval() {
 #[test]
 fn pong_clears_the_wait_and_a_missing_one_closes_the_connection() {
     let timeout = Duration::from_millis(settings::SENDER_PONG_TIMEOUT_MS);
-    let (socket, mut peer) = connected_sockets();
+    let (socket, peer) = connected_sockets();
     let mut streams = idle_streams(socket);
     let now = Instant::now();
     {
@@ -729,24 +741,45 @@ fn pong_clears_the_wait_and_a_missing_one_closes_the_connection() {
         "1 ms short of the timeout: the peer may still answer"
     );
 
-    std::io::Write::write_all(&mut peer, hello::ping_frame()).unwrap();
-    ping_idle_streams(&mut streams, now);
-    assert_eq!(
-        streams[0].pong_wait_since,
-        None,
-        "the pong ends the wait"
-    );
-    assert!(
-        read_all(&mut peer).is_empty(),
-        "no ping: the silence is under the interval"
-    );
-
+    // A pong that came is read by the poll: `a_pong_reported_by_the_poll_ends_the_wait`.
     streams[0].pong_wait_since = Some(now - timeout);
     ping_idle_streams(&mut streams, now);
     assert!(
         close_requested(&streams),
         "no pong for the pong timeout: the connection is redone"
     );
+    drop(peer);
+}
+
+/// A pong is read by the poll (`peer_readable`). The ping step reads the socket only before
+/// its verdict on a wait that ran out: a pong that came within the turn is not lost.
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_pong_reported_by_the_poll_ends_the_wait() {
+    let (socket, mut peer) = connected_sockets();
+    let mut streams = idle_streams(socket);
+    let now = Instant::now();
+    streams[0].pong_wait_since = Some(now);
+    std::io::Write::write_all(&mut peer, hello::ping_frame()).unwrap();
+    let ctx = idle_ctx("sender_pong_poll_test");
+
+    peer_readable(&mut streams[0], &ctx);
+    assert_eq!(streams[0].pong_wait_since, None, "the pong ends the wait");
+
+    // With the wait still young the step reads nothing: the pong is the poll's to take.
+    std::io::Write::write_all(&mut peer, hello::ping_frame()).unwrap();
+    streams[0].pong_wait_since = Some(now);
+    ping_idle_streams(&mut streams, now);
+    assert_eq!(
+        streams[0].pong_wait_since,
+        Some(now),
+        "the step does not read the socket"
+    );
+
+    // The wait ran out: one look before the verdict.
+    ping_idle_streams(&mut streams, now + Duration::from_secs(30));
+    assert_eq!(streams[0].pong_wait_since, None, "that pong ends the wait");
+    assert!(!close_requested(&streams), "the connection is healthy");
 }
 
 /// A ping sent while an older one is still unanswered does not start a new wait: the pong
@@ -821,24 +854,29 @@ fn unacked_stream_waiting_for_a_pong() -> (
     (live_client, streams, db, messages, mempools)
 }
 
-/// The update reads idle sockets of streams with unacked messages and takes a pong off
-/// there. It ends the ping wait as well: after a slow loop turn the update runs before
-/// the ping step, which would time out a healthy connection on a pong it never saw.
+/// The poll takes the pong off a socket of a stream with unacked messages, and ends the ping
+/// wait. The update before it reads nothing: a pong of a slow loop turn is not its to see, the
+/// ping step looks once before its verdict (`a_pong_reported_by_the_poll_ends_the_wait`).
 #[cfg(feature = "sqlite")]
 #[test]
-fn update_last_mess_number_ends_the_ping_wait_with_the_pong_it_reads() {
+fn pong_of_a_stream_with_unacked_is_read_by_the_poll_not_by_the_update() {
     let (mut live_client, mut streams, db, messages, mempools) =
         unacked_stream_waiting_for_a_pong();
+    let ctx = test_ctx(db, messages.clone(), mempools.clone(), StatusEmitter::new());
 
     std::io::Write::write_all(&mut live_client, hello::ping_frame()).unwrap();
-    update_last_mess_number(
-        &mut streams,
-        &test_ctx(db, messages.clone(), mempools.clone(), StatusEmitter::new()),
+    let was_waiting = streams[0].pong_wait_since;
+    update_last_mess_number(&mut streams, &ctx);
+    assert_eq!(
+        streams[0].pong_wait_since, was_waiting,
+        "the update takes no socket: the pong is still in it"
     );
+
+    peer_readable(&mut streams[0], &ctx);
     let stream = &streams[0];
     assert_eq!(
         stream.pong_wait_since, None,
-        "the pong is consumed here, so the wait ends here"
+        "the poll takes the pong, so the wait ends"
     );
     assert!(
         !stream.has_close_request,
@@ -984,15 +1022,17 @@ fn ping_leaves_a_stream_that_is_being_written_alone() {
 
 /// An idle connection sees its peer close without any write: after nothing, and right behind
 /// the pong the peer sent last.
-#[cfg(unix)]
+#[cfg(all(unix, feature = "sqlite"))]
 #[test]
 fn idle_connection_sees_the_peer_gone() {
+    // Read by the poll's readable event (`peer_readable`), as the loop does.
+    let ctx = idle_ctx("sender_peer_gone_test");
     let (socket, peer) = connected_sockets();
     let mut streams = idle_streams(socket);
     drop(peer);
     assert!(
         wait_until(Duration::from_secs(2), || {
-            ping_idle_streams(&mut streams, Instant::now());
+            peer_readable(&mut streams[0], &ctx);
             close_requested(&streams)
         }),
         "the peer's close is seen without a write"
@@ -1004,16 +1044,17 @@ fn idle_connection_sees_the_peer_gone() {
     drop(peer);
     assert!(
         wait_until(Duration::from_secs(2), || {
-            ping_idle_streams(&mut streams, Instant::now());
+            peer_readable(&mut streams[0], &ctx);
             close_requested(&streams)
         }),
         "the close behind the last pong is seen: the pong is read off first"
     );
 }
 
-/// A write task dates the connection from its write and takes the pong the peer sent before it.
+/// A write task dates the connection from its write and reads no socket: the pong the peer
+/// sent before it is the poll's to take.
 #[test]
-fn write_task_renews_the_silence_timer_and_takes_the_pong() {
+fn write_task_renews_the_silence_timer_and_leaves_the_pong_to_the_poll() {
     let (socket, mut peer) = connected_sockets();
     let mempool = Arc::new(Mutex::new(Mempool::new()));
     let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new(vec![VecDeque::new()]));
@@ -1047,9 +1088,9 @@ fn write_task_renews_the_silence_timer_and_takes_the_pong() {
             stream.last_write > old_write,
             "the write is the start of the silence"
         );
-        assert_eq!(
-            stream.pong_wait_since, None,
-            "the pong is taken by the write task"
+        assert!(
+            stream.pong_wait_since.is_some(),
+            "the write step takes no socket: the pong is the poll's to take"
         );
         assert!(!stream.has_close_request);
     }
@@ -1093,12 +1134,11 @@ fn peer_closed_sees_a_reset_connection() {
     );
 }
 
-/// Close is requested only for a stream that waits for an ack of at-least-once messages
-/// and is not being written through: a stream mid-write and one with nothing unacked are
-/// left alone, although their peer is gone.
+/// A closed peer is the poll's to report, for every stream alike: one idle with unacked, one
+/// mid-write, one with nothing unacked. The update before it sees none of them.
 #[cfg(feature = "sqlite")]
 #[test]
-fn update_last_mess_number_spares_active_and_fully_acked_streams() {
+fn closed_peer_is_reported_by_the_poll_for_every_stream_and_not_by_the_update() {
     // A socket the peer closed, as the sender thread holds it: non-blocking, the FIN read off.
     let closed_socket = || {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1140,24 +1180,28 @@ fn update_last_mess_number_spares_active_and_fully_acked_streams() {
     let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new((0..3).map(|_| VecDeque::new()).collect::<Vec<_>>()));
     let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new((0..3).map(|_| mempool.clone()).collect()));
 
-    update_last_mess_number(
-        &mut streams,
-        &test_ctx(db, messages.clone(), mempools.clone(), StatusEmitter::new()),
-    );
-    assert!(streams[0].has_close_request, "idle, ack pending, peer gone: close");
+    let ctx = test_ctx(db, messages.clone(), mempools.clone(), StatusEmitter::new());
+
+    // The update takes no socket: a closed peer is not its to see.
+    update_last_mess_number(&mut streams, &ctx);
     assert!(
-        !streams[1].has_close_request,
-        "a write is in flight through the socket: the failed write decides"
+        streams.iter().all(|s| !s.has_close_request),
+        "the update does not see the peer's close"
     );
+
+    // The readable event sees it, whatever the stream was doing.
+    for stream in streams.iter_mut() {
+        peer_readable(stream, &ctx);
+    }
     assert!(
-        !streams[2].has_close_request,
-        "nothing waits for an ack: the peer's close is not the writer's business"
+        streams.iter().all(|s| s.has_close_request && !s.is_active),
+        "every stream whose peer is gone requests close, the one mid-write included"
     );
 }
 
 #[cfg(feature = "sqlite")]
 #[test]
-fn update_last_mess_number_requests_close_of_idle_stream_whose_peer_closed() {
+fn peer_readable_requests_close_of_an_idle_stream_whose_peer_closed() {
     let closed = TcpListener::bind("127.0.0.1:0").unwrap();
     let live = TcpListener::bind("127.0.0.1:0").unwrap();
     let closed_client = StdTcpStream::connect(closed.local_addr().unwrap()).unwrap();
@@ -1197,13 +1241,22 @@ fn update_last_mess_number_requests_close_of_idle_stream_whose_peer_closed() {
     let messages: Arc<Mutex<MessList>> = Arc::new(Mutex::new((0..2).map(|_| VecDeque::new()).collect::<Vec<_>>()));
     let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool]));
 
+    // The ack step reads no socket: a close is the poll's to report.
     update_last_mess_number(
         &mut streams,
+        &test_ctx(db.clone(), messages.clone(), mempools.clone(), StatusEmitter::new()),
+    );
+    assert!(
+        !streams[0].has_close_request,
+        "the ack step does not see the peer's close: it takes no socket"
+    );
+    peer_readable(
+        &mut streams[0],
         &test_ctx(db, messages.clone(), mempools.clone(), StatusEmitter::new()),
     );
     assert!(
         streams[0].has_close_request,
-        "a stream whose peer closed while its messages wait for an ack should request close"
+        "a stream whose peer closed while its messages wait for an ack requests close"
     );
     assert!(
         !streams[1].has_close_request,
@@ -1211,8 +1264,12 @@ fn update_last_mess_number_requests_close_of_idle_stream_whose_peer_closed() {
     );
 }
 
+/// The write step reads no socket: a close the poll has not reported is not seen by it, the
+/// messages go out and wait for their ack. The FIN is the poll's to report (`peer_readable`):
+/// after the event no step goes to that socket, and the close saves what waits for an ack.
+#[cfg(feature = "sqlite")]
 #[test]
-fn idle_stream_closed_by_peer_requests_close_before_writing() {
+fn peer_readable_closes_an_idle_stream_whose_peer_closed_before_writing() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let client = StdTcpStream::connect(addr).unwrap();
@@ -1256,27 +1313,38 @@ fn idle_stream_closed_by_peer_requests_close_before_writing() {
         unacked_count: Arc::new(SlotCount::default()),
     };
     ws.unacked.push_back(Message::new(mempool.clone(), 5, 7, 1, b"sent", true).unwrap());
-    let mut stream = ws;
+    let ws = ws;
     messages.lock().unwrap()[0] =
         VecDeque::from(vec![Message::new(mempool.clone(), 5, 7, 2, b"queued", true).unwrap()]);
-
-    write_step(&mut stream, &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+    let mut streams: WriteStreamList = vec![ws];
+    write_step(&mut streams[0], &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
     assert!(
-        wait_until(Duration::from_secs(2), || {
-            let s = &stream;
-            !s.is_active && s.has_close_request
-        }),
-        "a stream the peer closed while idle should request close"
+        !streams[0].has_close_request,
+        "the write step does not see the peer's close: it takes no socket"
     );
+
+    let ctx = test_ctx(
+        Arc::new(Mutex::new(
+            crate::store::sqlite::Sqlite::new("sender_idle_close_step_test", ":memory:").unwrap(),
+        )),
+        messages.clone(),
+        mempools.clone(),
+        StatusEmitter::new(),
+    );
+    peer_readable(&mut streams[0], &ctx);
     assert!(
-        stream.unacked.is_empty(),
+        !streams[0].is_active && streams[0].has_close_request,
+        "a stream the peer closed while idle requests close"
+    );
+    let mut work = Vec::new();
+    writable_streams(&streams, &mut work);
+    assert!(work.is_empty(), "no write step on a stream the peer closed");
+    check_streams_close(&mut streams, &ctx);
+    assert!(streams[0].is_closed);
+    assert!(
+        streams[0].unacked.is_empty(),
         "nothing may wait for an ack on a socket the peer closed"
     );
-    let slot: Vec<u64> = messages.lock().unwrap()[0]
-        .iter()
-        .map(|m| m.number_mess)
-        .collect();
-    assert_eq!(slot, vec![1, 2], "unacked go back ahead of unsent for check_streams_close");
 }
 
 #[cfg(feature = "sqlite")]

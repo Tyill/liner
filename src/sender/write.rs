@@ -179,9 +179,11 @@ pub(super) fn writable_streams(streams: &WriteStreamList, out: &mut Vec<usize>) 
     }
 }
 
-/// A data socket is readable: pongs, or the peer is gone. A frame half-written by then is void
+/// The only reader of a data socket: called on a readable event of the poll, never from
+/// the write, ping or ack step — the socket is always registered for reading, so a pong
+/// and the peer's close both wake the loop. A frame half-written by then is void
 /// with the connection: its message goes back to the slot, to be persisted with the rest.
-fn peer_readable(s: &mut WriteStream, ctx: &WriteCtx) {
+pub(super) fn peer_readable(s: &mut WriteStream, ctx: &WriteCtx) {
     let Some(tcp) = s.stream.as_mut() else {
         return;
     };
@@ -284,20 +286,7 @@ pub(super) fn timeout_update_last_mess_number(now: Instant, prev_time: &mut Inst
 /// back to their pool, the rest stays unacked, or in the slot for a later send. Runs on its
 /// own timeout ([`timeout_update_last_mess_number`]), not on the send path.
 pub(super) fn update_last_mess_number(streams: &mut WriteStreamList, ctx: &WriteCtx){
-    // A peer that closed after its write, or between the check before the write and the write
-    // itself, is noticed here as well as by the poll (a pong read here is taken off the socket,
-    // so it clears the ping wait too). Only for streams that wait for an ack.
-    for stream in streams.iter_mut() {
-        if !stream.is_active && !stream.is_closed && !stream.has_close_request && !stream.unacked.is_empty() {
-            if let Some(tcp) = stream.stream.as_mut() {
-                match read_pongs(tcp) {
-                    SocketRead::Closed => stream.has_close_request = true,
-                    SocketRead::Pong => stream.pong_wait_since = None,
-                    SocketRead::Silent => {}
-                }
-            }
-        }
-    }
+    // No socket is read here: the poll reports the peer's close (`peer_readable`).
     for (ix, s) in streams.iter_mut().enumerate() {
         // Nothing of the slot waits for an ack: no store read and no queue lock. A message a
         // reconnect loaded from the store is back in the slot and counted there.
@@ -1213,16 +1202,8 @@ fn step(
                 }
             }
         }
-        // The peer may have closed while this stream was idle. Without a read that is
-        // seen only when a write fails, and the first write after the peer's close
-        // succeeds: one at-least-once message would wait for its ack on a dead socket
-        // until the next one is sent. The pongs sent meanwhile are read off first, or
-        // they would hide the close.
-        match read_pongs(tcp) {
-            SocketRead::Closed => is_shutdown = true,
-            SocketRead::Pong => s.pong_wait_since = None,
-            SocketRead::Silent => {}
-        }
+        // The socket is not read here: the poll reports a pong and the peer's close
+        // (`peer_readable`) — the socket is always registered for reading.
         // Messages the peer did not list the topic of: freed together after the batch.
         let mut dropped = Vec::new();
         loop {
@@ -1555,22 +1536,27 @@ pub(super) fn ping_idle_streams(streams: &mut WriteStreamList, now: Instant) {
         if stream.is_active || stream.has_close_request || stream.is_closed {
             continue;
         }
-        let Some(tcp) = stream.stream.as_mut() else {
+        if stream.stream.is_none() {
             continue;
-        };
-        let read = read_pongs(tcp);
-        match read {
-            SocketRead::Closed => {
-                stream.has_close_request = true;
-                continue;
-            }
-            SocketRead::Pong => stream.pong_wait_since = None,
-            SocketRead::Silent => {}
         }
+        // The socket is not read here on the common path: a pong and the peer's close come
+        // from the poll (`peer_readable`), which clears the wait.
         if stream
             .pong_wait_since
             .is_some_and(|since| now.saturating_duration_since(since) >= timeout)
         {
+            // One look before the verdict: a pong that came within this turn, after the
+            // events of the poll, is on the socket still. The only read of the step.
+            if let Some(tcp) = stream.stream.as_mut() {
+                match read_pongs(tcp) {
+                    SocketRead::Closed => {}
+                    SocketRead::Pong => {
+                        stream.pong_wait_since = None;
+                        continue;
+                    }
+                    SocketRead::Silent => {}
+                }
+            }
             stream.has_close_request = true;
             continue;
         }
