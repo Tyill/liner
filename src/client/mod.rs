@@ -52,9 +52,12 @@ fn tls_set_last_error(client_id: u64, code: ErrorCode, msg: &str) {
     TLS_LAST_ERROR.with(|cell| {
         let mut errors = cell.borrow_mut();
         if let Some((_, c, m)) = errors.iter_mut().find(|(id, _, _)| *id == client_id) {
-            *c = code;
-            m.clear();
-            m.push_str(msg);
+            // Left as is when it says this already: the `Ok` after every send.
+            if *c != code || m.as_str() != msg {
+                *c = code;
+                m.clear();
+                m.push_str(msg);
+            }
             return;
         }
         if errors.len() >= TLS_LAST_ERROR_CAP {
@@ -96,6 +99,9 @@ fn tls_remove_last_error(client_id: u64) {
 struct TopicRoute {
     addrs: Vec<String>,
     next: usize,
+    /// The topic is in `ClientState.related_topics` already (a send through this entry put
+    /// it there): that lookup is skipped. A new entry starts with `false`.
+    related: bool,
 }
 
 impl TopicRoute {

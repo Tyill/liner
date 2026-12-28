@@ -216,7 +216,8 @@ impl Sender {
         }
         let ix = *self.addrs_for.get(addr_to)?;
         let listener_topic_key = *self.topic_keys.get(listener_topic)?;
-        let listed = self.ctx.peers.listed(ix, listener_topic);
+        self.sync_listed();
+        let listed = self.listed_cached(ix, listener_topic, listener_topic_key);
         Some(PreparedRoute{ ix, listener_topic_key, listed })
     }
 
@@ -237,7 +238,7 @@ impl Sender {
         ) else {
             return false;
         };
-        let peers = &self.ctx.peers;
+        self.sync_listed();
         for addr in addrs {
             let Some(&ix) = self.addrs_for.get(addr) else {
                 return false;
@@ -245,10 +246,39 @@ impl Sender {
             routes.push(PreparedRoute{
                 ix,
                 listener_topic_key,
-                listed: peers.listed(ix, listener_topic),
+                listed: self.listed_cached(ix, listener_topic, listener_topic_key),
             });
         }
         true
+    }
+
+    /// [`PeerTables::listed`] of `(ix, topic)`, kept on this `Sender` until a connection
+    /// answers a hello: a warm route takes no lock of the peer tables. The generation is
+    /// read before the table; an answer taken across a change is dropped with the rest.
+    fn listed_cached(&mut self, ix: usize, topic: &str, topic_key: i32) -> bool {
+        if let Some(&(_, listed)) = self
+            .listed
+            .get(ix)
+            .and_then(|slot| slot.iter().find(|(key, _)| *key == topic_key))
+        {
+            return listed;
+        }
+        let listed = self.ctx.peers.listed(ix, topic);
+        if self.listed.len() <= ix {
+            self.listed.resize_with(ix + 1, Vec::new);
+        }
+        self.listed[ix].push((topic_key, listed));
+        listed
+    }
+
+    /// [`Self::listed_cached`] without the read of the generation: one read serves every
+    /// address of a `send_all`. It comes first, so no cached answer is older than this read.
+    fn sync_listed(&mut self) {
+        let gen = self.ctx.peers.gen.load(Ordering::Acquire);
+        if self.listed_gen != gen {
+            self.listed.clear();
+            self.listed_gen = gen;
+        }
     }
 
     /// Warm `addrs_for` / `topic_keys` (and kick connect for new addr) and make sure the peer
@@ -377,6 +407,7 @@ impl Sender {
                     return RouteCheck::Unreachable;
                 }
                 *wire.lock().unwrap_or_else(|e| e.into_inner()) = PeerWire::new(&ack, self.ctx.topic_keys.clone());
+                self.ctx.peers.wire_changed();
                 self.ctx.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|(slot, _), _| *slot != ix);
                 RouteCheck::Ready
             }

@@ -60,8 +60,9 @@ impl Sender {
         }
     }
 
-    /// [`Self::send_prepared`] to every route of a `send_all`, the queue taken once for all
-    /// of them: each result goes to `done` with its address, in the order of `addrs`.
+    /// [`Self::send_prepared`] to every route of a `send_all`: the messages are made with
+    /// no lock held, the queue is taken once to put them. Each result goes to `done` with
+    /// its address, in the order of `addrs`.
     pub fn send_prepared_each(
         &mut self,
         addrs: &[String],
@@ -71,29 +72,44 @@ impl Sender {
         at_least_once_delivery: bool,
         mut done: impl FnMut(&str, EnqueueResult),
     ) {
-        // Own handle: the queue guard outlives no borrow of `self` that way.
-        let ctx = self.ctx.clone();
-        let cap = settings::max_send_queue();
-        let mut wake = false;
-        let mut queue = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
+        // The scratch of this `Sender`, out for the two loops: `message_for` takes the whole `self`.
+        let mut made = std::mem::take(&mut self.unqueued);
+        let mut results = std::mem::take(&mut self.unqueued_results);
+        made.clear();
+        results.clear();
         for (addr, route) in addrs.iter().zip(routes) {
             let res = match self.message_for(addr, *route, data, compressed, at_least_once_delivery) {
+                Ok((number_mess, mess)) => {
+                    made.push((results.len(), route.ix, number_mess, mess));
+                    EnqueueResult::Ok
+                }
                 Err(res) => res,
-                Ok((number_mess, mess)) => match queue_message(&mut queue, &self.unacked_counts, mess, route.ix, cap) {
+            };
+            results.push(res);
+        }
+        // The queue for the putting only: no pool lock and no copy under it.
+        let cap = settings::max_send_queue();
+        let mut wake = false;
+        {
+            let mut queue = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
+            for (at, ix, number_mess, mess) in made.drain(..) {
+                match queue_message(&mut queue, &self.unacked_counts, mess, ix, cap) {
                     Ok(was_empty) => {
                         wake |= was_empty;
-                        self.last_mess_number[route.ix] = number_mess;
-                        EnqueueResult::Ok
+                        self.last_mess_number[ix] = number_mess;
                     }
-                    Err(res) => res,
-                },
-            };
-            done(addr, res);
+                    Err(res) => results[at] = res,
+                }
+            }
         }
-        drop(queue);
         if wake {
-            ctx.wake();
+            self.ctx.wake();
         }
+        for (addr, res) in addrs.iter().zip(results.iter()) {
+            done(addr, *res);
+        }
+        self.unqueued = made;
+        self.unqueued_results = results;
     }
 
     /// The message of one send through `route` with its number: every check of

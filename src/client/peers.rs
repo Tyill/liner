@@ -253,7 +253,7 @@ impl ClientRepr {
                 if addrs.is_empty() {
                     state.address_topic.remove(topic);
                 } else {
-                    state.address_topic.insert(topic.to_string(), TopicRoute{ addrs, next: 0 });
+                    state.address_topic.insert(topic.to_string(), TopicRoute{ addrs, next: 0, related: false });
                 }
                 client_ok!(state);
                 Some(rows)

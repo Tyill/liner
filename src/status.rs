@@ -373,7 +373,7 @@ impl StatusEmitter {
             let (slot_key, depth) = slot.get();
             if slot_key == key {
                 slot.set((key, depth + 1));
-            } else if slot_key == 0 && DEFER_DEPTH.with(|depth| depth.borrow().is_empty()) {
+            } else if slot_key == 0 && DEFER_LEN.with(|len| len.get() == 0) {
                 slot.set((key, 1));
             } else {
                 self.defer_beyond_slot(key);
@@ -390,6 +390,7 @@ impl StatusEmitter {
                 Some((_, n)) => *n += 1,
                 None => depth.push((key, 1)),
             }
+            DEFER_LEN.set(depth.len());
         });
     }
 
@@ -397,7 +398,7 @@ impl StatusEmitter {
     fn undefer_beyond_slot(&self, key: usize) -> bool {
         DEFER_DEPTH.with(|depth| {
             let mut depth = depth.borrow_mut();
-            match depth.iter().position(|(k, _)| *k == key) {
+            let outermost = match depth.iter().position(|(k, _)| *k == key) {
                 Some(i) if depth[i].1 > 1 => {
                     depth[i].1 -= 1;
                     false
@@ -407,7 +408,9 @@ impl StatusEmitter {
                     true
                 }
                 None => false,
-            }
+            };
+            DEFER_LEN.set(depth.len());
+            outermost
         })
     }
 
@@ -468,6 +471,8 @@ thread_local! {
     /// thread holds a few emitters' guards at a time.
     static DEFER_DEPTH: std::cell::RefCell<Vec<(usize, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Length of `DEFER_DEPTH`, kept apart from the list: `defer` reads it without a borrow flag.
+    static DEFER_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The one emitter a thread defers at a time, `(key, depth)`; the key is `0` while none.
     /// Read and written in place: no borrow flag and no list to search.
     static DEFER_SLOT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };

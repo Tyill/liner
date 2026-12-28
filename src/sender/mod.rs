@@ -153,6 +153,9 @@ struct PeerTables{
     refused: Mutex<HashMap<(usize, String), Arc<Mutex<PeerWire>>>>,
     /// `(slot, topic)`: routes used before the connection answered; its hello-ack decides them.
     unverified: Mutex<HashSet<(usize, String)>>,
+    /// Changes whenever a slot got the wire of a new connection or a fresh hello-ack replaced
+    /// that wire in place: what [`Self::listed`] answered holds until this changes.
+    gen: std::sync::atomic::AtomicU64,
 }
 
 impl PeerTables{
@@ -181,11 +184,23 @@ impl PeerTables{
                 refused.insert((ix, topic), wire.clone());
             }
         }
-        let mut wires = self.wires.lock().unwrap_or_else(|e| e.into_inner());
-        if wires.len() <= ix{
-            wires.resize_with(ix + 1, || None);
+        {
+            let mut wires = self.wires.lock().unwrap_or_else(|e| e.into_inner());
+            if wires.len() <= ix{
+                wires.resize_with(ix + 1, || None);
+            }
+            wires[ix] = Some(wire.clone());
         }
-        wires[ix] = Some(wire.clone());
+        // After the wire is in place and its lock is gone: whoever sees the new generation
+        // gets the new wire from `listed`.
+        self.wire_changed();
+    }
+
+    /// The wire of a slot was put in place or replaced in place by a fresh hello-ack
+    /// ([`super::Sender::verify_topic`]): what [`Self::listed`] answered before holds no
+    /// longer. Called after the lock of that wire is gone.
+    fn wire_changed(&self) {
+        self.gen.fetch_add(1, Ordering::Release);
     }
 
     fn wire_of(&self, ix: usize) -> Option<Arc<Mutex<PeerWire>>>{
@@ -570,6 +585,14 @@ pub struct Sender{
     /// This thread's copy of `ctx.topic_keys`: a warm route takes the key with no lock. Grows
     /// where `ctx.topic_keys` does.
     topic_keys: HashMap<String, i32>,
+    /// By slot: the local keys of the topics sent through it with what [`PeerTables::listed`]
+    /// answered ([`Sender::listed_cached`]). Good while `listed_gen` is the tables' generation.
+    listed: Vec<Vec<(i32, bool)>>,
+    listed_gen: u64,
+    /// Messages of the `send_all` in progress before they go on the queue, and its results
+    /// by address ([`Sender::send_prepared_each`]): no allocation per call.
+    unqueued: Vec<(usize, usize, u64, Message)>,
+    unqueued_results: Vec<EnqueueResult>,
     /// What this thread shares with the sender thread.
     ctx: Arc<WriteCtx>,
 }
@@ -673,6 +696,10 @@ impl Sender {
             reported_peers: HashSet::new(),
             hello_retry_at: HashMap::new(),
             topic_keys: HashMap::new(),
+            listed: Vec::new(),
+            listed_gen: 0,
+            unqueued: Vec::new(),
+            unqueued_results: Vec::new(),
             ctx: thread,
         }
     }

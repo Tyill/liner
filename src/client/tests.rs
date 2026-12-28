@@ -2148,7 +2148,7 @@ fn status_cb_route_lost_on_unreachable_peer() {
         let mut state = sender.lock_state();
         state
             .address_topic
-            .insert(listener_topic.clone(), TopicRoute{ addrs: vec![peer_addr.clone()], next: 0 });
+            .insert(listener_topic.clone(), TopicRoute{ addrs: vec![peer_addr.clone()], next: 0, related: false });
         mark_related_topic(&mut state.related_topics, &listener_topic);
     }
 
@@ -2267,7 +2267,7 @@ fn shared_sqlite_pending_count_after_offline_enqueue() {
     sender
         .lock_state()
         .address_topic
-        .insert(listener_topic.clone(), TopicRoute{ addrs: vec![peer_addr], next: 0 });
+        .insert(listener_topic.clone(), TopicRoute{ addrs: vec![peer_addr], next: 0, related: false });
     assert!(sender.send_to(&listener_topic, b"offline-1", true));
     assert!(sender.send_to(&listener_topic, b"offline-2", true));
     // Flush in-memory at-least-once queues into the store (Sender Drop → save_mess_to_db).
@@ -5156,6 +5156,7 @@ fn topic_route_takes_turns_over_its_addresses() {
     let mut route = TopicRoute {
         addrs: vec!["a".to_string(), "b".to_string(), "c".to_string()],
         next: 0,
+        related: false,
     };
     let turns: Vec<String> = (0..4).map(|_| route.take_turn().to_owned()).collect();
     assert_eq!(turns, ["a", "b", "c", "a"]);

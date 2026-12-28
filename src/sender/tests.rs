@@ -1905,6 +1905,82 @@ fn sender_with_listed_peers(name: &str, peers: usize) -> (Sender, Vec<String>) {
     (sender, addrs)
 }
 
+/// A warm route takes `listed` from the `Sender`'s own cache; a slot that connected again
+/// (another hello-ack) voids it, and the answer follows the peer's new list of topics.
+#[cfg(feature = "sqlite")]
+#[test]
+fn listed_cache_follows_a_new_connection_of_the_slot() {
+    let (mut sender, addrs) = sender_with_listed_peers("sender_listed_cache", 2);
+    let warm = sender.prepare_route(&addrs[1], "t_peer").expect("the route is prepared");
+    assert!(warm.listed);
+    let before = sender.prepare_route(&addrs[0], "t_peer").expect("the route is prepared");
+    assert!(before.listed);
+
+    // The peer of slot 0 comes back as another session: it lists `other`, not `t_peer`.
+    let mut ack = crate::hello::HelloAck::ok(9, "peer", "127.0.0.1:1").unwrap();
+    assert!(ack.push_topic(80, "other"));
+    sender.add_topic_key("other", 80);
+    let wire = Arc::new(Mutex::new(PeerWire::new(&ack, sender.ctx.topic_keys.clone())));
+    sender.ctx.peers.connected(0, &addrs[0], &ack, &wire);
+
+    let again = sender.prepare_route(&addrs[0], "t_peer").expect("the route is prepared");
+    assert!(!again.listed, "the answer of the connection that left is not served");
+    let other = sender.prepare_route(&addrs[0], "other").expect("the route is prepared");
+    assert!(other.listed);
+    let kept = sender.prepare_route(&addrs[1], "t_peer").expect("the route is prepared");
+    assert!(kept.listed, "the connection of slot 1 did not change");
+}
+
+/// The peer subscribed on the fly and its fresh hello-ack replaces the keys of the live
+/// connection ([`Sender::verify_topic`]): the cached `listed` of the slot follows both ways,
+/// for the topic that came and for the topic that went.
+#[cfg(feature = "sqlite")]
+#[test]
+fn listed_cache_follows_a_hello_ack_that_replaces_the_wire_of_the_slot() {
+    let mut raw_db = crate::store::sqlite::Sqlite::new("tx_listed_after_verify", ":memory:").unwrap();
+    raw_db.set_source_topic("tx_listed_after_verify");
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(raw_db));
+    let mut sender = Sender::new(db, "tx_listed_after_verify", StatusEmitter::new());
+
+    // The peer answers the next hello as the same session, now listing `new` and not `old`.
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = peer.local_addr().unwrap().to_string();
+    let answer = std::thread::spawn(move || {
+        use std::io::{Read, Write};
+        let (mut tcp, _) = peer.accept().unwrap();
+        let mut hello = vec![0u8; crate::hello::HELLO_FRAME_LEN];
+        tcp.read_exact(&mut hello).unwrap();
+        let mut ack = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
+        assert!(ack.push_topic(80, "new"));
+        let mut wire = Vec::new();
+        ack.encode(&mut wire);
+        tcp.write_all(&wire).unwrap();
+    });
+    let mut old = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
+    assert!(old.push_topic(70, "old"));
+    let live = Arc::new(Mutex::new(PeerWire::new(&old, sender.ctx.topic_keys.clone())));
+    sender.ctx.peers.connected(0, &addr, &old, &live);
+    sender.addrs_for.insert(addr.clone(), 0);
+    sender.add_topic_key("old", 70);
+    sender.add_topic_key("new", 80);
+
+    assert!(sender.prepare_route(&addr, "old").expect("the route is prepared").listed);
+    assert!(!sender.prepare_route(&addr, "new").expect("the route is prepared").listed);
+
+    let check = sender.verify_topic(&addr, 0, "new");
+    answer.join().unwrap();
+
+    assert_eq!(check, RouteCheck::Ready);
+    assert!(
+        sender.prepare_route(&addr, "new").expect("the route is prepared").listed,
+        "the topic of the fresh hello-ack is served from the cache"
+    );
+    assert!(
+        !sender.prepare_route(&addr, "old").expect("the route is prepared").listed,
+        "the answer of the hello-ack that was replaced is not served"
+    );
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
 fn update_last_mess_number_applies_the_ack_of_a_slot_to_its_own_slot_only() {
