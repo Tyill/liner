@@ -158,15 +158,15 @@ impl Liner {
     }
 
     pub fn list_addresses(&mut self, topic: &str) -> Option<Vec<(String, String)>> {
-        unsafe { client_repr(self.hclient).list_addresses(topic) }
+        get_live_client(self.hclient).and_then(|client| client.list_addresses(topic))
     }
 
     pub fn pending_count(&mut self) -> Option<u64> {
-        unsafe { client_repr(self.hclient).pending_count() }
+        get_live_client(self.hclient).and_then(|client| client.pending_count())
     }
 
     pub fn pending_by_peer(&mut self) -> Option<Vec<(String, String, String, u64)>> {
-        unsafe { client_repr(self.hclient).pending_by_peer() }
+        get_live_client(self.hclient).and_then(|client| client.pending_by_peer())
     }
 
     /// Address published to the store instead of the bind string. `None` clears.
@@ -202,9 +202,9 @@ impl Liner {
     }
 
     /// Peer addresses saved by [`Liner::add_peer_addr`] for this client's `unique_name`
-    /// in any process. `None` when the store fails.
+    /// in any process. `None` when the store fails or the client is deleted.
     pub fn list_peer_addrs(&mut self) -> Option<Vec<String>> {
-        unsafe { client_repr(self.hclient).list_peer_addrs() }
+        get_live_client(self.hclient).and_then(|client| client.list_peer_addrs())
     }
 
     /// Stops the client.
@@ -308,18 +308,18 @@ impl Liner {
     }
 
     /// After a successful [`Liner::run`], the resolved bind address (e.g. when `localhost` used port `0`).
-    /// Kept after [`Liner::stop`].
+    /// Kept after [`Liner::stop`]. `None` for a deleted client.
     pub fn bound_listen_addr(&self) -> Option<String> {
-        unsafe { client_repr(self.hclient).bound_listen_addr() }
+        get_live_client(self.hclient).and_then(|client| client.bound_listen_addr())
     }
 
     /// Catalog address while registered; `None` after stop.
     pub fn published_addr(&self) -> Option<String> {
-        unsafe { client_repr(self.hclient).published_addr() }
+        get_live_client(self.hclient).and_then(|client| client.published_addr())
     }
 
     pub fn advertise_addr(&self) -> Option<String> {
-        unsafe { client_repr(self.hclient).advertise_addr() }
+        get_live_client(self.hclient).and_then(|client| client.advertise_addr())
     }
 }
 

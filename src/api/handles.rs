@@ -54,16 +54,6 @@ pub(super) fn get_live_client(ptr: *mut Client) -> Option<LiveClient<'static>> {
     Some(LiveClient(repr))
 }
 
-/// The state behind a live handle.
-///
-/// # Safety
-/// `ptr` must be a live handle — registered and not yet taken — and stay so while the
-/// returned reference is used.
-pub(super) unsafe fn client_repr<'a>(ptr: *const Client) -> &'a client::ClientRepr {
-    // SAFETY: the caller guarantees the pointee is alive; only a shared reference is formed.
-    unsafe { client::Client::repr(ptr) }
-}
-
 /// Outcome of [`take_live_client`].
 pub(super) enum TakeLive {
     /// The handle is unregistered and owned by the caller.

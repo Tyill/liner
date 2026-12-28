@@ -1616,3 +1616,35 @@ fn liner_wrapper_dropped_inside_own_callback_leaks_its_callbacks_and_keeps_the_c
 
     let _ = std::fs::remove_file(&db_path);
 }
+
+/// The getters of the wrapper take the live-handle guard, like the C API: a client deleted by
+/// its raw handle is refused with `None` instead of being read through freed memory.
+#[cfg(feature = "sqlite")]
+#[test]
+fn liner_getters_refuse_a_client_deleted_by_its_raw_handle() {
+    let db_path = std::env::temp_dir().join("liner_rx_deleted_getters.db");
+    let mut liner = Liner::new_sqlite(
+        "rx_deleted_getters",
+        "rx_deleted_t",
+        "127.0.0.1:0",
+        db_path.to_str().unwrap(),
+    );
+    assert!(
+        liner.list_addresses("rx_deleted_t").is_some(),
+        "a live client is read"
+    );
+    // SAFETY: the handle was created by `new_sqlite` and is deleted once, here.
+    assert!(
+        unsafe { lnr_delete_client(liner.hclient) },
+        "a client that never ran is deleted"
+    );
+    assert!(liner.list_addresses("rx_deleted_t").is_none());
+    assert!(liner.pending_count().is_none());
+    assert!(liner.pending_by_peer().is_none());
+    assert!(liner.list_peer_addrs().is_none());
+    assert!(liner.bound_listen_addr().is_none());
+    assert!(liner.published_addr().is_none());
+    assert!(liner.advertise_addr().is_none());
+
+    let _ = std::fs::remove_file(&db_path);
+}
