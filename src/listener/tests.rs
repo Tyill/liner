@@ -18,11 +18,11 @@ fn timeout_update_last_mess_number_updates_only_after_timeout() {
 
 #[test]
 fn receive_thread_notify_sets_flag_and_wakes_waiter() {
-    let pair: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+    let pair = ReceiveWake::new();
     let pair_waiter = pair.clone();
 
     let jh = std::thread::spawn(move || {
-        let (lock, cvar) = &*pair_waiter;
+        let (lock, cvar) = (&pair_waiter.lock, &pair_waiter.cvar);
         let started = lock.lock().unwrap();
         let (started, _timeout) = cvar
             .wait_timeout(started, Duration::from_millis(250))
@@ -114,6 +114,7 @@ fn call_do_receive_cb(
         buff,
         &mut scratch,
         udata,
+        None,
         &mut Vec::new(),
     );
 }
@@ -143,6 +144,7 @@ fn call_do_receive_cb_ctx(
         buff,
         scratch,
         udata,
+        None,
         batch,
     );
 }
@@ -205,7 +207,7 @@ fn do_receive_cb_calls_callback_for_subscribed_topic() {
 fn pending_counts_the_queues_waiting_for_the_receive_thread() {
     let slot = test_peer_slot("from_topic");
     let peers: PeerList = Arc::new(PeerSlots::from_slots(vec![slot.clone()]));
-    let cvar = Arc::new((Mutex::new(false), Condvar::new()));
+    let cvar = ReceiveWake::new();
     let frame =
         |n| QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7,n, b"m", false).unwrap());
     let pending = || peers.pending.load(Ordering::SeqCst);
@@ -288,6 +290,7 @@ fn receive_pass_leaves_the_queue_allocation_with_the_slot() {
             &mut buff,
             &mut scratch,
             &udata,
+            None,
             &mut batch,
         );
         assert!(batch.is_empty());
@@ -345,7 +348,7 @@ fn receive_pass_releases_what_a_large_message_grew() {
     }
     let half = noise.len() / 2;
     noise[half..].fill(0);
-    let cvar = Arc::new((Mutex::new(false), Condvar::new()));
+    let cvar = ReceiveWake::new();
     flush_received_messages(
         &slot,
         &mut vec![QueuedFrame::Message(
@@ -368,6 +371,7 @@ fn receive_pass_releases_what_a_large_message_grew() {
         &mut buff,
         &mut scratch,
         &udata,
+        None,
         &mut batch,
     );
 
@@ -508,8 +512,7 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
     let peers: PeerList = Arc::new(PeerSlots::from_slots(vec![slot.clone()]));
     let listener_topic = topic_table(HashMap::from([(7, topic_cstring("to_topic"))]));
 
-    let receive_thread_cvar: Arc<(Mutex<bool>, Condvar)> =
-        Arc::new((Mutex::new(false), Condvar::new()));
+    let receive_thread_cvar = ReceiveWake::new();
 
     let (udata_ptr, raw_mutex) = make_udata_ptr();
     let udata = unsafe { udata_from_ptr(udata_ptr) };
@@ -538,7 +541,7 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
             }
 
             // Wait until we likely have new messages.
-            let (lock, cvar) = &*cvar_c;
+            let (lock, cvar) = (&cvar_c.lock, &cvar_c.cvar);
             let mut started = lock.lock().unwrap();
             let has_pending = peers_c.has_pending();
             if !*started && !has_pending {
@@ -561,6 +564,7 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
                 &mut buff,
                 &mut scratch,
                 &udata,
+                None,
                 &mut Vec::new(),
             );
         }
@@ -578,7 +582,7 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
                 slot_p.queue(QueuedFrame::Message(msg));
 
                 // Notify consumer.
-                let (lock, cvar) = &*cvar_p;
+                let (lock, cvar) = (&cvar_p.lock, &cvar_p.cvar);
                 let mut started = lock.lock().unwrap();
                 *started = true;
                 cvar.notify_one();
@@ -728,7 +732,7 @@ fn test_ctx() -> ReadCtx {
     ReadCtx {
         peers: Arc::new(PeerSlots::default()),
         db,
-        receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
+        receive_thread_cvar: ReceiveWake::new(),
         internal_topic_key: Arc::new(AtomicI32::new(-1)),
         listener_topic: Arc::new(TopicTable::default()),
         status_emitter: StatusEmitter::new(),
@@ -912,7 +916,7 @@ fn queued_flag_follows_the_queue_through_flushes_and_passes() {
     let (udata_ptr, raw_mutex) = make_udata_ptr();
     let udata = unsafe { udata_from_ptr(udata_ptr) };
     let mut buff = vec![0u8; 16];
-    let cvar: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+    let cvar = ReceiveWake::new();
     let flagged = || slot.has_messages.load(Ordering::Acquire);
     let queued = || slot.state.lock().unwrap().messages.len();
 
@@ -1581,7 +1585,7 @@ fn store_error_on_hello_registration_closes_connection_without_slot() {
             crate::store::sqlite::Sqlite::new("listener_conns_test", db_path.to_str().unwrap())
                 .unwrap(),
         )),
-        receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
+        receive_thread_cvar: ReceiveWake::new(),
         internal_topic_key: Arc::new(AtomicI32::new(-1)),
         listener_topic: Arc::new(TopicTable::default()),
         status_emitter: StatusEmitter::new(),
@@ -2082,7 +2086,7 @@ fn do_receive_cb_runs_the_receive_callback_inside_the_user_callback_flag() {
     let mut flush = vec![QueuedFrame::Message(
         QueuedMessage::new(&slot.mempool, 7, 1, b"a frame", false).unwrap(),
     )];
-    let cvar: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+    let cvar = ReceiveWake::new();
     flush_received_messages(&slot, &mut flush, &cvar, &peers);
 
     let no_internal = Arc::new(AtomicI32::new(-1));
@@ -2100,6 +2104,7 @@ fn do_receive_cb_runs_the_receive_callback_inside_the_user_callback_flag() {
         &mut buff,
         &mut scratch,
         &UData::null(),
+        None,
         &mut Vec::new(),
     );
 
@@ -2154,7 +2159,7 @@ fn do_receive_cb_reports_a_damaged_frame_without_the_pool_lock() {
     let (udata_ptr, raw_mutex) = make_udata_ptr();
     let udata = unsafe { udata_from_ptr(udata_ptr) };
     let mut buff = vec![0u8; 16];
-    let cvar: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+    let cvar = ReceiveWake::new();
     crate::log::set_log_cb(Some(on_log), UData(std::ptr::from_ref(&*slot) as *mut libc::c_void));
     let _restore = RestoreLogCb;
 
@@ -2276,6 +2281,7 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
         &mut buff,
         &mut scratch,
         &udata,
+        None,
         &mut Vec::new(),
     );
 
@@ -2340,6 +2346,7 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
         &mut buff_data,
         &mut decomp_scratch,
         &UData::null(),
+        None,
         &mut Vec::new(),
     );
 
@@ -2361,6 +2368,7 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
         &mut buff_data,
         &mut decomp_scratch,
         &UData::null(),
+        None,
         &mut Vec::new(),
     );
     assert_eq!(slot.state.lock().unwrap().last_mess_num, 100);
@@ -2458,7 +2466,7 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
     let ctx = ReadCtx {
         peers: Arc::new(PeerSlots::default()),
         db: db.clone(),
-        receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
+        receive_thread_cvar: ReceiveWake::new(),
         internal_topic_key: Arc::new(AtomicI32::new(-1)),
         listener_topic: Arc::new(TopicTable::default()),
         status_emitter: StatusEmitter::new(),
@@ -2685,6 +2693,7 @@ fn do_receive_cb_stops_mid_batch_when_closed_in_callback() {
         &mut buff,
         &mut scratch,
         &udata,
+        None,
         &mut Vec::new(),
     );
 
@@ -2743,6 +2752,7 @@ fn listener_drop_from_receive_cb_does_not_panic_self_join() {
         &subs,
         drop_self_cb,
         udata,
+        None,
         StatusEmitter::new(),
     )
     .unwrap();
@@ -2863,6 +2873,7 @@ fn listener_drop_from_callback_skips_status_callback_on_final_flush_error() {
         &subs,
         receive_cb,
         UData(Arc::as_ptr(&ctx) as *mut libc::c_void),
+        None,
         emitter,
     )
     .unwrap();
@@ -2923,7 +2934,7 @@ fn poisoned_peers_and_slot_state_recover_delivery() {
     assert!(peers.is_poisoned());
     assert!(slot.state.is_poisoned());
 
-    let cvar = Arc::new((Mutex::new(false), Condvar::new()));
+    let cvar = ReceiveWake::new();
     let mut batch = vec![
         QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7,1, b"m1", true).unwrap()),
         QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7,2, b"m2", true).unwrap()),
@@ -2962,6 +2973,7 @@ fn poisoned_peers_and_slot_state_recover_delivery() {
         &mut buff,
         &mut decomp,
         &UData((&seen as *const Mutex<Vec<String>>) as *mut libc::c_void),
+        None,
         &mut Vec::new(),
     );
 
@@ -3048,18 +3060,19 @@ fn poisoned_receive_thread_cvar_stays_alive_and_exits_cleanly() {
         &HashMap::new(),
         noop_cb,
         UData::null(),
+        None,
         StatusEmitter::new(),
     )
     .expect("Listener::new");
 
     let cvar_p = listener.receive_thread_cvar.clone();
     assert!(thread::spawn(move || {
-        let _g = cvar_p.0.lock().unwrap();
+        let _g = cvar_p.lock.lock().unwrap();
         panic!("poison receive_thread_cvar");
     })
     .join()
     .is_err());
-    assert!(listener.receive_thread_cvar.0.is_poisoned());
+    assert!(listener.receive_thread_cvar.lock.is_poisoned());
 
     receive_thread_notify(&listener.receive_thread_cvar);
     thread::sleep(Duration::from_millis(80));
@@ -3166,6 +3179,7 @@ fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
         &mut buff,
         &mut decomp,
         &UData((&received as *const Mutex<Vec<String>>) as *mut libc::c_void),
+        None,
         &mut Vec::new(),
     );
 
@@ -3260,6 +3274,7 @@ fn oversized_wire_frame_advances_cursor_emits_status_and_allows_subsequent_deliv
         &keys,
         cb_collect,
         UData(received_ptr),
+        None,
         emitter,
     )
     .expect("Listener::new");
@@ -3433,6 +3448,7 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
         &mut buff,
         &mut scratch,
         &udata,
+        None,
         &mut Vec::new(),
     );
 
@@ -3477,6 +3493,7 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
         &mut buff,
         &mut scratch,
         &udata,
+        None,
         &mut Vec::new(),
     );
 
@@ -3628,7 +3645,7 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
     let read_ctx = ReadCtx {
         peers: Arc::new(PeerSlots::default()),
         db: db.clone(),
-        receive_thread_cvar: Arc::new((Mutex::new(false), Condvar::new())),
+        receive_thread_cvar: ReceiveWake::new(),
         internal_topic_key: Arc::new(AtomicI32::new(-1)),
         listener_topic: Arc::new(TopicTable::default()),
         status_emitter: emitter.clone(),
@@ -3698,5 +3715,202 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
     drop(h);
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn do_receive_cb_routes_internal_handler_without_user_cb_guard() {
+    struct Ctx {
+        internal_payloads: Mutex<Vec<Vec<u8>>>,
+        internal_in_user_cb: Mutex<Vec<bool>>,
+        user_payloads: Mutex<Vec<Vec<u8>>>,
+        user_in_user_cb: Mutex<Vec<bool>>,
+    }
+
+    fn internal_cb(data: &[u8], udata: *mut libc::c_void) {
+        let ctx = unsafe { &*(udata as *const Ctx) };
+        ctx.internal_in_user_cb
+            .lock()
+            .unwrap()
+            .push(crate::status::in_user_callback());
+        ctx.internal_payloads.lock().unwrap().push(data.to_vec());
+    }
+
+    extern "C" fn user_cb(
+        _to: *const i8,
+        _from: *const i8,
+        data: *const u8,
+        dsize: usize,
+        udata: *mut libc::c_void,
+    ) {
+        let ctx = unsafe { &*(udata as *const Ctx) };
+        ctx.user_in_user_cb
+            .lock()
+            .unwrap()
+            .push(crate::status::in_user_callback());
+        let bytes = unsafe { std::slice::from_raw_parts(data, dsize) }.to_vec();
+        ctx.user_payloads.lock().unwrap().push(bytes);
+    }
+
+    let slot = PeerSlot::new(1, "peer");
+    let peers: PeerList = Arc::new(PeerSlots::from_slots([slot.clone()]));
+    let listener_topic = Arc::new(TopicTable::default());
+    listener_topic.insert(7, "app");
+    listener_topic.insert(9, settings::INTERNAL_CHANNEL_TOPIC);
+    let mut topic_cache = TopicCache::new(&listener_topic);
+    let internal_key = Arc::new(AtomicI32::new(9));
+    let is_close = Arc::new(AtomicBool::new(false));
+
+    let ctx = Box::new(Ctx {
+        internal_payloads: Mutex::new(Vec::new()),
+        internal_in_user_cb: Mutex::new(Vec::new()),
+        user_payloads: Mutex::new(Vec::new()),
+        user_in_user_cb: Mutex::new(Vec::new()),
+    });
+    let ctx_ptr = (&*ctx as *const Ctx) as *mut libc::c_void;
+    let udata = unsafe { udata_from_ptr(ctx_ptr) };
+
+    slot.queue(QueuedFrame::Message(
+        QueuedMessage::new(&slot.mempool, 9, 1, b"int_ev", false).unwrap(),
+    ));
+    slot.queue(QueuedFrame::Message(
+        QueuedMessage::new(&slot.mempool, 7, 2, b"m1", true).unwrap(),
+    ));
+    slot.queue(QueuedFrame::Message(
+        QueuedMessage::new(&slot.mempool, 7, 3, b"m2", true).unwrap(),
+    ));
+
+    let mut buff = vec![0u8; 64];
+    let mut scratch = Vec::new();
+    let mut batch = Vec::new();
+    do_receive_cb(
+        &peers,
+        &listener_topic,
+        &mut topic_cache,
+        &internal_key,
+        &is_close,
+        None,
+        None,
+        user_cb,
+        &mut buff,
+        &mut scratch,
+        &udata,
+        Some((internal_cb, ctx_ptr)),
+        &mut batch,
+    );
+
+    assert!(!crate::status::in_user_callback());
+    assert_eq!(*ctx.internal_payloads.lock().unwrap(), vec![b"int_ev".to_vec()]);
+    assert_eq!(*ctx.internal_in_user_cb.lock().unwrap(), vec![false]);
+    assert_eq!(
+        *ctx.user_payloads.lock().unwrap(),
+        vec![b"m1".to_vec(), b"m2".to_vec()]
+    );
+    assert_eq!(*ctx.user_in_user_cb.lock().unwrap(), vec![true, true]);
+    assert_eq!(slot.state.lock().unwrap().last_mess_num, 3);
+}
+
+#[test]
+fn flush_received_messages_skips_lock_when_awake_and_wakes_when_sleeping() {
+    let slot = PeerSlot::new(1, "peer");
+    let peers: PeerList = Arc::new(PeerSlots::from_slots([slot.clone()]));
+    let wake = ReceiveWake::new();
+
+    // 1. While receive_thread is awake (sleeping == false), flush must not lock wake.lock.
+    {
+        let _hold = wake.lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slot_t = slot.clone();
+        let peers_t = peers.clone();
+        let wake_t = wake.clone();
+        let jh = thread::spawn(move || {
+            let mut flush = vec![QueuedFrame::Message(
+                QueuedMessage::new(&slot_t.mempool, 7, 1, b"a", true).unwrap(),
+            )];
+            flush_received_messages(&slot_t, &mut flush, &wake_t, &peers_t);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_ok(),
+            "flush blocked on wake.lock while sleeping == false"
+        );
+        jh.join().unwrap();
+    }
+    assert!(peers.has_pending_seq_cst());
+
+    // 2. While sleeping == true, a second flush into an already non-empty slot must also
+    // skip wake.lock (only empty -> non-empty called peers.queued()).
+    {
+        let _hold = wake.lock.lock().unwrap();
+        wake.sleeping.store(true, Ordering::SeqCst);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slot_t = slot.clone();
+        let peers_t = peers.clone();
+        let wake_t = wake.clone();
+        let jh = thread::spawn(move || {
+            let mut flush = vec![QueuedFrame::Message(
+                QueuedMessage::new(&slot_t.mempool, 7, 2, b"b", true).unwrap(),
+            )];
+            flush_received_messages(&slot_t, &mut flush, &wake_t, &peers_t);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_ok(),
+            "second flush into non-empty slot blocked on wake.lock"
+        );
+        jh.join().unwrap();
+        wake.sleeping.store(false, Ordering::SeqCst);
+    }
+
+    // Drain slot so next flush transitions empty -> non-empty.
+    {
+        let mut state = slot.state.lock().unwrap();
+        for frame in state.messages.drain(..) {
+            if let QueuedFrame::Message(m) = frame {
+                m.free(&slot.mempool);
+            }
+        }
+        slot.has_messages.store(false, Ordering::Release);
+        peers.dequeued();
+    }
+    assert!(!peers.has_pending_seq_cst());
+
+    // 3. While receive_thread is sleeping, an empty -> non-empty flush must wake it promptly.
+    let wake_w = wake.clone();
+    let peers_w = peers.clone();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let waiter = thread::spawn(move || {
+        let mut started = wake_w.lock.lock().unwrap();
+        wake_w.sleeping.store(true, Ordering::SeqCst);
+        assert!(!peers_w.has_pending_seq_cst());
+        *started = false;
+        ready_tx.send(()).unwrap();
+        let t0 = std::time::Instant::now();
+        let (started, timeout) = wake_w
+            .cvar
+            .wait_timeout(started, Duration::from_millis(500))
+            .unwrap();
+        wake_w.sleeping.store(false, Ordering::SeqCst);
+        (*started, timeout.timed_out(), t0.elapsed())
+    });
+    ready_rx.recv().unwrap();
+    // Wait until the waiter has dropped wake.lock inside wait_timeout.
+    thread::sleep(Duration::from_millis(20));
+
+    let mut flush = vec![QueuedFrame::Message(
+        QueuedMessage::new(&slot.mempool, 7, 3, b"c", true).unwrap(),
+    )];
+    flush_received_messages(&slot, &mut flush, &wake, &peers);
+
+    let (started, timed_out, elapsed) = waiter.join().unwrap();
+    assert!(started && !timed_out, "waiter was not woken (elapsed={elapsed:?})");
+    assert!(elapsed < Duration::from_millis(250), "wake took {elapsed:?}");
+
+    // Free queued frame.
+    let mut state = slot.state.lock().unwrap();
+    for frame in state.messages.drain(..) {
+        if let QueuedFrame::Message(m) = frame {
+            m.free(&slot.mempool);
+        }
+    }
 }
 

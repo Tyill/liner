@@ -28,6 +28,7 @@ pub(super) fn do_receive_cb(peers: &PeerList,
                  buff_data: &mut Vec<u8>,
                  decomp_scratch: &mut Vec<u8>,
                  udata: &UData,
+                 internal_handler: Option<(InternalReceiveCb, *mut libc::c_void)>,
                  batch: &mut Vec<QueuedFrame>){
     if is_close.load(Ordering::Acquire) {
         return;
@@ -71,25 +72,32 @@ pub(super) fn do_receive_cb(peers: &PeerList,
             }
             match frame {
                 QueuedFrame::Message(m) => {
-                    let should_advance = advances_ack_cursor(m.listener_topic_key, internal_topic_key, m.at_least_once_delivery());
+                    let is_internal = is_internal_message(m.listener_topic_key, internal_topic_key);
+                    let should_advance = !is_internal || m.at_least_once_delivery();
                     let m_num = m.number_mess;
-                    // No table lock is held while `receive_cb` runs: the topic comes from the
+                    // No table lock is held while callbacks run: the topic comes from the
                     // receive thread's copy of the table. The callback can be slow, and
                     // subscribe/unsubscribe must not wait for it.
                     if let Some(topic_to) = topic_cache.topic(listener_topic, m.listener_topic_key) {
                         let decoded = m.take_data_result(&slot.mempool, buff_data, decomp_scratch);
                         match decoded {
                             Ok(mlen) => {
-                                // The same flag as for `status_cb` and `log_cb`: stop, delete and
-                                // callback setters are refused from the receive callback.
-                                let _in_user_cb = crate::status::enter_user_callback();
-                                receive_cb(
-                                    topic_to.as_c_str().as_ptr(),
-                                    topic_from.as_ptr(),
-                                    buff_data[..mlen].as_ptr(),
-                                    mlen,
-                                    udata.0,
-                                );
+                                if let (true, Some((internal_cb, internal_udata))) =
+                                    (is_internal, internal_handler)
+                                {
+                                    internal_cb(&buff_data[..mlen], internal_udata);
+                                } else {
+                                    // The same flag as for `status_cb` and `log_cb`: stop, delete and
+                                    // callback setters are refused from the receive callback.
+                                    let _in_user_cb = crate::status::enter_user_callback();
+                                    receive_cb(
+                                        topic_to.as_c_str().as_ptr(),
+                                        topic_from.as_ptr(),
+                                        buff_data[..mlen].as_ptr(),
+                                        mlen,
+                                        udata.0,
+                                    );
+                                }
                             }
                             Err(reason) => {
                                 print_error!(&format!(

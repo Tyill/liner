@@ -273,7 +273,11 @@ impl FrameReadState {
                 let mem_pos = self.mem_pos;
                 let mem_len = self.msize;
                 let header = FrameHeader::read(mp, mem_pos, mem_len);
-                *self = Self::new();
+                // skip_remaining == 0 and !in_ping are already guaranteed above;
+                // mem_pos/mem_fill are overwritten when the next header finishes,
+                // and hdr is only read when hdr_got == 4.
+                self.msize = 0;
+                self.hdr_got = 0;
                 return match header {
                     Ok(header) => (consumed, FeedOutcome::Frame { mem_pos, mem_len, header }, None),
                     // Not a message: the frame freed by the read, the line logged by the caller.

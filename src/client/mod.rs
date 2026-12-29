@@ -12,7 +12,6 @@ use crate::status::{
 };
 
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::ffi::CStr;
 use mio::net::TcpListener;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -345,7 +344,6 @@ pub struct ClientRepr {
     /// Lock-independent liveness snapshot updated only at `run()` / `stop()` boundaries
     /// (never held across store I/O or worker join), so `is_running()` never blocks on slow store calls.
     liveness: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>)>>,
-    receive_cb: Mutex<(Option<UCbackIntern>, UData)>,
     status_emitter: StatusEmitter,
     /// FFI calls currently in flight on this handle; `lnr_delete_client` refuses while non-zero.
     active_calls: AtomicUsize,
@@ -457,7 +455,6 @@ fn client_fields(
             }),
             lifecycle_cvar: Condvar::new(),
             liveness: Mutex::new(None),
-            receive_cb: Mutex::new((None, UData::null())),
             status_emitter: StatusEmitter::new(),
             active_calls: AtomicUsize::new(0),
         }),

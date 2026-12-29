@@ -112,17 +112,14 @@ impl ClientRepr {
                 );
             }
         };
-        {
-            let mut cb_guard = self.receive_cb.lock().unwrap_or_else(|e| e.into_inner());
-            *cb_guard = (Some(receive_cb), udata);
-        }
         let listener = match Listener::new(
             tcp_listener,
             self.db.clone(),
             &self.source_topic,
             &state.subscriptions,
-            client_receive_wrapper,
-            UData(client_ptr as *mut libc::c_void),
+            receive_cb,
+            udata,
+            Some((client_internal_receive, UData(client_ptr as *mut libc::c_void))),
             self.status_emitter.clone(),
         ) {
             Ok(l) => l,

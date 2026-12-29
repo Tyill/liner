@@ -217,11 +217,16 @@ impl PeerSlots {
         self.pending.load(Ordering::Acquire) > 0
     }
 
+    fn has_pending_seq_cst(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) > 0
+    }
+
     /// Called under the slot's `state` lock when its queue goes from empty to non-empty. The
     /// lock is what keeps the count with the queue: the receive thread cannot take the queue
     /// between the count and the frames.
+    /// `SeqCst` pairs with `ReceiveWake::sleeping` in the Dekker check before sleeping.
     fn queued(&self) {
-        self.pending.fetch_add(1, Ordering::Release);
+        self.pending.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Called under the slot's `state` lock when a non-empty queue is taken or dropped.
@@ -484,11 +489,52 @@ struct Slots {
     entries: HashMap<i32, Arc<PeerSlot>>,
 }
 
+/// Handler for frames routed to `INTERNAL_CHANNEL_TOPIC`, bypassing user `receive_cb`
+/// and `enter_user_callback()`.
+pub(crate) type InternalReceiveCb = fn(&[u8], *mut libc::c_void);
+
+/// Wake-up coordination between reader flushes and `receive_thread`.
+///
+/// Dekker ordering (`SeqCst` on `sleeping` and `PeerSlots::pending`) lets a flush skip
+/// `lock` + `notify_one` while `receive_thread` is awake, without risking a lost wake-up:
+/// - `receive_thread` stores `sleeping = true` (`SeqCst`), then loads `pending` (`SeqCst`).
+/// - A flush calls `peers.queued()` (`fetch_add(1, SeqCst)`), releases `slot.state`, then
+///   loads `sleeping` (`SeqCst`).
+///
+/// By total `SeqCst` order, either the thread sees `pending > 0` or the flush sees
+/// `sleeping == true` and calls `notify()`.
+pub(crate) struct ReceiveWake {
+    lock: Mutex<bool>,
+    cvar: Condvar,
+    sleeping: AtomicBool,
+}
+
+impl ReceiveWake {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            lock: Mutex::new(false),
+            cvar: Condvar::new(),
+            sleeping: AtomicBool::new(false),
+        })
+    }
+
+    pub(crate) fn notify(&self) {
+        *self.lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.cvar.notify_one();
+    }
+
+    pub(crate) fn wake_if_sleeping(&self) {
+        if self.sleeping.load(Ordering::SeqCst) {
+            self.notify();
+        }
+    }
+}
+
 /// Shared state the stream thread delivers into.
 struct ReadCtx {
     peers: PeerList,
     db: Arc<Mutex<dyn Store>>,
-    receive_thread_cvar: Arc<(Mutex<bool>, Condvar)>,
+    receive_thread_cvar: Arc<ReceiveWake>,
     internal_topic_key: Arc<AtomicI32>,
     /// Topics this listener accepts, with their keys: sent back in every hello-ack.
     listener_topic: Arc<TopicTable>,
@@ -501,7 +547,7 @@ struct ReadCtx {
 pub struct Listener{
     stream_thread: Option<JoinHandle<()>>,
     receive_thread: Option<JoinHandle<()>>,
-    receive_thread_cvar: Arc<(Mutex<bool>, Condvar)>,
+    receive_thread_cvar: Arc<ReceiveWake>,
     listener_topic: Arc<TopicTable>,
     internal_topic_key: Arc<AtomicI32>,
     is_close: Arc<AtomicBool>,
@@ -515,8 +561,10 @@ fn topic_cstring(topic: &str) -> Arc<CString> {
 }
 
 impl Listener {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(mut listener: TcpListener,
                db: Arc<Mutex<dyn Store>>, source_topic: &str, subscriptions: &HashMap<i32, String>, receive_cb: UCbackIntern, udata: UData,
+               internal_handler: Option<(InternalReceiveCb, UData)>,
                status_emitter: StatusEmitter)->Result<Listener, String>{
         #[cfg(test)]
         if test_force_listener_new_error_load() {
@@ -551,7 +599,7 @@ impl Listener {
             }
         }
 
-        let receive_thread_cvar: Arc<(Mutex<bool>, Condvar)> = Arc::new((Mutex::new(false), Condvar::new()));
+        let receive_thread_cvar = ReceiveWake::new();
         let receive_thread_cvar_ = receive_thread_cvar.clone();
 
         poll.registry()
@@ -672,17 +720,20 @@ impl Listener {
                 // Copy of the topic table, taken again after a subscribe or an unsubscribe.
                 let mut topic_cache = TopicCache::new(&listener_topic_);
                 while !is_close_.load(Ordering::Acquire){
-                    let (lock, cvar) = &*receive_thread_cvar_;
+                    let wake = &*receive_thread_cvar_;
                     // Frames waiting: the pass starts at once, without the lock of the wake-up.
                     let mut has_new_mess = peers_recv.has_pending();
                     if !has_new_mess {
-                        let mut _started = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        // A flush ends with its queue, before it wakes: one that ended since
-                        // the check above is seen under the lock.
-                        has_new_mess = peers_recv.has_pending();
-                        if !has_new_mess{
+                        let mut _started = wake.lock.lock().unwrap_or_else(|e| e.into_inner());
+                        wake.sleeping.store(true, Ordering::SeqCst);
+                        // A flush ends with its queue and `peers.queued()` (`SeqCst`) before
+                        // checking `sleeping` (`SeqCst`): either this load sees the pending
+                        // frame or the flush sees `sleeping == true` and notifies.
+                        has_new_mess = peers_recv.has_pending_seq_cst();
+                        if !has_new_mess {
                             *_started = false;
-                            _started = cvar
+                            _started = wake
+                                .cvar
                                 .wait_timeout(
                                     _started,
                                     Duration::from_millis(settings::LISTENER_THREAD_WAIT_TIMEOUT_MS),
@@ -691,6 +742,7 @@ impl Listener {
                                 .0;
                             has_new_mess = *_started || peers_recv.has_pending();
                         }
+                        wake.sleeping.store(false, Ordering::SeqCst);
                     }
                     if has_new_mess && !is_close_.load(Ordering::Acquire){
                         if test_take_panic_listener_recv() {
@@ -699,7 +751,7 @@ impl Listener {
                         if topic_cache.is_stale(&listener_topic_) {
                             topic_cache = TopicCache::new(&listener_topic_);
                         }
-                        do_receive_cb(&peers_recv, &listener_topic_, &mut topic_cache, &internal_topic_key_recv, &is_close_, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata, &mut batch);
+                        do_receive_cb(&peers_recv, &listener_topic_, &mut topic_cache, &internal_topic_key_recv, &is_close_, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata, internal_handler.as_ref().map(|(cb, u)| (*cb, u.0)), &mut batch);
                         // Caught up: nothing is waiting any more. While frames keep coming the
                         // buffers stay as they are: released after every pass, a large message
                         // would have the next one page its room in again, and a queue fed faster
@@ -861,13 +913,13 @@ impl Drop for Listener {
 fn flush_received_messages(
     slot: &PeerSlot,
     mess_buff: &mut Vec<QueuedFrame>,
-    receive_thread_cvar: &Arc<(Mutex<bool>, Condvar)>,
+    receive_thread_cvar: &Arc<ReceiveWake>,
     peers: &PeerList,
 ) {
     if mess_buff.is_empty() {
         return;
     }
-    {
+    let became_non_empty = {
         let mut state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         // Counted with the queue, under its lock: a second flush into a queue not taken yet
         // adds nothing, and the receive thread takes the queue and uncounts it as one.
@@ -878,16 +930,18 @@ fn flush_received_messages(
             // goes to the receive thread with them and comes back with the next pass, instead
             // of being copied into flush by flush.
             std::mem::swap(&mut state.messages, mess_buff);
+            true
         } else {
             state.messages.append(mess_buff);
+            false
         }
-    }
-    let (lock, cvar) = &**receive_thread_cvar;
-    // Always wake: skipping notify when *started is already true can miss
-    // the receive thread entering wait_timeout → ~LISTENER wait spikes.
+    };
     // The queue is let go first: the lock of the wake-up is not held over a slot's.
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-    cvar.notify_one();
+    // Only the empty->non-empty transition called `peers.queued()` and needs to wake a
+    // sleeping `receive_thread`; if it is awake, `sleeping` is false and the lock is skipped.
+    if became_non_empty {
+        receive_thread_cvar.wake_if_sleeping();
+    }
 }
 
 /// The receive thread's buffers after a pass, emptied first: each one is filled from an empty
@@ -902,10 +956,8 @@ fn release_large_buffers<T>(bufs: &mut [&mut Vec<T>], keep: usize) {
     }
 }
 
-fn receive_thread_notify(receive_thread_cvar: &Arc<(Mutex<bool>, Condvar)>){
-    let (lock, cvar) = &**receive_thread_cvar;
-    *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
-    cvar.notify_one();
+fn receive_thread_notify(receive_thread_cvar: &Arc<ReceiveWake>) {
+    receive_thread_cvar.notify();
 }
 
 #[cfg(test)]

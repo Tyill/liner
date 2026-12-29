@@ -1,5 +1,6 @@
 use super::*;
 use crate::UData;
+use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -1870,10 +1871,10 @@ extern "C" fn recv_track_user_cb(
 
 #[cfg(feature = "redis")]
 #[test]
-fn client_receive_wrapper_routes_internal_channel_without_user_cb() {
+fn client_internal_receive_applies_event_without_user_cb() {
     let _run_lock = client_run_test_lock();
     let Some(url) = liner_test_redis_url() else {
-        eprintln!("skip client_receive_wrapper_routes_internal_channel_without_user_cb: redis unavailable");
+        eprintln!("skip client_internal_receive_applies_event_without_user_cb: redis unavailable");
         return;
     };
     let pid = std::process::id();
@@ -1885,54 +1886,66 @@ fn client_receive_wrapper_routes_internal_channel_without_user_cb() {
         &url,
     )
     .expect("client");
+    let capture = Box::new(StatusCapture {
+        kinds: Mutex::new(Vec::new()),
+    });
+    let raw_capture = Box::into_raw(capture);
+    client.set_status_cb(
+        Some(status_capture_cb),
+        UData(raw_capture as *mut libc::c_void),
+    );
     let called = Box::new(AtomicBool::new(false));
     let raw_called = Box::into_raw(called);
     assert!(client.run(
         recv_track_user_cb,
         UData(raw_called as *mut libc::c_void),
     ));
+    client
+        .lock_state()
+        .related_topics
+        .insert("some_topic".to_string());
 
     let client_ptr = &*client as *const ClientRepr as *mut libc::c_void;
-    let internal_to = std::ffi::CString::new(INTERNAL_CHANNEL_TOPIC).unwrap();
-    let app_to = std::ffi::CString::new(topic.as_str()).unwrap();
-    let from = std::ffi::CString::new("peer").unwrap();
     let internal_data =
         encode_internal_event(InternalEventKind::Subscribed, "peer", "some_topic", "").unwrap();
+
+    // Null udata must be ignored safely.
+    unsafe {
+        (*raw_capture).kinds.lock().unwrap().clear();
+    }
+    client_internal_receive(&internal_data, std::ptr::null_mut());
+    assert!(
+        !unsafe { (*raw_capture).kinds.lock().unwrap() }
+            .iter()
+            .any(|(k, t, p)| { *k == LNR_PEER_SUBSCRIBED && t == "some_topic" && p == "peer" }),
+        "null udata must not apply internal channel event"
+    );
 
     unsafe {
         (*raw_called).store(false, Ordering::SeqCst);
     }
-    client_receive_wrapper(
-        internal_to.as_ptr(),
-        from.as_ptr(),
-        internal_data.as_ptr(),
-        internal_data.len(),
-        client_ptr,
+    client_internal_receive(&internal_data, client_ptr);
+    let events = unsafe { (*raw_capture).kinds.lock().unwrap().clone() };
+    assert!(
+        events
+            .iter()
+            .any(|(k, t, p)| { *k == LNR_PEER_SUBSCRIBED && t == "some_topic" && p == "peer" }),
+        "expected LNR_PEER_SUBSCRIBED from client_internal_receive, got {:?}",
+        events
     );
     assert!(
         !unsafe { (*raw_called).load(Ordering::SeqCst) },
         "internal channel must not invoke user callback"
     );
-
-    unsafe {
-        (*raw_called).store(false, Ordering::SeqCst);
-    }
-    let app_data = b"hi";
-    client_receive_wrapper(
-        app_to.as_ptr(),
-        from.as_ptr(),
-        app_data.as_ptr(),
-        app_data.len(),
-        client_ptr,
-    );
     assert!(
-        unsafe { (*raw_called).load(Ordering::SeqCst) },
-        "regular messages must still invoke user callback"
+        !crate::status::in_user_callback(),
+        "internal channel must not leave user-callback guard active"
     );
 
     drop(client);
     unsafe {
         drop(Box::from_raw(raw_called));
+        drop(Box::from_raw(raw_capture));
     }
 }
 
@@ -3290,7 +3303,7 @@ fn poisoned_client_mtx_still_processes_internal_channel_events() {
     }));
     statuses.lock().unwrap().clear();
 
-    // Poison tx.state so client_receive_wrapper must recover via into_inner().
+    // Poison tx.state so client_internal_receive must recover via into_inner().
     let state = &tx.state;
     let res = std::thread::scope(|s| {
         s.spawn(|| {
