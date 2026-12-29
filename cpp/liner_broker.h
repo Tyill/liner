@@ -3,6 +3,7 @@
 #include "../include/liner.h"
 
 #include <string>
+#include <string_view>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -42,18 +43,16 @@ public:
       : m_hClient(other.m_hClient),
         m_receiveCb(std::move(other.m_receiveCb)),
         m_statusCb(std::move(other.m_statusCb)),
-        m_retiredReceiveCbs(std::move(other.m_retiredReceiveCbs)),
-        m_retiredStatusCbs(std::move(other.m_retiredStatusCbs)) {
+        m_retiredReceiveCbs(std::move(other.m_retiredReceiveCbs)) {
       other.m_hClient = nullptr;
   }
   LinerBroker& operator=(LinerBroker&& other) noexcept {
       if (this != &other) {
-          deleteClient(m_hClient);
+          deleteClient();
           m_hClient = other.m_hClient;
           m_receiveCb = std::move(other.m_receiveCb);
           m_statusCb = std::move(other.m_statusCb);
           m_retiredReceiveCbs = std::move(other.m_retiredReceiveCbs);
-          m_retiredStatusCbs = std::move(other.m_retiredStatusCbs);
           other.m_hClient = nullptr;
       }
       return *this;
@@ -61,13 +60,20 @@ public:
   // Deletes the client; its threads are joined, so no callback runs after it. The library
   // refuses the delete while another call on the same handle is in flight (`LNR_ERR_BUSY`) or
   // from inside a user callback, also one of another client (`LNR_ERR_INVALID_ARG`). There is
-  // no safe moment to wait for: the error code and message go to stderr and the process ends
-  // with `std::terminate()`.
+  // no safe moment to wait for: the error code and message go to stderr and the process goes on
+  // alive: the client and the callbacks stored by this object are not freed, they are leaked.
   ~LinerBroker(){
-      deleteClient(m_hClient);
+      deleteClient();
   }
-  using ReceiveCBack = std::function<void(const std::string& to, const std::string& from, const std::string& data)>;
-  using StatusCBack = std::function<void(int kind, const std::string& topic, const std::string& peer, const std::string& message)>;
+
+public:
+  /// The receive callback, called as `cb(to, from, data)`: the topics and the message as views
+  /// of the library's buffers, valid until the callback returns. `data` is not copied, keeps
+  /// embedded NULs (its size is the byte count) and is not terminated with a NUL: copy it into
+  /// a `std::string` to keep it. Needs C++17.
+  using ReceiveCBack = std::function<void(std::string_view to, std::string_view from, std::string_view data)>;
+  /// The status callback: its texts are views too, valid until the callback returns.
+  using StatusCBack = std::function<void(int kind, std::string_view topic, std::string_view peer, std::string_view message)>;
   
   /// Start listener/sender threads. Exceptions thrown by `cb` are caught at the FFI boundary.
   /// Idempotent while already running (keeps the existing callback). False when the client is
@@ -75,10 +81,17 @@ public:
   /// without a library call (the last error stays as it was), while another `run` or
   /// `setStatusCallback` of this object is in flight on any thread, this one included: a log
   /// callback raised by that call.
+  /// An empty `cb` is an empty `std::function`, a null function pointer included. Its parameters must be `std::string_view`; a callable
+  /// taking `const std::string&` does not compile: copy `data` into a `std::string` inside the callback to keep it.
   bool run(ReceiveCBack cb){
       if (!m_hClient || !cb){
           return false;
       }
+      return startReceive(std::move(cb));
+  }
+
+private:
+  bool startReceive(ReceiveCBack cb){
       // Taken without waiting and held through the library call and its bookkeeping: two
       // starts on one object would otherwise both take the library's "already running"
       // answer for a replacement and free the callback its listener thread still uses.
@@ -111,6 +124,7 @@ public:
       return true;
   }
 
+public:
   /// Stop listener/sender; `clear*` and `run` are allowed again afterwards.
   /// One call, no wait: false at once when the client is null, when the library refuses the
   /// call from inside a user callback (also one of another client, `LNR_ERR_INVALID_ARG`) or
@@ -124,7 +138,6 @@ public:
       if (ok){
           std::lock_guard<std::mutex> lock(m_cbMutex);
           m_retiredReceiveCbs.clear();
-          m_retiredStatusCbs.clear();
       }
       return ok;
   }
@@ -189,44 +202,29 @@ public:
       return msg ? std::string(msg) : std::string();
   }
 
-  /// Status / background-error callback. Pass empty function to clear.
+  /// Status / background-error callback, installed once before the first `run` (init-only).
   /// Exceptions thrown by `cb` are caught at the FFI boundary.
-  /// One call, no wait: false at once when the client is null, when the library refuses the
-  /// call from inside a user callback (also one of another client, `LNR_ERR_INVALID_ARG`) or
-  /// while another call on the same handle is in flight (`LNR_ERR_BUSY`); the callback is
-  /// unchanged then and the new one is never called. Also false at once, without a library
-  /// call (the last error stays as it was), while another `run` or `setStatusCallback` of this
-  /// object is in flight on any thread, this one included.
+  /// Passing an empty function, calling again after success, calling during or after the first
+  /// `run` (including after `stop`), or calling from inside a user callback returns false with
+  /// `LNR_ERR_INVALID_ARG` and leaves the slot unchanged.
+  /// Also false at once, without a library call (the last error stays as it was), while another
+  /// `run` or `setStatusCallback` of this object is in flight on any thread, this one included.
   bool setStatusCallback(StatusCBack cb){
       if (!m_hClient){
           return false;
       }
-      // Taken without waiting and held through the library call and its bookkeeping, so that
-      // of two changes the bookkeeping keeps the order of the library calls: the callback
-      // left stored is the one the library holds, the other one is retired.
       std::unique_lock<std::mutex> lock(m_cbMutex, std::try_to_lock);
       if (!lock.owns_lock()){
           return false;
       }
       if (!cb){
-          const bool ok = lnr_set_status_cb(m_hClient, nullptr, nullptr) != FALSE;
-          if (ok){
-              // The cleared callback may still be running its last call on the status thread.
-              if (m_statusCb){
-                  m_retiredStatusCbs.push_back(std::move(m_statusCb));
-              }
-          }
-          return ok;
+          return lnr_set_status_cb(m_hClient, nullptr, nullptr) != FALSE;
       }
       // The library is given the address of the new callback before the call: it is kept only
-      // when the call succeeds.
+      // when the call succeeds (at most once before the first `run`).
       std::unique_ptr<StatusCBack> next(new StatusCBack(std::move(cb)));
       if (!lnr_set_status_cb(m_hClient, statusCb, next.get())){
           return false;
-      }
-      // The replaced callback may still be running its last call on the status thread.
-      if (m_statusCb){
-          m_retiredStatusCbs.push_back(std::move(m_statusCb));
       }
       m_statusCb = std::move(next);
       return true;
@@ -234,20 +232,31 @@ public:
 
   /// Matches C `lnr_send_to` last argument. Default `true` (at-least-once). Use `false` when peers
   /// use different SQLite files so acks are not shared (see docs/using-sqlite.md).
-  bool sendTo(const std::string& topic, const std::string& data, bool at_least_once_delivery = true){
+  /// `topic` accepts `const char*` (no temporary `std::string` for literals/C-strings) or
+  /// `const std::string&`. `data` is passed as a view without copying (embedded NULs preserved;
+  /// no NUL terminator needed).
+  bool sendTo(const char* topic, std::string_view data, bool at_least_once_delivery = true){
       if (m_hClient){
-          return lnr_send_to(m_hClient, topic.c_str(), data.data(), data.size(),
+          return lnr_send_to(m_hClient, topic, data.data(), data.size(),
                              at_least_once_delivery ? TRUE : FALSE);
       }
       return false;
   }
 
-  bool sendAll(const std::string& topic, const std::string& data, bool at_least_once_delivery = true){
+  bool sendTo(const std::string& topic, std::string_view data, bool at_least_once_delivery = true){
+      return sendTo(topic.c_str(), data, at_least_once_delivery);
+  }
+
+  bool sendAll(const char* topic, std::string_view data, bool at_least_once_delivery = true){
       if (m_hClient){
-          return lnr_send_all(m_hClient, topic.c_str(), data.data(), data.size(),
+          return lnr_send_all(m_hClient, topic, data.data(), data.size(),
                               at_least_once_delivery ? TRUE : FALSE);
       }
       return false;
+  }
+
+  bool sendAll(const std::string& topic, std::string_view data, bool at_least_once_delivery = true){
+      return sendAll(topic.c_str(), data, at_least_once_delivery);
   }
 
   bool subscribe(const std::string& topic){
@@ -286,19 +295,27 @@ public:
   }
 
   private:
-    /// Deletes `handle`; a refused delete ends the process (see the destructor).
-    static void deleteClient(lnr_hClient handle){
-        if (!handle){
-            return;
+    /// Deletes the client, unless the library refuses (see the destructor): the error code and
+    /// message go to stderr, the client stays alive and the receive and status callbacks are
+    /// let go instead of freed. True when the client is deleted.
+    bool deleteClient(){
+        if (!m_hClient){
+            return true;
         }
-        if (lnr_delete_client(handle)){
-            return;
+        if (lnr_delete_client(m_hClient)){
+            return true;
         }
-        const char* message = lnr_last_error_message(handle);
-        std::fprintf(stderr, "LinerBroker: lnr_delete_client refused, error %d (%s): terminating\n",
-                     lnr_last_error_code(handle), message ? message : "");
+        const char* message = lnr_last_error_message(m_hClient);
+        std::fprintf(stderr, "LinerBroker: lnr_delete_client refused, error %d (%s): the client and its callbacks stay alive, not freed\n",
+                     lnr_last_error_code(m_hClient), message ? message : "");
         std::fflush(stderr);
-        std::terminate();
+        m_receiveCb.release();
+        m_statusCb.release();
+        for (auto& cb : m_retiredReceiveCbs){
+            cb.release();
+        }
+        m_retiredReceiveCbs.clear();
+        return false;
     }
     explicit LinerBroker(lnr_hClient h) : m_hClient(h) {}
     // `udata` is the address of the stored callback. It outlives its use by the library: a
@@ -307,8 +324,9 @@ public:
     static void receiveCb(const char* to, const char* from, const char* data, size_t data_size, void* udata){
         if (udata){
             try {
-                (*static_cast<ReceiveCBack*>(udata))(to ? to : "", from ? from : "",
-                                                     std::string(data, data_size));
+                (*static_cast<ReceiveCBack*>(udata))(
+                    to ? to : "", from ? from : "",
+                    data ? std::string_view(data, data_size) : std::string_view());
             } catch (...) {
             }
         }
@@ -329,8 +347,7 @@ public:
     std::mutex m_cbMutex;
     std::unique_ptr<ReceiveCBack> m_receiveCb;
     std::unique_ptr<StatusCBack> m_statusCb;
-    /// Callbacks replaced or cleared by `run` / `setStatusCallback` while a thread of the
-    /// client could still be calling them; freed by a successful `stop` or with the client.
+    /// Callbacks replaced by `run` while a thread of the client could still be calling them;
+    /// freed by a successful `stop` or with the client.
     std::vector<std::unique_ptr<ReceiveCBack>> m_retiredReceiveCbs;
-    std::vector<std::unique_ptr<StatusCBack>> m_retiredStatusCbs;
 };

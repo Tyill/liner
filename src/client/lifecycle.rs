@@ -6,9 +6,10 @@ impl ClientRepr {
         let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
         if is_stopping_worker {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::AlreadyRunning,
-                "you can't run client from a worker callback while stopping",
+                "cannot run: called from a worker callback while stopping",
             );
         }
         if state.is_run {
@@ -18,7 +19,8 @@ impl ClientRepr {
         let sa = match str_to_socket_addr(&self.localhost) {
             Some(sa) => sa,
             None => {
-                return client_fail!(state, 
+                return client_fail!(
+                    state,
                     ErrorCode::Bind,
                     &format!("invalid bind address: {}", self.localhost),
                 );
@@ -67,7 +69,12 @@ impl ClientRepr {
                 &mut state.listener,
                 &mut state.subscriptions,
             ) {
-                rollback_run_catalog(&mut *db, &self.source_topic, &registered_extra, &mut state.subscriptions);
+                rollback_run_catalog(
+                    &mut *db,
+                    &self.source_topic,
+                    &registered_extra,
+                    &mut state.subscriptions,
+                );
                 state.published_addr = None;
                 return client_fail!(
                     state,
@@ -77,7 +84,12 @@ impl ClientRepr {
             }
             for topic in state.subscriptions.values() {
                 if let Err(err) = db.regist_topic(topic) {
-                    rollback_run_catalog(&mut *db, &self.source_topic, &registered_extra, &mut state.subscriptions);
+                    rollback_run_catalog(
+                        &mut *db,
+                        &self.source_topic,
+                        &registered_extra,
+                        &mut state.subscriptions,
+                    );
                     state.published_addr = None;
                     return client_fail!(state, ErrorCode::Store, &format!("{}", err));
                 }
@@ -112,17 +124,17 @@ impl ClientRepr {
                 );
             }
         };
-        {
-            let mut cb_guard = self.receive_cb.lock().unwrap_or_else(|e| e.into_inner());
-            *cb_guard = (Some(receive_cb), udata);
-        }
         let listener = match Listener::new(
             tcp_listener,
             self.db.clone(),
             &self.source_topic,
             &state.subscriptions,
-            client_receive_wrapper,
-            UData(client_ptr as *mut libc::c_void),
+            receive_cb,
+            udata,
+            Some((
+                client_internal_receive,
+                UData(client_ptr as *mut libc::c_void),
+            )),
             self.status_emitter.clone(),
         ) {
             Ok(l) => l,
@@ -151,7 +163,7 @@ impl ClientRepr {
             sender.load_prev_connects(&mut *self.db.lock().unwrap_or_else(|e| e.into_inner()));
         }
         for addr in state.bootstrap_addrs.drain(..) {
-            if !peers.iter().any(|p| *p == addr) {
+            if !peers.contains(&addr) {
                 peers.push(addr);
             }
         }
@@ -161,6 +173,7 @@ impl ClientRepr {
             }
         }
         state.is_run = true;
+        state.has_run = true;
         if let (Some(l), Some(s)) = (state.listener.as_ref(), state.sender.as_ref()) {
             *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((l.alive_flag(), s.alive_flag()));
@@ -173,7 +186,7 @@ impl ClientRepr {
             &mut state.address_topic,
             &self.db,
             state.sender.as_mut().unwrap(),
-            "client_connected",
+            InternalEventKind::ClientConnected,
             None,
         );
 
@@ -233,8 +246,8 @@ impl ClientRepr {
             }
             state.subscriptions.clear();
             if let Some(self_addr) = state.published_addr.as_deref() {
-                if let Some(addrs) = state.address_topic.get_mut(INTERNAL_CHANNEL_TOPIC) {
-                    addrs.retain(|a| a != self_addr);
+                if let Some(route) = state.address_topic.get_mut(INTERNAL_CHANNEL_TOPIC) {
+                    route.retain_addrs(|a| a != self_addr);
                 }
             }
             if let Some(sender) = state.sender.as_mut() {
@@ -247,7 +260,7 @@ impl ClientRepr {
                         &mut state.address_topic,
                         &self.db,
                         sender,
-                        "client_disconnected",
+                        InternalEventKind::ClientDisconnected,
                         None,
                     );
                 }
@@ -276,22 +289,20 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::InvalidArg,
-                "you can't subscribe from a worker callback while stopping",
+                "cannot subscribe: called from a worker callback while stopping",
             );
         }
         if topic.is_empty() {
             return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
         }
         if topic == self.source_topic {
-            return client_fail!(state, 
-                ErrorCode::SelfTopic,
-                "you can't subscribe on your own topic",
-            );
+            return client_fail!(state, ErrorCode::SelfTopic, "cannot subscribe to own topic",);
         }
         if topic == INTERNAL_CHANNEL_TOPIC {
-            return client_fail!(state, 
+            return client_fail!(
+                state,
                 ErrorCode::InternalTopic,
-                "you can't subscribe on internal channel topic",
+                "cannot subscribe to internal channel topic",
             );
         }
         if !subscribe_inner(
@@ -314,7 +325,7 @@ impl ClientRepr {
                 &mut state.address_topic,
                 &self.db,
                 state.sender.as_mut().unwrap(),
-                "subscribed",
+                InternalEventKind::Subscribed,
                 Some(topic),
             );
         }
@@ -329,40 +340,36 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::InvalidArg,
-                "you can't unsubscribe from a worker callback while stopping",
+                "cannot unsubscribe: called from a worker callback while stopping",
             );
         }
         if topic.is_empty() {
             return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
         }
         if topic == self.source_topic {
-            return client_fail!(state, 
+            return client_fail!(
+                state,
                 ErrorCode::SelfTopic,
-                "you can't unsubscribe on your own topic",
+                "cannot unsubscribe from own topic",
             );
         }
         if topic == INTERNAL_CHANNEL_TOPIC {
-            return client_fail!(state, 
+            return client_fail!(
+                state,
                 ErrorCode::InternalTopic,
-                "you can't unsubscribe on internal channel topic",
+                "cannot unsubscribe from internal channel topic",
             );
         }
-        if !unsubscribe_inner(
+        let Some(routes_err) = unsubscribe_inner(
             topic,
             &self.source_topic,
             &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
             state.is_run,
             &mut state.listener,
             &mut state.subscriptions,
-        ) {
+        ) else {
             return client_fail!(state, ErrorCode::Store, "unsubscribe failed");
-        }
-        let routes_err = self
-            .db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_listener_routes_for_topic(topic)
-            .err();
+        };
         if state.is_run {
             emit_internal_event(
                 state.is_run,
@@ -372,7 +379,7 @@ impl ClientRepr {
                 &mut state.address_topic,
                 &self.db,
                 state.sender.as_mut().unwrap(),
-                "unsubscribed",
+                InternalEventKind::Unsubscribed,
                 Some(topic),
             );
         }
@@ -386,7 +393,6 @@ impl ClientRepr {
         client_ok!(state);
         true
     }
-
 }
 /// Undo the catalog part of a failed `run()`: the source topic and the topics registered
 /// with it (the internal channel among them, see [`Client::run`]) leave the catalog, and
@@ -420,7 +426,7 @@ fn subscribe_inner(
         return false;
     }
     if topic == source_topic {
-        print_error!("you can't subscribe on your own topic");
+        print_error!("cannot subscribe to own topic");
         return false;
     }
     let topic_key = match db.get_topic_key(topic) {
@@ -448,41 +454,47 @@ fn unsubscribe_inner(
     is_run: bool,
     listener: &mut Option<Listener>,
     subscriptions: &mut HashMap<i32, String>,
-) -> bool {
+) -> Option<Option<String>> {
     if topic == source_topic {
-        print_error!("you can't unsubscribe on your own topic");
-        return false;
+        print_error!("cannot unsubscribe from own topic");
+        return None;
     }
     let topic_key = match db.get_topic_key(topic) {
         Ok(topic_key) => topic_key,
         Err(err) => {
             print_error!(&format!("{}", err));
-            return false;
+            return None;
         }
     };
-    if is_run {
-        if let Err(err) = db.unregist_topic(topic) {
-            print_error!(&format!("{}", err));
-            return false;
-        }
+    let routes_err = if is_run {
+        let err = match db.unregist_topic_and_remove_routes(topic) {
+            Ok(err) => err,
+            Err(err) => {
+                print_error!(&format!("{}", err));
+                return None;
+            }
+        };
         listener.as_mut().unwrap().unsubscribe(topic_key);
-    }
+        err
+    } else {
+        db.remove_listener_routes_for_topic(topic).err()
+    };
     subscriptions.remove(&topic_key);
-    true
+    Some(routes_err.map(|err| err.to_string()))
 }
 
 impl Drop for ClientRepr {
     fn drop(&mut self) {
         let _ = self.stop_unchecked();
         debug_assert_eq!(
-            self.active_calls.load(Ordering::SeqCst),
+            self.active_calls.load(Ordering::Acquire),
             0,
             "FFI call still in flight on a freed client"
         );
-        live_clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.client_id);
+        let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = live.iter().position(|&id| id == self.client_id) {
+            live.swap_remove(pos);
+        }
         tls_remove_last_error(self.client_id);
     }
 }

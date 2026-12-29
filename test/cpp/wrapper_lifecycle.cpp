@@ -1,16 +1,25 @@
 // Regression tests for cpp/liner_broker.h, run by test/sqlite/integration_cpp_wrapper_lifecycle.py
 // (the binary is built with ASan+UBSan):
-// 1. setStatusCallback refused inside a receive callback keeps the current callback.
-// 2. stop() and setStatusCallback answered LNR_ERR_BUSY (another call on the handle is in
-//    flight) return false at once, without waiting; the current callback is kept.
-// 3. The broker deleted inside its receive callback ends the process (child process).
-// 4. The status callback is replaced or cleared while statuses arrive: no callback is freed
-//    while called. An empty receive callback is refused.
+// 1. setStatusCallback is init-only before the first run(): refused inside a receive callback
+//    and after run(), keeping the first callback.
+// 2. stop() answered LNR_ERR_BUSY and setStatusCallback answered LNR_ERR_INVALID_ARG (already ran)
+//    return false at once, without waiting; the first callback is kept.
+// 3. The broker deleted inside its receive callback: the delete is refused and reported on
+//    stderr, the callbacks are kept and the leaked client still delivers, the process goes on
+//    (child process).
+// 4. Attempting to replace or clear the status callback while statuses arrive is refused (init-only)
+//    and keeps the first callback. An empty receive callback is refused.
 // 5. One thread of the client died during its start: run() answers true, the client is not
 //    running and the thread still alive keeps calling the receive callback it was given: the
 //    second run() must not free it.
 // 6. run() on a stopped client from several threads at once, each with its own callback:
 //    none of them frees the callback the listener thread uses.
+// 7. The receive callback gets the whole message, with a zero byte inside, and both topics
+//    as std::string_view; every kind of a callable taking std::string_view given to `run` is
+//    accepted, one taking const std::string& does not compile; an empty callback or a null function pointer
+//    is refused. Needs C++17.
+// 8. sendTo and sendAll accept std::string_view slices (with embedded NUL and no terminator),
+//    const char*, and std::string; an empty std::string_view is refused without dereferencing null.
 
 #include "liner_broker.h"
 
@@ -20,6 +29,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -72,26 +82,55 @@ std::atomic<int> g_newHits{0};
 LinerBroker* g_changer = nullptr;  // scene 1
 LinerBroker* g_doomed = nullptr;   // scene 3, child process only
 
-void onStatusOld(int, const std::string&, const std::string&, const std::string&) {
+void onStatusOld(int, std::string_view, std::string_view, std::string_view) {
     ++g_oldHits;
 }
 
-void onStatusNew(int, const std::string&, const std::string&, const std::string&) {
+void onStatusNew(int, std::string_view, std::string_view, std::string_view) {
     ++g_newHits;
 }
 
-void onRecvNoop(const std::string&, const std::string&, const std::string&) {}
+void onRecvNoop(std::string_view, std::string_view, std::string_view) {}
+
+std::atomic<int> g_recvHits{0};
+std::atomic<bool> g_recvOk{false};
+std::string g_recvTopic;
+std::string g_recvMsg;
+// Case 7: the receive callback as a function pointer. What it saw is in the four variables
+// above.
+void onRecvView(std::string_view to, std::string_view from, std::string_view data) {
+    ++g_recvHits;
+    g_recvOk = g_recvOk.load() && to == g_recvTopic && from == "wrap_s7" && data == g_recvMsg;
+}
+// `noexcept` is part of the function pointer type.
+void onRecvViewNoexcept(std::string_view to, std::string_view from,
+                        std::string_view data) noexcept {
+    onRecvView(to, from, data);
+}
+
+// Case 7, one round: the listener `lisName` on `lisTopic` is created and started with `cb`,
+// the sender "wrap_s7" sends `msg` to `lisTopic`; true when `cb` was called within 5 s. What
+// `cb` saw is its own check.
+template <class CB>
+bool receiveRound(const char* lisName, const char* lisTopic, const std::string& addr,
+                  const std::string& db, const std::string& msg, std::atomic<int>& hits, CB cb) {
+    LinerBroker lis = LinerBroker::createSqlite(lisName, lisTopic, addr, db);
+    LinerBroker snd = LinerBroker::createSqlite("wrap_snd7", "wrap_s7", "127.0.0.1:0", db);
+    const bool sent = lis.isValid() && lis.run(std::move(cb)) && lis.subscribe("wrap_s7") &&
+                      snd.isValid() && snd.run(&onRecvNoop) && snd.sendTo(lisTopic, msg);
+    return sent && waitUntil([&hits] { return hits.load() > 0; }, 5000);
+}
 
 std::atomic<bool> g_blockEntered{false};
 std::atomic<bool> g_blockReleased{false};
 
 // Scene 2: keeps the listener thread inside its callback until the test lets it go.
-void onRecvBlock(const std::string&, const std::string&, const std::string&) {
+void onRecvBlock(std::string_view, std::string_view, std::string_view) {
     g_blockEntered = true;
     waitUntil([] { return g_blockReleased.load(); }, 30000);
 }
 
-void onRecvSetStatus(const std::string&, const std::string&, const std::string&) {
+void onRecvSetStatus(std::string_view, std::string_view, std::string_view) {
     if (g_received.fetch_add(1) != 0) {
         return;
     }
@@ -101,13 +140,22 @@ void onRecvSetStatus(const std::string&, const std::string&, const std::string&)
     }
 }
 
-void onRecvDelete(const std::string&, const std::string&, const std::string&) {
+std::atomic<bool> g_deleteReturned{false};
+std::atomic<int> g_deleteHits{0};
+
+void onRecvDelete(std::string_view, std::string_view, std::string_view) {
+    if (g_deleteReturned.load()) {
+        ++g_deleteHits;  // the leaked client still delivers
+        return;
+    }
     LinerBroker* doomed = g_doomed;
     g_doomed = nullptr;
-    delete doomed;  // refused inside the callback: the wrapper ends the process here
+    delete doomed;  // refused inside the callback: reported on stderr, the client is leaked
+    g_deleteReturned = true;
 }
 
-// Scene 3, run in the child process: the client receives one message and deletes its broker.
+// Scene 3, run in the child process: the client receives one message and deletes its broker
+// inside the callback. Ends from the main thread once the callback has returned.
 int deathChild(const std::string& addr, const std::string& db) {
     g_doomed = new LinerBroker(LinerBroker::createSqlite("wrap_lis3", "wrap_t3", addr, db));
     LinerBroker snd = LinerBroker::createSqlite("wrap_snd3", "wrap_s3", "127.0.0.1:0", db);
@@ -115,12 +163,21 @@ int deathChild(const std::string& addr, const std::string& db) {
         || !snd.sendTo("wrap_t3", "m1")) {
         return 4;  // the scene did not start
     }
-    while (true) {
-        sleepMs(50);  // ended by the receive callback of the listener thread
+    while (!g_deleteReturned.load()) {
+        sleepMs(50);
     }
+    sleepMs(200);  // the callback returns to the library
+    // The leaked client goes on delivering, into the callback that was not freed.
+    if (!snd.sendTo("wrap_t3", "m2")) {
+        return 5;
+    }
+    for (int i = 0; i < 100 && g_deleteHits.load() < 1; ++i) {
+        sleepMs(50);
+    }
+    return g_deleteHits.load() == 1 ? 0 : 6;
 }
 
-// Runs `deathChild` in a child process; true when it died with SIGABRT (std::terminate).
+// Runs `deathChild` in a child process; true when it ended with code 0. `output` gets its stderr.
 bool deathTest(const std::string& addr, const std::string& db, std::string* output) {
     int fds[2];
     if (pipe(fds) != 0) {
@@ -155,7 +212,7 @@ bool deathTest(const std::string& addr, const std::string& db, std::string* outp
         output->append(buf, static_cast<std::size_t>(n));
     }
     close(fds[0]);
-    return WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 }  // namespace
@@ -168,7 +225,7 @@ int main(int argc, char** argv) {
     const std::string addr = argv[1];
     const std::string db = argv[2];
 
-    // 1) setStatusCallback from inside the receive callback.
+    // 1) setStatusCallback is init-only before the first run() and refused inside receive callback.
     {
         LinerBroker lis = LinerBroker::createSqlite("wrap_lis1", "wrap_t1", addr, db);
         LinerBroker snd = LinerBroker::createSqlite("wrap_snd1", "wrap_s1", "127.0.0.1:0", db);
@@ -177,8 +234,8 @@ int main(int argc, char** argv) {
         g_oldHits = 0;
         g_newHits = 0;
         g_changer = &lis;
-        check(lis.isValid() && lis.run(&onRecvSetStatus), "1: listener started");
-        check(lis.setStatusCallback(&onStatusOld), "1: old status callback installed");
+        check(lis.isValid() && lis.setStatusCallback(&onStatusOld), "1: old status callback installed before run");
+        check(lis.run(&onRecvSetStatus), "1: listener started");
         check(lis.subscribe("wrap_s1"), "1: sender topic subscribed");
         check(snd.isValid() && snd.run(&onRecvNoop), "1: sender started");
         check(snd.sendTo("wrap_t1", "m1"), "1: message sent");
@@ -190,11 +247,12 @@ int main(int argc, char** argv) {
               "1: the next status still goes to the old callback");
         sleepMs(300);
         check(g_newHits.load() == 0, "1: the refused callback got nothing");
-        check(lis.setStatusCallback(&onStatusNew), "1: outside a callback the change is accepted");
+        check(!lis.setStatusCallback(&onStatusNew) && lis.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "1: repeat/late setStatusCallback is refused outside a callback too");
         check(snd.run(&onRecvNoop), "1: sender restarted");
         check(snd.sendTo("wrap_t1", "m2"), "1: second message sent");
-        check(waitUntil([] { return g_newHits.load() > 0; }, 5000),
-              "1: later statuses go to the new callback");
+        sleepMs(300);
+        check(g_newHits.load() == 0, "1: statuses still do not go to the refused callback");
         g_changer = nullptr;
         lis.stop();
         snd.stop();
@@ -217,8 +275,8 @@ int main(int argc, char** argv) {
         g_blockReleased = false;
         g_oldHits = 0;
         g_newHits = 0;
-        check(lis.isValid() && lis.run(&onRecvBlock), "2: listener started");
-        check(lis.setStatusCallback(&onStatusOld), "2: old status callback installed");
+        check(lis.isValid() && lis.setStatusCallback(&onStatusOld), "2: old status callback installed before run");
+        check(lis.run(&onRecvBlock), "2: listener started");
         check(lis.subscribe("wrap_s2"), "2: sender topic subscribed");
         check(snd.isValid() && snd.run(&onRecvNoop), "2: sender started");
         check(snd.sendTo("wrap_t2", "m"), "2: message sent");
@@ -242,8 +300,8 @@ int main(int argc, char** argv) {
         setThread.join();
         check(second.load() == 0 && stopError.load() == LNR_ERR_BUSY,
               "2: the second stop() is refused at once with LNR_ERR_BUSY");
-        check(setStatus.load() == 0 && setError.load() == LNR_ERR_BUSY,
-              "2: setStatusCallback is refused at once with LNR_ERR_BUSY");
+        check(setStatus.load() == 0 && setError.load() == LNR_ERR_INVALID_ARG,
+              "2: setStatusCallback is refused at once with LNR_ERR_INVALID_ARG (init-only)");
         check(stopMs.load() >= 0 && stopMs.load() < 1500 && setMs.load() >= 0 && setMs.load() < 1500,
               "2: neither call waited for the call in flight");
         check(first.load() == -1, "2: the first stop() is still in flight");
@@ -251,66 +309,65 @@ int main(int argc, char** argv) {
         stopThread.join();
         check(first.load() == 1 && !lis.isRunning(), "2: the first stop() succeeded once the call in flight returned");
 
-        // The refused change left the old callback in place.
+        // The refused change left the old callback in place, and remains refused after stop().
         check(lis.run(&onRecvNoop), "2: listener restarted");
         snd.stop();  // the peer goes away
         check(waitUntil([] { return g_oldHits.load() > 0; }, 5000), "2: the next status goes to the old callback");
         sleepMs(300);
         check(g_newHits.load() == 0, "2: the refused callback got nothing");
-        check(lis.setStatusCallback(&onStatusNew), "2: outside a call in flight the change is accepted");
+        check(!lis.setStatusCallback(&onStatusNew) && lis.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "2: setStatusCallback remains refused after stop()");
         check(snd.run(&onRecvNoop), "2: sender restarted");
         check(snd.sendTo("wrap_t2", "m2"), "2: second message sent");
-        check(waitUntil([] { return g_newHits.load() > 0; }, 5000), "2: later statuses go to the new callback");
+        sleepMs(300);
+        check(g_newHits.load() == 0, "2: refused callback still got nothing");
         lis.stop();
         snd.stop();
     }
 
-    // 3) Deleted from inside its receive callback: the library refuses the delete, and the
-    //    wrapper ends the process instead of keeping a client that runs on freed callbacks.
+    // 3) Deleted from inside its receive callback: the library refuses the delete; the wrapper
+    //    reports it and keeps the callbacks the client's threads may still call, the process goes on.
     {
         std::string output;
-        const bool aborted = deathTest(addr, db, &output);
-        check(aborted, "3: the broker deleted inside its receive callback ends the process (SIGABRT)");
+        const bool survived = deathTest(addr, db, &output);
+        check(survived, "3: the broker deleted inside its receive callback does not end the process");
         check(output.find("lnr_delete_client refused, error 8") != std::string::npos,
               "3: the reason is reported on stderr");
-        if (!(aborted && output.find("lnr_delete_client refused, error 8") != std::string::npos)) {
+        if (!(survived && output.find("lnr_delete_client refused, error 8") != std::string::npos)) {
             std::fprintf(stderr, "3: child process stderr:\n%s\n", output.c_str());
         }
     }
 
-    // 4) The status callback is replaced while statuses arrive. The library calls the status
-    //    callback on its own thread, so a replaced one is kept until `stop()`: a callback freed
-    //    while it is called is reported by the sanitizers.
+    // 4) Attempts to replace or clear the status callback while statuses arrive are refused
+    //    (init-only) and leave the first callback in place.
     {
         LinerBroker lis = LinerBroker::createSqlite("wrap_lis4", "wrap_t4", "127.0.0.1:0", db);
         LinerBroker peer = LinerBroker::createSqlite("wrap_peer4", "wrap_s4", "127.0.0.1:0", db);
         const std::shared_ptr<std::atomic<int>> hitsA(new std::atomic<int>(0));
         const std::shared_ptr<std::atomic<int>> hitsB(new std::atomic<int>(0));
-        const LinerBroker::StatusCBack cbA = [hitsA](int, const std::string&, const std::string&, const std::string&) {
+        const LinerBroker::StatusCBack cbA = [hitsA](int, std::string_view, std::string_view, std::string_view) {
             ++*hitsA;
         };
-        const LinerBroker::StatusCBack cbB = [hitsB](int, const std::string&, const std::string&, const std::string&) {
+        const LinerBroker::StatusCBack cbB = [hitsB](int, std::string_view, std::string_view, std::string_view) {
             ++*hitsB;
         };
-        check(lis.isValid() && lis.run(&onRecvNoop), "4: client started");
-        check(lis.setStatusCallback(cbA), "4: first status callback installed");
+        check(lis.isValid() && lis.setStatusCallback(cbA), "4: first status callback installed before run");
+        check(lis.run(&onRecvNoop), "4: client started");
         check(lis.subscribe("wrap_s4"), "4: peer topic subscribed");
         std::atomic<bool> done{false};
         std::atomic<int> changes{0};
         std::atomic<int> refused{0};
-        // cbB, then no callback, then cbA, again: a replaced or a cleared callback is kept
-        // until `stop()`.
         std::thread changer([&] {
             int step = 0;
             while (!done.load()) {
                 const bool ok = step == 1 ? lis.setStatusCallback(LinerBroker::StatusCBack{})
                                           : lis.setStatusCallback(step == 0 ? cbB : cbA);
                 if (ok) {
-                    step = (step + 1) % 3;
                     ++changes;
                 } else {
                     ++refused;
                 }
+                step = (step + 1) % 3;
                 sleepMs(1);
             }
         });
@@ -323,11 +380,10 @@ int main(int argc, char** argv) {
         }
         done = true;
         changer.join();
-        check(lis.stop(), "4: stopped after the changes");
-        check(hitsA->load() + hitsB->load() > 0, "4: statuses were delivered");
-        check(changes.load() > 10, "4: the status callback was replaced many times");
-        check(refused.load() == 0, "4: every change was accepted");
-        check(lis.run(&onRecvNoop) && lis.setStatusCallback(cbA), "4: usable again after stop()");
+        check(lis.stop(), "4: stopped after the refused attempts");
+        check(hitsA->load() > 0 && hitsB->load() == 0, "4: statuses went only to the first callback");
+        check(changes.load() == 0 && refused.load() > 10, "4: every replace/clear attempt was refused");
+        check(lis.run(&onRecvNoop) && !lis.setStatusCallback(cbA), "4: setStatusCallback stays refused after stop()");
         lis.stop();
         check(!lis.run(LinerBroker::ReceiveCBack{}) && !lis.isRunning(),
               "4: an empty receive callback is refused");
@@ -375,10 +431,10 @@ int main(int argc, char** argv) {
             }
             const std::shared_ptr<std::atomic<int>> first(new std::atomic<int>(0));
             const std::shared_ptr<std::atomic<int>> second(new std::atomic<int>(0));
-            const LinerBroker::ReceiveCBack cb1 = [first](const std::string&, const std::string&,
-                                                          const std::string&) { ++*first; };
-            const LinerBroker::ReceiveCBack cb2 = [second](const std::string&, const std::string&,
-                                                           const std::string&) { ++*second; };
+            const LinerBroker::ReceiveCBack cb1 =
+                [first](std::string_view, std::string_view, std::string_view) { ++*first; };
+            const LinerBroker::ReceiveCBack cb2 =
+                [second](std::string_view, std::string_view, std::string_view) { ++*second; };
             const bool started = rcv.run(cb1);
             const bool running = rcv.isRunning();
             for (std::size_t i = 0; i < held.size(); ++i) {
@@ -429,7 +485,7 @@ int main(int argc, char** argv) {
             for (int i = 0; i < threads; ++i) {
                 const std::shared_ptr<std::atomic<int>> hit(new std::atomic<int>(0));
                 hits.push_back(hit);
-                cbs.push_back([hit](const std::string&, const std::string&, const std::string&) {
+                cbs.push_back([hit](std::string_view, std::string_view, std::string_view) {
                     ++*hit;
                 });
             }
@@ -469,6 +525,160 @@ int main(int argc, char** argv) {
         check(starts == rounds, "6: the listener was started in every round");
         check(delivered == rounds,
               "6: every message came to the one callback the library kept");
+        lis.stop();
+        snd.stop();
+    }
+
+
+    // 7) The receive callback gets the whole message, with a zero byte inside, and both topics
+    //    as std::string_view; every kind of a callable given to `run` is accepted. An empty
+    //    callback and a null function pointer are refused.
+    {
+        const std::string msg = [] {
+            std::string s(30000, 'x');
+            s[10] = '\0';
+            s[29999] = 'y';
+            return s;
+        }();
+        // What a callback must see: the whole message, sent to `topic` of the listener from
+        // the sender's topic.
+        const auto expect = [&](std::atomic<int>& hits, std::atomic<bool>& ok, const char* topic) {
+            return [&hits, &ok, topic, &msg](std::string_view to, std::string_view from,
+                                             std::string_view data) {
+                ++hits;
+                ok = ok.load() && to == topic && from == "wrap_s7" && data.size() == msg.size() &&
+                     data == msg;
+            };
+        };
+        {
+            std::atomic<int> hits{0};
+            std::atomic<bool> ok{true};
+            const LinerBroker::ReceiveCBack onView = expect(hits, ok, "wrap_t7a");
+            check(receiveRound("wrap_lis7a", "wrap_t7a", addr, db, msg, hits, onView) && ok.load(),
+                  "7: the ReceiveCBack alias got the whole message with both topics");
+        }
+        {
+            std::atomic<int> hits{0};
+            std::atomic<bool> ok{true};
+            check(receiveRound("wrap_lis7b", "wrap_t7b", addr, db, msg, hits,
+                               expect(hits, ok, "wrap_t7b")) && ok.load(),
+                  "7: a lambda given to run directly got the whole message with both topics");
+        }
+        {
+            std::atomic<int> hits{0};
+            std::atomic<bool> ok{true};
+            // Returning int.
+            const auto onInt = expect(hits, ok, "wrap_t7c");
+            check(receiveRound("wrap_lis7c", "wrap_t7c", addr, db, msg, hits,
+                               [&onInt](std::string_view to, std::string_view from,
+                                        std::string_view data) {
+                                   onInt(to, from, data);
+                                   return 0;
+                               }) && ok.load(),
+                  "7: a lambda returning int got the whole message");
+        }
+        {
+            g_recvHits = 0;
+            g_recvOk = true;
+            g_recvTopic = "wrap_t7d";
+            g_recvMsg = msg;
+            const std::function<int(std::string_view, std::string_view, std::string_view)> onStd =
+                [](std::string_view to, std::string_view from, std::string_view data) {
+                    onRecvView(to, from, data);
+                    return 0;
+                };
+            check(receiveRound("wrap_lis7d", "wrap_t7d", addr, db, msg, g_recvHits, onStd) &&
+                      g_recvOk.load(),
+                  "7: a std::function returning int got the whole message");
+        }
+        {
+            g_recvHits = 0;
+            g_recvOk = true;
+            g_recvTopic = "wrap_t7e";
+            g_recvMsg = msg;
+            check(receiveRound("wrap_lis7e", "wrap_t7e", addr, db, msg, g_recvHits, &onRecvView) &&
+                      g_recvOk.load(),
+                  "7: a function pointer got the whole message with both topics");
+        }
+        {
+            g_recvHits = 0;
+            g_recvOk = true;
+            g_recvTopic = "wrap_t7f";
+            g_recvMsg = msg;
+            // Named without `&`.
+            check(receiveRound("wrap_lis7f", "wrap_t7f", addr, db, msg, g_recvHits,
+                               onRecvViewNoexcept) &&
+                      g_recvOk.load(),
+                  "7: a noexcept function pointer got the whole message with both topics");
+        }
+        LinerBroker lis = LinerBroker::createSqlite("wrap_lis7h", "wrap_t7h", addr, db);
+        // An invalid client answers every check below with "refused" without looking at `cb`.
+        check(lis.isValid(), "7: the client for the refusals is created");
+        using Fn = void (*)(std::string_view, std::string_view, std::string_view);
+        using FnNoexcept = void (*)(std::string_view, std::string_view, std::string_view) noexcept;
+        Fn fn = nullptr;
+        FnNoexcept fnNoexcept = nullptr;
+        check(!lis.run(LinerBroker::ReceiveCBack{}) && !lis.isRunning(),
+              "7: an empty callback is refused");
+        check(!lis.run(nullptr) && !lis.isRunning(), "7: a null callback is refused");
+        check(!lis.run(fn) && !lis.isRunning(), "7: a null function pointer is refused");
+        check(!lis.run(fnNoexcept) && !lis.isRunning(),
+              "7: a null noexcept function pointer is refused");
+    }
+
+    // 8) sendTo and sendAll take std::string_view without copying or needing a NUL terminator;
+    //    empty default-constructed string_view (data() == nullptr) is refused cleanly.
+    {
+        LinerBroker lis = LinerBroker::createSqlite("wrap_lis8", "wrap_t8", addr, db);
+        LinerBroker snd = LinerBroker::createSqlite("wrap_snd8", "wrap_s8", "127.0.0.1:0", db);
+        std::mutex rxMu;
+        std::vector<std::string> got;
+        check(lis.isValid() && lis.subscribe("wrap_s8") &&
+                  lis.run([&](std::string_view to, std::string_view from, std::string_view data) {
+                      if (to == "wrap_t8" && from == "wrap_s8") {
+                          std::lock_guard<std::mutex> lock(rxMu);
+                          got.emplace_back(data.data(), data.size());
+                      }
+                  }),
+              "8: listener started");
+        check(snd.isValid() && snd.run(&onRecvNoop), "8: sender started");
+
+        const std::string backing = std::string("XX\0ab\0cYY", 9);
+        const std::string_view slice(backing.data() + 2, 5);  // "\0ab\0c", not NUL-terminated
+        const std::string expectedSlice(slice.data(), slice.size());
+        const char* cstr = "from_cstr";
+        const std::string expectedStr = "from_std_string";
+        const std::string_view emptyView{};
+
+        check(!snd.sendTo("wrap_t8", emptyView) && snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendTo rejects empty string_view without crashing");
+        check(!snd.sendAll("wrap_t8", emptyView) && snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendAll rejects empty string_view without crashing");
+        check(!snd.sendTo(static_cast<const char*>(nullptr), slice) &&
+                  snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendTo rejects null const char* topic cleanly");
+        check(!snd.sendAll(static_cast<const char*>(nullptr), slice) &&
+                  snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendAll rejects null const char* topic cleanly");
+        const char* longTopicLiteral = "wrap_t8_long_topic_over_sso_limit";
+        const std::string longTopicStr(longTopicLiteral);
+        check(!snd.sendTo(longTopicLiteral, emptyView) && snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendTo const char* overload resolves for literal > SSO");
+        check(!snd.sendAll(longTopicStr, emptyView) && snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendAll std::string overload resolves cleanly");
+        check(snd.sendTo("wrap_t8", slice), "8: sendTo accepts non-terminated string_view slice");
+        check(snd.sendTo("wrap_t8", cstr), "8: sendTo accepts const char*");
+        check(snd.sendAll("wrap_t8", slice), "8: sendAll accepts non-terminated string_view slice");
+        check(snd.sendAll("wrap_t8", expectedStr), "8: sendAll accepts std::string");
+        check(waitUntil([&] {
+                  std::lock_guard<std::mutex> lock(rxMu);
+                  return got.size() == 4;
+              }, 5000),
+              "8: all four messages delivered");
+        std::lock_guard<std::mutex> lock(rxMu);
+        check(got.size() == 4 && got[0] == expectedSlice && got[1] == cstr &&
+                  got[2] == expectedSlice && got[3] == expectedStr,
+              "8: delivered bytes match slices exactly including embedded NULs");
         lis.stop();
         snd.stop();
     }

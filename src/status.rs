@@ -1,8 +1,8 @@
 //! Status / error callback kinds and a thread-safe emitter for FFI callbacks.
 
 use crate::UData;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -25,7 +25,7 @@ pub const LNR_LISTENER_STORE_ERROR: i32 = 8;
 /// Sender: sync enqueue rejected because peer send queue is full (`max_send_queue`).
 pub const LNR_SENDER_BUSY: i32 = 9;
 
-/// Keys into the status detail message map ([`status_msg_templates`]).
+/// Keys into the status detail message templates ([`status_msg_template`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusMsg {
     GetLastMessNumber,
@@ -47,71 +47,34 @@ pub enum StatusMsg {
     TopicNotListedByPeer,
 }
 
-/// Template strings for [`StatusMsg`]. Placeholders are `{}` in order of `args`.
-fn status_msg_templates() -> &'static HashMap<StatusMsg, &'static str> {
-    static MAP: OnceLock<HashMap<StatusMsg, &'static str>> = OnceLock::new();
-    MAP.get_or_init(|| {
-        HashMap::from([
-            (
-                StatusMsg::GetLastMessNumber,
-                "get_last_mess_number_for_sender: {}",
-            ),
-            (
-                StatusMsg::LoadMessagesForSender,
-                "load_messages_for_sender {}: {}",
-            ),
-            (
-                StatusMsg::LoadLastMessageForSender,
-                "load_last_message_for_sender connection_key {}: {}",
-            ),
-            (
-                StatusMsg::TcpConnectFailed,
-                "tcp connect failed: {} {}",
-            ),
-            (
-                StatusMsg::TopicNotListedByPeer,
-                "message #{} dropped: its topic is not in the peer's hello-ack",
-            ),
-            (StatusMsg::WriteFailed, "write failed: {}"),
-            (StatusMsg::FlushFailed, "flush failed: {} {} {}"),
-            (StatusMsg::StreamClosed, "stream closed: {}"),
-            (
-                StatusMsg::GetLastMessNumberConnKey,
-                "get_last_mess_number_for_sender connection_key {}",
-            ),
-            (
-                StatusMsg::SaveMessagesFromSender,
-                "save_messages_from_sender connection_key {}: {}",
-            ),
-            (
-                StatusMsg::SetLastMessNumberFromListener,
-                "set_last_mess_number_from_listener connection_key {}: {}",
-            ),
-            (
-                StatusMsg::GetLastMessNumberForListener,
-                "get_last_mess_number_for_listener: {}",
-            ),
-            (
-                StatusMsg::RegisterSenderHello,
-                "register sender hello {}: {}",
-            ),
-            (
-                StatusMsg::SetSenderTopicByConnectionKey,
-                "set_sender_topic conn_key {}: {}",
-            ),
-            (StatusMsg::SendQueueFull, "send queue full"),
-            (
-                StatusMsg::ListenerFrameDropped,
-                "dropped invalid frame #{} (connection_key {}): {}",
-            ),
-        ])
-    })
+/// Template string for [`StatusMsg`]. Placeholders are `{}` in order of `args`.
+fn status_msg_template(msg: StatusMsg) -> &'static str {
+    match msg {
+        StatusMsg::GetLastMessNumber => "get_last_mess_number_for_sender: {}",
+        StatusMsg::LoadMessagesForSender => "load_messages_for_sender {}: {}",
+        StatusMsg::LoadLastMessageForSender => "load_last_message_for_sender connection_key {}: {}",
+        StatusMsg::TcpConnectFailed => "tcp connect failed: {} {}",
+        StatusMsg::TopicNotListedByPeer => {
+            "message #{} dropped: its topic is not in the peer's hello-ack"
+        }
+        StatusMsg::WriteFailed => "write failed: {}",
+        StatusMsg::FlushFailed => "flush failed: {} {} {}",
+        StatusMsg::StreamClosed => "stream closed: {}",
+        StatusMsg::GetLastMessNumberConnKey => "get_last_mess_number_for_sender connection_key {}",
+        StatusMsg::SaveMessagesFromSender => "save_messages_from_sender connection_key {}: {}",
+        StatusMsg::SetLastMessNumberFromListener => {
+            "set_last_mess_number_from_listener connection_key {}: {}"
+        }
+        StatusMsg::GetLastMessNumberForListener => "get_last_mess_number_for_listener: {}",
+        StatusMsg::RegisterSenderHello => "register sender hello {}: {}",
+        StatusMsg::SetSenderTopicByConnectionKey => "set_sender_topic conn_key {}: {}",
+        StatusMsg::SendQueueFull => "send queue full",
+        StatusMsg::ListenerFrameDropped => "dropped invalid frame #{} (connection_key {}): {}",
+    }
 }
 
 fn render_status_msg(msg: StatusMsg, args: &[&str]) -> String {
-    let Some(mut template) = status_msg_templates().get(&msg).copied() else {
-        return String::new();
-    };
+    let mut template = status_msg_template(msg);
     let mut out = String::with_capacity(template.len().saturating_add(32));
     for arg in args {
         if let Some(i) = template.find("{}") {
@@ -134,21 +97,28 @@ pub type StatusCbackIntern = extern "C" fn(
     udata: *mut libc::c_void,
 );
 
-struct StatusEmitterInner {
-    cb: Option<StatusCbackIntern>,
+struct StatusCbEntry {
+    cb: StatusCbackIntern,
     udata: UData,
 }
 
+// SAFETY: `StatusCbackIntern` is a function pointer; `UData` is required by the FFI
+// contract (`include/liner.h`) to be safe to pass across threads (`status_cb` calls
+// are serialized by `in_status_cb`).
+unsafe impl Sync for StatusCbEntry {}
+
 struct StatusEmitterShared {
-    inner: Mutex<StatusEmitterInner>,
-    /// Lock-free fast path when no user callback is registered.
-    enabled: AtomicBool,
+    /// Init-only callback installed at most once before the first `Client::run`.
+    cb: OnceLock<StatusCbEntry>,
     /// `true` from entering `status_cb` until the last status queued meanwhile is delivered:
     /// the callback of one client never runs on two threads at once. One flag per client.
     in_status_cb: AtomicBool,
     /// Statuses raised on other threads while the callback was running or the flag was held.
     /// Drained by the thread that holds the flag; no thread ever waits for another.
     pending: Mutex<Vec<PendingStatus>>,
+    /// Statuses pushed to `pending` and not yet taken by a drain: whether a drain can have
+    /// anything to deliver. The end of a deferral skips the drain while this is zero.
+    queued: std::sync::atomic::AtomicUsize,
 }
 
 /// A status that waits for the running `status_cb` to return.
@@ -171,27 +141,26 @@ impl StatusEmitter {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(StatusEmitterShared {
-                inner: Mutex::new(StatusEmitterInner {
-                    cb: None,
-                    udata: UData::null(),
-                }),
-                enabled: AtomicBool::new(false),
+                cb: OnceLock::new(),
                 in_status_cb: AtomicBool::new(false),
                 pending: Mutex::new(Vec::new()),
+                queued: std::sync::atomic::AtomicUsize::new(0),
             }),
         }
     }
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.shared.enabled.load(Ordering::Acquire)
+        self.shared.cb.get().is_some()
     }
 
-    pub fn set_callback(&self, cb: Option<StatusCbackIntern>, udata: UData) {
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.cb = cb;
-        inner.udata = udata;
-        self.shared.enabled.store(cb.is_some(), Ordering::Release);
+    /// Install the status callback once (init-only). Returns `false` if `cb` is `None`
+    /// or a callback is already installed.
+    pub fn set_callback(&self, cb: Option<StatusCbackIntern>, udata: UData) -> bool {
+        let Some(cb) = cb else {
+            return false;
+        };
+        self.shared.cb.set(StatusCbEntry { cb, udata }).is_ok()
     }
 
     /// Emit with a raw detail string (e.g. internal-channel event name).
@@ -207,14 +176,15 @@ impl StatusEmitter {
         if !self.is_enabled() {
             return;
         }
-        let message = render_status_msg(msg, args);
-        self.emit_locked(kind, topic, peer, &message);
+        if args.is_empty() {
+            self.emit_locked(kind, topic, peer, status_msg_template(msg));
+        } else {
+            let message = render_status_msg(msg, args);
+            self.emit_locked(kind, topic, peer, &message);
+        }
     }
 
     fn emit_locked(&self, kind: i32, topic: &str, peer: &str, message: &str) {
-        if self.current_callback().is_none() {
-            return;
-        }
         if in_status_cb() {
             // Raised inside the callback on this thread (e.g. `send_to` called from the callback
             // reports a full queue). Delivered after the callback, it would start a new callback
@@ -243,35 +213,21 @@ impl StatusEmitter {
     /// Calls the user's `status_cb` once, with the callback registered at this moment. A panic
     /// inside it is logged and does not reach the caller.
     fn deliver_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
-        let (cb, udata) = {
-            let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(cb) = inner.cb else {
-                return;
-            };
-            (cb, inner.udata.0)
+        let Some(entry) = self.shared.cb.get() else {
+            return;
         };
-        // Empty strings: borrow static NUL, avoid three heap CString allocs on sparse fields.
-        let topic_owned;
-        let peer_owned;
-        let message_owned;
-        let topic_p = if topic.is_empty() {
-            empty_cstr().as_ptr()
-        } else {
-            topic_owned = CString::new(topic).unwrap_or_default();
-            topic_owned.as_ptr()
-        };
-        let peer_p = if peer.is_empty() {
-            empty_cstr().as_ptr()
-        } else {
-            peer_owned = CString::new(peer).unwrap_or_default();
-            peer_owned.as_ptr()
-        };
-        let message_p = if message.is_empty() {
-            empty_cstr().as_ptr()
-        } else {
-            message_owned = CString::new(message).unwrap_or_default();
-            message_owned.as_ptr()
-        };
+        let (cb, udata) = (entry.cb, entry.udata.0);
+        // Short fields (including typical topics, `host:port`, and `"send queue full"`) go into
+        // uninitialized stack buffers with no heap allocation; longer fields fall back to CString.
+        let mut topic_buf = MaybeUninit::<[u8; STATUS_CSTR_STACK_CAP]>::uninit();
+        let mut peer_buf = MaybeUninit::<[u8; STATUS_CSTR_STACK_CAP]>::uninit();
+        let mut message_buf = MaybeUninit::<[u8; STATUS_CSTR_STACK_CAP]>::uninit();
+        let mut topic_heap = None;
+        let mut peer_heap = None;
+        let mut message_heap = None;
+        let topic_p = cstr_ptr(topic, &mut topic_buf, &mut topic_heap);
+        let peer_p = cstr_ptr(peer, &mut peer_buf, &mut peer_heap);
+        let message_p = cstr_ptr(message, &mut message_buf, &mut message_heap);
         let _in_user_cb = enter_user_callback();
         let _in_status_cb = StatusCbGuard::enter();
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -281,15 +237,12 @@ impl StatusEmitter {
             crate::print_error!(&format!("panic in status callback: {detail}"));
         }
     }
-    /// The user's callback as registered at this moment.
-    fn current_callback(&self) -> Option<StatusCbackIntern> {
-        self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).cb
-    }
-
     /// Keep the status for whoever holds or takes the "callback is running" flag.
     fn queue_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
         #[cfg(test)]
         junction_hooks::before_push(self.key());
+        // Counted before the push: the count can run ahead of the queue, never behind it.
+        self.shared.queued.fetch_add(1, Ordering::Relaxed);
         self.shared
             .pending
             .lock()
@@ -318,8 +271,15 @@ impl StatusEmitter {
         let mut flag = flag;
         loop {
             let batch = std::mem::take(
-                &mut *self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *self
+                    .shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
             );
+            if !batch.is_empty() {
+                self.shared.queued.fetch_sub(batch.len(), Ordering::Relaxed);
+            }
             if batch.is_empty() {
                 #[cfg(test)]
                 junction_hooks::after_empty_take(self.key());
@@ -359,20 +319,70 @@ impl StatusEmitter {
     /// `status_cb` may need for a call of its own. The end of the outermost guard of this
     /// emitter delivers the queue.
     pub fn defer(&self) -> Defer<'_> {
-        DEFER_DEPTH.with(|depth| {
-            *depth.borrow_mut().entry(self.key()).or_insert(0) += 1;
+        let key = self.key();
+        DEFER_SLOT.with(|slot| {
+            let (slot_key, depth) = slot.get();
+            if slot_key == key {
+                slot.set((key, depth + 1));
+            } else if slot_key == 0 && DEFER_LEN.with(|len| len.get() == 0) {
+                slot.set((key, 1));
+            } else {
+                self.defer_beyond_slot(key);
+            }
         });
         Defer { emitter: self }
+    }
+
+    /// A second emitter is deferred on this thread while the first fills [`DEFER_SLOT`].
+    fn defer_beyond_slot(&self, key: usize) {
+        DEFER_DEPTH.with(|depth| {
+            let mut depth = depth.borrow_mut();
+            match depth.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, n)) => *n += 1,
+                None => depth.push((key, 1)),
+            }
+            DEFER_LEN.set(depth.len());
+        });
+    }
+
+    /// [`Self::defer_beyond_slot`] undone by one guard: whether that was the outermost one.
+    fn undefer_beyond_slot(&self, key: usize) -> bool {
+        DEFER_DEPTH.with(|depth| {
+            let mut depth = depth.borrow_mut();
+            let outermost = match depth.iter().position(|(k, _)| *k == key) {
+                Some(i) if depth[i].1 > 1 => {
+                    depth[i].1 -= 1;
+                    false
+                }
+                Some(i) => {
+                    depth.swap_remove(i);
+                    true
+                }
+                None => false,
+            };
+            DEFER_LEN.set(depth.len());
+            outermost
+        })
     }
 
     /// Per emitter, not per thread: another client's status raised on this thread (from the
     /// log callback of the client that holds the guard) is not delayed by it. That client
     /// would never drain a queue of its own that nobody delivers to.
     fn is_deferred(&self) -> bool {
-        DEFER_DEPTH.with(|depth| depth.borrow().get(&self.key()).is_some_and(|n| *n != 0))
+        let key = self.key();
+        DEFER_SLOT.with(|slot| {
+            let (slot_key, depth) = slot.get();
+            slot_key == key && depth != 0
+        }) || (DEFER_LEN.with(|len| len.get() != 0)
+            && DEFER_DEPTH.with(|depth| depth.borrow().iter().any(|(k, n)| *k == key && *n != 0)))
+    }
+
+    /// Whether a status may be waiting in the queue. Only errs towards `true`: the end of a
+    /// deferral skips the drain, and with it the flag and the queue lock, only on `false`.
+    fn may_have_queued(&self) -> bool {
+        self.shared.queued.load(Ordering::Relaxed) != 0
     }
 }
-
 
 /// Ends the deferral of this emitter on this thread. The outermost guard delivers the queued
 /// statuses; the lock that required the deferral is released by then (the guard is dropped
@@ -380,21 +390,20 @@ impl StatusEmitter {
 impl Drop for Defer<'_> {
     fn drop(&mut self) {
         let key = self.emitter.key();
-        let outermost = DEFER_DEPTH.with(|depth| {
-            let mut depth = depth.borrow_mut();
-            match depth.get_mut(&key) {
-                Some(remaining) if *remaining > 1 => {
-                    *remaining -= 1;
-                    false
-                }
-                Some(_) => {
-                    depth.remove(&key);
-                    true
-                }
-                None => false,
+        let outermost = DEFER_SLOT.with(|slot| {
+            let (slot_key, depth) = slot.get();
+            if slot_key != key {
+                return self.emitter.undefer_beyond_slot(key);
+            }
+            if depth > 1 {
+                slot.set((key, depth - 1));
+                false
+            } else {
+                slot.set((0, 0));
+                true
             }
         });
-        if !outermost {
+        if !outermost || !self.emitter.may_have_queued() {
             return;
         }
         if let Some(flag) = self.emitter.enter_status_cb() {
@@ -404,9 +413,15 @@ impl Drop for Defer<'_> {
 }
 
 thread_local! {
-    /// Deferral depth of this thread, per emitter (`StatusEmitter::key`).
-    static DEFER_DEPTH: std::cell::RefCell<HashMap<usize, usize>> =
-        std::cell::RefCell::new(HashMap::new());
+    /// Deferral depth of this thread, per emitter (`StatusEmitter::key`). A short list: a
+    /// thread holds a few emitters' guards at a time.
+    static DEFER_DEPTH: std::cell::RefCell<Vec<(usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Length of `DEFER_DEPTH`, kept apart from the list: `defer` reads it without a borrow flag.
+    static DEFER_LEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The one emitter a thread defers at a time, `(key, depth)`; the key is `0` while none.
+    /// Read and written in place: no borrow flag and no list to search.
+    static DEFER_SLOT: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 /// See [`StatusEmitter::defer`].
@@ -500,9 +515,39 @@ pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
+/// Stack buffer size for one NUL-terminated status field (`topic`, `peer`, or `message`).
+/// Covers typical topics, `host:port` / IPv6 peers, and `"send queue full"` without heap alloc.
+const STATUS_CSTR_STACK_CAP: usize = 128;
+
+/// Converts `s` to a NUL-terminated `*const i8` valid while `buf` and `heap` live.
+/// Empty strings and strings containing an interior NUL return `empty_cstr()` (matching
+/// `CString::new(s).unwrap_or_default()`). Strings shorter than `STATUS_CSTR_STACK_CAP` are
+/// copied into `buf` without heap allocation; longer strings fall back to `heap`.
+fn cstr_ptr(
+    s: &str,
+    buf: &mut MaybeUninit<[u8; STATUS_CSTR_STACK_CAP]>,
+    heap: &mut Option<CString>,
+) -> *const i8 {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return empty_cstr().as_ptr();
+    }
+    if bytes.len() < STATUS_CSTR_STACK_CAP {
+        let dst = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `bytes.len() < STATUS_CSTR_STACK_CAP`, so `bytes.len() + 1` bytes fit in
+        // `buf`, and `bytes` cannot overlap the caller's local stack buffer `buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            dst.add(bytes.len()).write(0);
+        }
+        return dst.cast();
+    }
+    let owned = heap.insert(CString::new(s).unwrap_or_default());
+    owned.as_ptr().cast()
+}
+
 fn empty_cstr() -> &'static CStr {
-    // SAFETY: single trailing NUL, no interior NUL.
-    unsafe { CStr::from_bytes_with_nul_unchecked(b"\0") }
+    c""
 }
 
 impl Default for StatusEmitter {
@@ -627,6 +672,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn set_callback_is_init_only() {
+        struct Gate {
+            entered: AtomicBool,
+            go: AtomicBool,
+        }
+        extern "C" fn gated_cb(
+            _kind: i32,
+            _topic: *const i8,
+            _peer: *const i8,
+            _message: *const i8,
+            udata: *mut libc::c_void,
+        ) {
+            let gate = unsafe { &*(udata as *const Gate) };
+            gate.entered.store(true, Ordering::SeqCst);
+            while !gate.go.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+        }
+        struct Release<'a>(&'a AtomicBool);
+        impl Drop for Release<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        struct Join(Option<std::thread::JoinHandle<()>>);
+        impl Drop for Join {
+            fn drop(&mut self) {
+                if let Some(worker) = self.0.take() {
+                    let _ = worker.join();
+                }
+            }
+        }
+
+        let emitter = StatusEmitter::new();
+        assert!(!emitter.set_callback(None, UData::null()));
+        assert!(!emitter.is_enabled());
+        let gate = Box::new(Gate {
+            entered: AtomicBool::new(false),
+            go: AtomicBool::new(false),
+        });
+        assert!(emitter.set_callback(
+            Some(gated_cb),
+            UData(&*gate as *const Gate as *mut libc::c_void)
+        ));
+        // Below `gate`, so on unwind the worker is released and joined before `gate` is freed.
+        let worker_emitter = emitter.clone();
+        let worker = Join(Some(std::thread::spawn(move || {
+            worker_emitter.emit(1, "topic", "peer", "message")
+        })));
+        while !gate.entered.load(Ordering::SeqCst) {
+            std::hint::spin_loop();
+        }
+        let release = Release(&gate.go);
+
+        // The callback runs on the worker until `release` is dropped.
+        assert!(!emitter.set_callback(None, UData::null()));
+        assert!(!emitter.set_callback(Some(gated_cb), UData::null()));
+        assert!(
+            emitter.is_enabled(),
+            "a refused clear leaves the callback in place"
+        );
+
+        drop(release);
+        drop(worker);
+        assert!(!emitter.set_callback(None, UData::null()));
+        assert!(!emitter.set_callback(Some(gated_cb), UData::null()));
+        assert!(emitter.is_enabled());
+    }
+
+    #[test]
     fn render_replaces_placeholders_in_order() {
         assert_eq!(
             render_status_msg(StatusMsg::SaveMessagesFromSender, &["7", "busy"]),
@@ -661,7 +776,10 @@ mod tests {
         let inner = enter_user_callback();
         assert!(in_user_callback());
         drop(inner);
-        assert!(in_user_callback(), "inner guard dropped, outer still running");
+        assert!(
+            in_user_callback(),
+            "inner guard dropped, outer still running"
+        );
         drop(outer);
         assert!(!in_user_callback());
     }
@@ -701,9 +819,15 @@ mod tests {
         CALLS.fetch_add(1, Ordering::SeqCst);
         // SAFETY: `udata` is a `*const StatusEmitter` to a live local of the test.
         let emitter = unsafe { &*(udata as *const StatusEmitter) };
-        let topic = unsafe { CStr::from_ptr(topic) }.to_string_lossy().into_owned();
-        let peer = unsafe { CStr::from_ptr(peer) }.to_string_lossy().into_owned();
-        let message = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        let topic = unsafe { CStr::from_ptr(topic) }
+            .to_string_lossy()
+            .into_owned();
+        let peer = unsafe { CStr::from_ptr(peer) }
+            .to_string_lossy()
+            .into_owned();
+        let message = unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
         emitter.emit(kind + 1, &topic, &peer, &message);
     }
 
@@ -717,11 +841,104 @@ mod tests {
         );
 
         emitter.emit(1, "topic", "peer", "message");
-        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "nested emit must not re-enter status_cb");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "nested emit must not re-enter status_cb"
+        );
         assert!(!in_user_callback());
 
         emitter.emit(1, "topic", "peer", "message");
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2, "guard is released after the callback returns");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            2,
+            "guard is released after the callback returns"
+        );
+    }
+
+    /// Kinds delivered to `noting_cb`, in delivery order. One per test, passed as the `UData`
+    /// of its emitters: with one shared, two such tests running in parallel read each other's
+    /// statuses.
+    type Noted = std::sync::Mutex<Vec<i32>>;
+
+    fn udata_of(noted: &Noted) -> UData {
+        UData(noted as *const Noted as *mut libc::c_void)
+    }
+
+    fn noted_kinds(noted: &Noted) -> Vec<i32> {
+        noted.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    extern "C" fn noting_cb(
+        kind: i32,
+        _: *const i8,
+        _: *const i8,
+        _: *const i8,
+        udata: *mut libc::c_void,
+    ) {
+        // The `UData` is the test's `Noted`, which the test declares before its emitters.
+        let noted = unsafe { &*udata.cast::<Noted>() };
+        noted.lock().unwrap_or_else(|e| e.into_inner()).push(kind);
+    }
+
+    /// The statuses an emitter raises under its `Defer` are delivered when the outermost one
+    /// on the thread ends — also for an emitter whose queue was empty until then, the case
+    /// the end of the deferral tells apart without taking the flag or the queue lock. The
+    /// deferral of another emitter on the same thread does not delay them.
+    #[test]
+    fn status_raised_under_a_deferral_is_delivered_when_the_outermost_one_ends() {
+        let noted = Noted::default();
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(Some(noting_cb), udata_of(&noted));
+        let other = StatusEmitter::new();
+        other.set_callback(Some(noting_cb), udata_of(&noted));
+
+        let outer = emitter.defer();
+        let inner = emitter.defer();
+        let other_guard = other.defer();
+        emitter.emit(1, "topic", "peer", "message");
+        other.emit(2, "topic", "peer", "message");
+
+        // Not the outermost deferral of `emitter`: its status keeps waiting.
+        drop(inner);
+        assert_eq!(noted_kinds(&noted), Vec::<i32>::new());
+        // The outermost one of `other`, though `emitter` is still deferred.
+        drop(other_guard);
+        assert_eq!(noted_kinds(&noted), vec![2]);
+        drop(outer);
+        assert_eq!(noted_kinds(&noted), vec![2, 1]);
+
+        // Nothing is queued: the next deferral ends without a callback.
+        let again = emitter.defer();
+        drop(again);
+        assert_eq!(noted_kinds(&noted), vec![2, 1]);
+        assert!(!in_user_callback());
+    }
+
+    /// Guards of two emitters end in another order than they began: the emitter deferred
+    /// second keeps waiting for its first guard, a free slot in between notwithstanding.
+    #[test]
+    fn status_raised_under_a_deferral_waits_while_guards_of_two_emitters_interleave() {
+        let noted = Noted::default();
+        let a = StatusEmitter::new();
+        let b = StatusEmitter::new();
+        a.set_callback(Some(noting_cb), udata_of(&noted));
+        b.set_callback(Some(noting_cb), udata_of(&noted));
+
+        let ga = a.defer();
+        let gb1 = b.defer();
+        b.emit(2, "topic", "peer", "message");
+        drop(ga);
+        let gb2 = b.defer();
+        drop(gb2);
+        assert_eq!(
+            noted_kinds(&noted),
+            Vec::<i32>::new(),
+            "`gb1` is still held"
+        );
+        drop(gb1);
+        assert_eq!(noted_kinds(&noted), vec![2]);
+        assert!(!in_user_callback());
     }
 
     /// Handshake with `gated_cb`: kind 1 announces itself and waits for the answer.
@@ -792,7 +1009,11 @@ mod tests {
             delivered_kinds()
         );
         other.emit(9, "topic", "peer", "message");
-        assert_eq!(delivered_kinds(), vec![9], "another client's callback runs as usual");
+        assert_eq!(
+            delivered_kinds(),
+            vec![9],
+            "another client's callback runs as usual"
+        );
 
         go_tx.send(()).expect("worker is waiting for the answer");
         worker.join().expect("status_cb must not unwind");
@@ -804,7 +1025,11 @@ mod tests {
 
         // The callback returned and the queue is empty: the flag is released.
         emitter.emit(4, "topic", "peer", "message");
-        assert_eq!(delivered_kinds(), vec![9, 1, 2, 3, 4], "statuses are delivered as usual");
+        assert_eq!(
+            delivered_kinds(),
+            vec![9, 1, 2, 3, 4],
+            "statuses are delivered as usual"
+        );
     }
 
     use super::junction_hooks::{self, Junction};
@@ -997,7 +1222,11 @@ mod tests {
             "status_cb ran on two threads at once"
         );
         for (thread, counter) in PER_KIND.iter().enumerate() {
-            assert_eq!(counter.load(Ordering::SeqCst), PER_THREAD, "thread {thread}: a status was lost");
+            assert_eq!(
+                counter.load(Ordering::SeqCst),
+                PER_THREAD,
+                "thread {thread}: a status was lost"
+            );
         }
     }
 
@@ -1011,5 +1240,122 @@ mod tests {
 
         let other: Box<dyn std::any::Any + Send> = Box::new(42_i32);
         assert_eq!(panic_payload_message(other.as_ref()), "unknown panic");
+    }
+
+    #[test]
+    fn cstr_ptr_handles_empty_stack_boundary_heap_and_nul() {
+        let mut buf = MaybeUninit::<[u8; STATUS_CSTR_STACK_CAP]>::uninit();
+        let mut heap = None;
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + STATUS_CSTR_STACK_CAP;
+
+        let p = cstr_ptr("", &mut buf, &mut heap);
+        assert_eq!(p, empty_cstr().as_ptr());
+        assert!(heap.is_none());
+
+        let p = cstr_ptr("заказы.1", &mut buf, &mut heap);
+        assert!((buf_start..buf_end).contains(&(p as usize)));
+        assert_eq!(unsafe { CStr::from_ptr(p) }.to_str().unwrap(), "заказы.1");
+        assert!(heap.is_none());
+
+        let s127 = "a".repeat(STATUS_CSTR_STACK_CAP - 1);
+        let p = cstr_ptr(&s127, &mut buf, &mut heap);
+        assert!((buf_start..buf_end).contains(&(p as usize)));
+        assert_eq!(unsafe { CStr::from_ptr(p) }.to_str().unwrap(), s127);
+        assert!(heap.is_none());
+
+        let s128 = "b".repeat(STATUS_CSTR_STACK_CAP);
+        let p = cstr_ptr(&s128, &mut buf, &mut heap);
+        assert!(!(buf_start..buf_end).contains(&(p as usize)));
+        assert_eq!(unsafe { CStr::from_ptr(p) }.to_str().unwrap(), s128);
+        assert!(heap.is_some());
+
+        let mut heap = None;
+        let p = cstr_ptr("a\0b", &mut buf, &mut heap);
+        assert_eq!(p, empty_cstr().as_ptr());
+        assert!(heap.is_none());
+
+        let long_nul = format!("{}\0tail", "c".repeat(STATUS_CSTR_STACK_CAP));
+        let p = cstr_ptr(&long_nul, &mut buf, &mut heap);
+        assert_eq!(p, empty_cstr().as_ptr());
+        assert!(heap.is_none());
+    }
+
+    #[test]
+    fn emit_msg_send_queue_full_delivers_expected_fields() {
+        type Captured = std::sync::Mutex<Vec<(i32, String, String, String)>>;
+        extern "C" fn capture_cb(
+            kind: i32,
+            topic: *const i8,
+            peer: *const i8,
+            message: *const i8,
+            udata: *mut libc::c_void,
+        ) {
+            let captured = unsafe { &*(udata as *const Captured) };
+            let to_str = |p: *const i8| {
+                unsafe { CStr::from_ptr(p) }
+                    .to_str()
+                    .expect("utf-8 status field")
+                    .to_owned()
+            };
+            captured
+                .lock()
+                .unwrap()
+                .push((kind, to_str(topic), to_str(peer), to_str(message)));
+        }
+
+        let captured: Captured = std::sync::Mutex::new(Vec::new());
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(
+            Some(capture_cb),
+            UData((&captured as *const Captured) as *mut libc::c_void),
+        );
+
+        let long_topic = "t".repeat(STATUS_CSTR_STACK_CAP + 32);
+        emitter.emit_msg(
+            LNR_SENDER_BUSY,
+            "orders.created",
+            "127.0.0.1:19881",
+            StatusMsg::SendQueueFull,
+            &[],
+        );
+        emitter.emit_msg(
+            LNR_SENDER_BUSY,
+            &long_topic,
+            "127.0.0.1:19882",
+            StatusMsg::SendQueueFull,
+            &[],
+        );
+        emitter.emit_msg(
+            LNR_SENDER_BUSY,
+            "bad\0topic",
+            "",
+            StatusMsg::SendQueueFull,
+            &[],
+        );
+
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![
+                (
+                    LNR_SENDER_BUSY,
+                    "orders.created".to_owned(),
+                    "127.0.0.1:19881".to_owned(),
+                    "send queue full".to_owned(),
+                ),
+                (
+                    LNR_SENDER_BUSY,
+                    long_topic,
+                    "127.0.0.1:19882".to_owned(),
+                    "send queue full".to_owned(),
+                ),
+                (
+                    LNR_SENDER_BUSY,
+                    String::new(),
+                    String::new(),
+                    "send queue full".to_owned(),
+                ),
+            ]
+        );
     }
 }

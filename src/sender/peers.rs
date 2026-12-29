@@ -9,7 +9,9 @@ impl Sender {
 
     /// Whether a slow failed hello of `addr` is still throttled.
     pub(super) fn hello_throttled(&self, addr: &str) -> bool {
-        self.hello_retry_at.get(addr).is_some_and(|at| Instant::now() < *at)
+        self.hello_retry_at
+            .get(addr)
+            .is_some_and(|at| Instant::now() < *at)
     }
     /// Greet, one by one, the peers known by address only that have not answered yet. A peer
     /// that is down costs its connect and hello timeouts and is reported once. The answers go
@@ -111,12 +113,13 @@ impl Sender {
         });
         let slow = started.elapsed() >= Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
         if result.is_err() && slow {
-            self.hello_retry_at
-                .insert(addr.to_owned(), Instant::now() + Duration::from_millis(settings::SENDER_HELLO_RETRY_THROTTLE_MS));
+            self.hello_retry_at.insert(
+                addr.to_owned(),
+                Instant::now() + Duration::from_millis(settings::SENDER_HELLO_RETRY_THROTTLE_MS),
+            );
         } else {
             self.hello_retry_at.remove(addr);
         }
         result.map_err(|err| err.to_string())
     }
-
 }

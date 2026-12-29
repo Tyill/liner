@@ -1,11 +1,11 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """Regression tests for python/liner.py:
-1.4: concurrent set_status_callback(cb) / set_status_callback(None) without ctypes races.
+1.4: concurrent init-only set_status_callback(cb) / set_status_callback(None) without ctypes races.
 2.5: dropping a running Client without calling close() (__del__ / atexit) does not SIGSEGV.
 3. A delete the library refuses keeps the handle and its callbacks until it is accepted; a
    drain from another thread does not duplicate the entry.
-4. set_status_callback and stop refused at once with ERR_BUSY, and inside a callback.
+4. stop refused at once with ERR_BUSY; set_status_callback init-only before first run, refused inside a callback and after run.
 5. close() from a log callback on the thread of a successful run(): the deferred handle keeps
    its receive trampoline alive, with a drain of another thread overlapping the end of run().
 """
@@ -63,18 +63,57 @@ def test_concurrent_set_status_callback(lib_path: Path) -> None:
                 liner.Client.new_sqlite("lis", "topic_lis", f"127.0.0.1:{p_lis}", db_path) as lis,
                 liner.Client.new_sqlite("snd", "topic_snd", f"127.0.0.1:{p_snd}", db_path) as snd,
             ):
+                errors: list[BaseException] = []
+                installed: list[bool] = []
+                installed_lock = threading.Lock()
+                barrier = threading.Barrier(4)
+
+                def init_setter() -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        ok = snd.set_status_callback(on_status)
+                        with installed_lock:
+                            installed.append(ok)
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+
+                def init_clearer() -> None:
+                    try:
+                        barrier.wait(timeout=5.0)
+                        ok = snd.set_status_callback(None)
+                        with installed_lock:
+                            if ok:
+                                errors.append(AssertionError("set_status_callback(None) succeeded"))
+                    except BaseException as exc:  # noqa: BLE001
+                        errors.append(exc)
+
+                init_threads = [
+                    threading.Thread(target=init_setter),
+                    threading.Thread(target=init_setter),
+                    threading.Thread(target=init_clearer),
+                    threading.Thread(target=init_clearer),
+                ]
+                for t in init_threads:
+                    t.start()
+                for t in init_threads:
+                    t.join(timeout=15)
+                assert all(not t.is_alive() for t in init_threads), "init worker hung"
+                assert not errors, f"concurrent init set_status_callback errors: {errors!r}"
+                assert sum(installed) == 1, f"expected exactly one winner, got {installed!r}"
+
                 assert lis.run(on_recv), "lis.run failed"
                 assert snd.run(lambda _t, _f, _d: None), "snd.run failed"
 
-                errors: list[BaseException] = []
                 stop_flag = threading.Event()
                 deadline = time.monotonic() + 2.0
 
                 def setter_loop() -> None:
                     try:
                         n = 0
-                        while n < 100_000 and time.monotonic() < deadline:
-                            snd.set_status_callback(on_status)
+                        while n < 10_000 and time.monotonic() < deadline:
+                            if snd.set_status_callback(on_status):
+                                errors.append(AssertionError("late set_status_callback succeeded"))
+                                return
                             n += 1
                     except BaseException as exc:  # noqa: BLE001
                         errors.append(exc)
@@ -82,8 +121,10 @@ def test_concurrent_set_status_callback(lib_path: Path) -> None:
                 def clearer_loop() -> None:
                     try:
                         n = 0
-                        while n < 100_000 and time.monotonic() < deadline:
-                            snd.set_status_callback(None)
+                        while n < 10_000 and time.monotonic() < deadline:
+                            if snd.set_status_callback(None):
+                                errors.append(AssertionError("late set_status_callback(None) succeeded"))
+                                return
                             n += 1
                     except BaseException as exc:  # noqa: BLE001
                         errors.append(exc)
@@ -111,7 +152,8 @@ def test_concurrent_set_status_callback(lib_path: Path) -> None:
                 assert not t1.is_alive() and not t2.is_alive() and not t3.is_alive(), "worker thread hung"
                 assert not errors, f"concurrent set_status_callback errors: {errors!r}"
 
-                snd.set_status_callback(None)
+                assert snd.set_status_callback(None) is False
+                assert snd.last_error_code() == liner.ERR_INVALID_ARG
                 assert snd.send_to("topic_lis", bytearray(b"final"), True), "final send_to failed"
                 wait_until(lambda: b"final" in received, 10.0, what="final message delivery")
         finally:
@@ -296,9 +338,9 @@ assert len(liner._deferred_handles) >= 1, "_drain_deferred_handles() freed handl
 release4.set()
 assert exited4.wait(timeout=3.0), "on_status4 did not exit"
 deadline4 = time.time() + 3.0
-while liner._active_cb_depths and time.time() < deadline4:
+while lis4._cb_depth.is_active() and time.time() < deadline4:
     time.sleep(0.01)
-assert not liner._active_cb_depths, "active callback depth not cleared after callback exit"
+assert not lis4._cb_depth.is_active(), "active callback depth not cleared after callback exit"
 lis4.close()
 assert len(liner._deferred_handles) == 0, "deferred handle should drain after callback exits"
 """
@@ -317,7 +359,7 @@ assert len(liner._deferred_handles) == 0, "deferred handle should drain after ca
 
 
 def test_refused_delete_and_busy_refusal_in_subprocess(lib_path: Path) -> None:
-    """Refusals of the library that the wrapper has to honour: a refused delete, a busy ``lnr_set_status_cb``; no wait, no retry."""
+    """Refusals of the library that the wrapper has to honour: a refused delete, ``lnr_set_status_cb`` refused after the first run; no wait, no retry."""
     db_path, cleanup = temp_shared_db("liner_py_refused_")
     try:
         child_code = f"""
@@ -333,9 +375,13 @@ liner.set_log_callback(logs.append)
 ADDR_CB = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p)
 
 
-def new_pair(tag, on_recv):
+def new_pair(tag, on_recv, lis_status=None, snd_status=None):
     lis = liner.Client.new_sqlite(tag + "_lis", "t_" + tag, "127.0.0.1:0", db)
     snd = liner.Client.new_sqlite(tag + "_snd", "t_" + tag + "_s", "127.0.0.1:0", db)
+    if lis_status is not None:
+        assert lis.set_status_callback(lis_status), "lis.set_status_callback"
+    if snd_status is not None:
+        assert snd.set_status_callback(snd_status), "snd.set_status_callback"
     assert lis.run(on_recv), "lis.run"
     assert snd.run(lambda _t, _f, _d: None), "snd.run"
     assert snd.send_to("t_" + tag, bytearray(b"route"), True), "route message"
@@ -406,13 +452,12 @@ assert len(liner._deferred_handles) == 0, "handle must be released once the call
 assert not is_running(h1)
 snd1.close()
 
-# 2) set_status_callback and stop while another call on the handle is in flight: False at once,
-#    ERR_BUSY, one attempt, the current callback is kept.
-lis2, snd2 = new_pair("busy", lambda _t, _f, _d: None)
-h2 = snd2.hClient_.value
+# 2) stop while another call on the handle is in flight: False at once, ERR_BUSY.
+#    set_status_callback is init-only before first run: False at once, ERR_INVALID_ARG, one attempt.
 on_old = lambda _k, _t, _p, _m: None
 on_new = lambda _k, _t, _p, _m: None
-assert snd2.set_status_callback(on_old)
+lis2, snd2 = new_pair("busy", lambda _t, _f, _d: None, snd_status=on_old)
+h2 = snd2.hClient_.value
 attempts = []
 real_set_status_cb = lib.lnr_set_status_cb
 lib.lnr_set_status_cb = lambda *a: (attempts.append(1), real_set_status_cb(*a))[1]
@@ -421,7 +466,7 @@ before2 = snd2.statusCBack_
 t0 = time.monotonic()
 assert snd2.set_status_callback(on_new) is False
 elapsed = time.monotonic() - t0
-assert snd2.last_error_code() == liner.ERR_BUSY
+assert snd2.last_error_code() == liner.ERR_INVALID_ARG
 assert snd2.statusCBack_ is before2, "a refused change must keep the current callback"
 assert elapsed < 0.3, elapsed
 assert len(attempts) == 1, "a refused change is not retried"
@@ -435,8 +480,11 @@ assert not busy_lines, "a refused attempt must not be logged: %r" % busy_lines[:
 released2.set()
 t2.join(timeout=5.0)
 lib.lnr_set_status_cb = real_set_status_cb
-assert snd2.set_status_callback(on_new)
+assert snd2.set_status_callback(on_new) is False
+assert snd2.last_error_code() == liner.ERR_INVALID_ARG
 assert snd2.stop()
+assert snd2.set_status_callback(on_new) is False
+assert snd2.last_error_code() == liner.ERR_INVALID_ARG
 assert snd2.run(lambda _t, _f, _d: None)
 
 # 4) set_status_callback from inside a receive callback: False, the current callback is kept.
@@ -454,8 +502,7 @@ def on_recv4(_to, _from, data):
     done4.set()
 
 
-lis4, snd4 = new_pair("incb", on_recv4)
-assert lis4.set_status_callback(on_old)
+lis4, snd4 = new_pair("incb", on_recv4, lis_status=on_old)
 assert snd4.send_to("t_incb", bytearray(b"trigger"), True)
 assert done4.wait(timeout=3.0), "trigger not delivered"
 assert results4 == [(False, True, liner.ERR_INVALID_ARG)], results4
@@ -511,7 +558,6 @@ c = state["c"]
 started = time.monotonic()
 ok = c.run(lambda *_: None)
 elapsed = time.monotonic() - started
-liner.set_log_callback(None)
 busy.close()
 assert state["closed"], "the log callback was not raised"
 assert not ok, "run() must fail on a busy port"
@@ -595,7 +641,6 @@ c = liner.Client.new_sqlite("victim", "t_victim", "127.0.0.1:0", {db_path!r})
 state[0] = c
 ok = c.run(lambda *_: None)
 state[0] = None
-liner.set_log_callback(None)
 assert state[1], "the log callback was not raised"
 assert ok, "run() must succeed"
 assert c.hClient_ is None, "close() from the log callback must take the handle"
@@ -698,7 +743,6 @@ assert getattr(c, "_cb_owner_", None) == holder["ident"], (
 )
 go.set()
 h.join(10)
-liner.set_log_callback(None)
 assert state["closed"], "the log callback was not raised"
 assert state["returned"], "close() from the log callback did not return: it waited for its own lock"
 assert not h.is_alive(), "the holder thread is still blocked"
@@ -788,7 +832,6 @@ state[0] = c
 state[2] = c.run(lambda *_: None)
 run_returned.set()
 time.sleep(0.3)  # the drain has given up: the refusal is final
-liner.set_log_callback(None)
 assert state[1], "the log callback was not raised"
 assert state[2], "run() must succeed"
 assert c.hClient_ is None, "close() from the log callback must take the handle"
@@ -828,9 +871,286 @@ print("trampoline kept with the deferred handle")
     return 0
 
 
+def test_send_buffer_types(lib_path: Path) -> None:
+    import array
+    import threading
+    import liner
+
+    liner.loadLib(str(lib_path))
+    db_path, cleanup = temp_shared_db("liner_py_send_bufs_")
+    try:
+        with (
+            liner.Client.new_sqlite("buf_lis", "t_buf_lis", "127.0.0.1:0", db_path) as lis,
+            liner.Client.new_sqlite("buf_snd", "t_buf_snd", "127.0.0.1:0", db_path) as snd,
+        ):
+            got = []
+            lock = threading.Lock()
+            all_done = threading.Event()
+            expected_count = 12
+
+            def on_rx(to_t, from_t, data):
+                if to_t == "t_buf_lis" and from_t == "t_buf_snd":
+                    with lock:
+                        got.append(data)
+                        if len(got) == expected_count:
+                            all_done.set()
+
+            assert lis.subscribe("t_buf_snd"), "subscribe failed"
+            assert lis.run(on_rx), "lis run failed"
+            assert snd.run(lambda *_: None), "snd run failed"
+
+            # Empty buffers must be rejected cleanly with ERR_INVALID_ARG.
+            for empty in (b"", bytearray(), memoryview(b""), memoryview(bytearray())):
+                assert not snd.send_to("t_buf_lis", empty), f"empty send_to accepted: {type(empty)}"
+                assert snd.last_error_code() == liner.ERR_INVALID_ARG, snd.last_error_code()
+                assert not snd.send_all("t_buf_lis", empty), f"empty send_all accepted: {type(empty)}"
+                assert snd.last_error_code() == liner.ERR_INVALID_ARG, snd.last_error_code()
+
+            # Check zero-copy pinning for bytearray (resize fails during the C call) and raw int/bool args.
+            ba_pin = bytearray(b"\x00pin\x00check")
+            real_send_to = liner.lib_.lnr_send_to
+            seen_call = []
+
+            def spy_send_to(h, topic, c_data, dlen, alo):
+                seen_call.append((type(dlen), type(alo)))
+                try:
+                    ba_pin.extend(b"X")
+                    raise AssertionError("bytearray was resizable during lnr_send_to (copied instead of zero-copy)")
+                except BufferError:
+                    pass
+                return real_send_to(h, topic, c_data, dlen, alo)
+
+            liner.lib_.lnr_send_to = spy_send_to
+            try:
+                assert snd.send_to("t_buf_lis", ba_pin, False), "send_to bytearray (zero-copy) failed"
+            finally:
+                liner.lib_.lnr_send_to = real_send_to
+            assert seen_call == [(int, bool)], f"unexpected arg types passed to ctypes: {seen_call}"
+            # Export lock must be released once send_to returns.
+            ba_pin.extend(b"!")
+            assert ba_pin.endswith(b"!")
+
+            b_val = b"\x00bytes\x00val"
+            ba_val = bytearray(b"\x00ba\x00val")
+            mv_ba_backing = bytearray(b"XX\x00mvba\x00YY")
+            mv_ba = memoryview(mv_ba_backing)[2:-2]
+            mv_bytes = memoryview(b"XX\x00mvb\x00YY")[2:-2]
+            mv_noncontig = memoryview(bytearray(b"a1b2c3"))[::2]
+            arr_b = array.array("B", b"\x00arr\x00")
+
+            # 1 already sent (ba_pin) + 11 below = 12 total.
+            payloads = [
+                ("send_to", b_val, True, b_val),
+                ("send_to", ba_val, False, bytes(ba_val)),
+                ("send_to", mv_ba, True, bytes(mv_ba)),
+                ("send_to", mv_bytes, False, bytes(mv_bytes)),
+                ("send_to", mv_noncontig, True, b"abc"),
+                ("send_to", arr_b, False, bytes(arr_b)),
+                ("send_all", b_val, False, b_val),
+                ("send_all", ba_val, True, bytes(ba_val)),
+                ("send_all", mv_ba, False, bytes(mv_ba)),
+                ("send_all", mv_bytes, True, bytes(mv_bytes)),
+                ("send_all", mv_noncontig, False, b"abc"),
+            ]
+            expected = [b"\x00pin\x00check"]
+            for method, payload, alo, exp in payloads:
+                fn = snd.send_to if method == "send_to" else snd.send_all
+                assert fn("t_buf_lis", payload, alo), f"{method} failed for {type(payload)}"
+                expected.append(exp)
+
+            # Mutatable buffers must be unlocked after returning (release our own memoryview first).
+            ba_val.extend(b"!")
+            mv_ba.release()
+            mv_ba_backing.extend(b"!")
+
+            assert all_done.wait(timeout=5.0), f"expected {expected_count} messages, got {len(got)}: {got!r}"
+            with lock:
+                assert got == expected, f"mismatch:\ngot={got!r}\nexp={expected!r}"
+    finally:
+        cleanup()
+
+
+def test_topic_caches(lib_path: Path) -> None:
+    import threading
+    import liner
+
+    liner.loadLib(str(lib_path))
+    db_path, cleanup = temp_shared_db("liner_py_topic_cache_")
+    to_topic = "тема_приём_🚀"
+    from_topic = "тема_отпр_✨"
+    to_bytes = to_topic.encode("utf-8")
+    from_bytes = from_topic.encode("utf-8")
+    try:
+        with (
+            liner.Client.new_sqlite("cache_lis", to_topic, "127.0.0.1:0", db_path) as lis,
+            liner.Client.new_sqlite("cache_snd", from_topic, "127.0.0.1:0", db_path) as snd,
+        ):
+            got = []
+            lock = threading.Lock()
+            ev = threading.Event()
+            target = [1]
+
+            def on_rx(to_t, from_t, data):
+                with lock:
+                    got.append((to_t, from_t, data))
+                    if len(got) >= target[0]:
+                        ev.set()
+
+            assert lis.subscribe(from_topic), "subscribe failed"
+            assert lis.run(on_rx), "lis run failed"
+            assert snd.run(lambda *_: None), "snd run failed"
+
+            assert snd.send_to(to_topic, b"m1", False), "send_to utf-8 topic failed"
+            assert ev.wait(timeout=5.0), f"m1 not delivered: {got!r}"
+            with lock:
+                assert got == [(to_topic, from_topic, b"m1")], got
+            cached_send = snd._send_topic_cache[to_topic]
+            assert cached_send == to_bytes
+            assert lis._recv_topic_cache[to_bytes] == to_topic
+            assert lis._recv_topic_cache[from_bytes] == from_topic
+
+            ev.clear()
+            target[0] = 2
+            assert snd.send_all(to_topic, b"m2", False), "send_all utf-8 topic failed"
+            assert ev.wait(timeout=5.0), f"m2 not delivered: {got!r}"
+            assert snd._send_topic_cache[to_topic] is cached_send
+
+            for i in range(liner._TOPIC_CACHE_LIMIT + 10):
+                snd.send_to(f"cache_fill_{i}", b"x", False)
+            assert len(snd._send_topic_cache) <= liner._TOPIC_CACHE_LIMIT
+            assert to_topic not in snd._send_topic_cache
+
+            # Mutate in place because c_rcb holds a local reference to the dict.
+            lis._recv_topic_cache.clear()
+            lis._recv_topic_cache.update(
+                {f"fill_{i}".encode("ascii"): f"fill_{i}" for i in range(liner._TOPIC_CACHE_LIMIT)}
+            )
+
+            ev.clear()
+            target[0] = 3
+            assert snd.send_to(to_topic, b"m3", False), "send_to after cache reset failed"
+            assert ev.wait(timeout=5.0), f"m3 not delivered: {got!r}"
+            with lock:
+                assert got == [
+                    (to_topic, from_topic, b"m1"),
+                    (to_topic, from_topic, b"m2"),
+                    (to_topic, from_topic, b"m3"),
+                ], got
+            assert snd._send_topic_cache[to_topic] == to_bytes
+            assert len(lis._recv_topic_cache) <= liner._TOPIC_CACHE_LIMIT
+            assert b"fill_0" not in lis._recv_topic_cache
+            assert lis._recv_topic_cache[to_bytes] == to_topic
+            assert lis._recv_topic_cache[from_bytes] == from_topic
+    finally:
+        cleanup()
+
+
+def test_init_only_log_callback_in_subprocess(lib_path: Path) -> None:
+    """Init-only ``lnr_set_log_cb`` on the release library: NULL and repeats fail, callback refuses without consuming slot, in-flight non-callback call allows first install."""
+    db_path, cleanup = temp_shared_db("liner_py_init_log_")
+    try:
+        child_code = f"""
+import ctypes, sys, threading
+sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
+import liner
+
+liner.loadLib({str(lib_path)!r})
+lib = liner.lib_
+ADDR_CB = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p)
+
+assert liner.set_log_callback(None) is False, "None before install must return False"
+
+c = liner.Client.new_sqlite("init_log", "t_init_log", "127.0.0.1:0", {db_path!r})
+assert c.run(lambda _t, _f, _d: None), "c.run"
+
+from_cb = []
+cb_res = []
+def on_addr_refuse(_addr, _name, _udata):
+    cb_res.append(liner.set_log_callback(from_cb.append))
+
+assert lib.lnr_list_addresses(c.hClient_, b"t_init_log", ADDR_CB(on_addr_refuse), None)
+assert cb_res == [False], f"set_log_callback inside user callback must return False, got {{cb_res}}"
+assert not from_cb, "refused callback inside user callback must not receive logs"
+
+entered = threading.Event()
+release = threading.Event()
+def on_addr_hold(_addr, _name, _udata):
+    entered.set()
+    release.wait(10)
+
+holder_ok = []
+holder = threading.Thread(
+    target=lambda: holder_ok.append(
+        lib.lnr_list_addresses(c.hClient_, b"t_init_log", ADDR_CB(on_addr_hold), None)
+    )
+)
+holder.start()
+assert entered.wait(5), "holder did not enter enumeration callback"
+
+reenter_mode = [None]
+reenter_res = []
+second_logs = []
+first_logs = []
+def on_first_log(msg):
+    first_logs.append(msg)
+    mode = reenter_mode[0]
+    if mode is not None:
+        reenter_mode[0] = None
+        arg = None if mode == "none" else second_logs.append
+        reenter_res.append((mode, liner.set_log_callback(arg)))
+
+try:
+    installed = liner.set_log_callback(on_first_log)
+finally:
+    release.set()
+    holder.join(10)
+
+assert holder_ok == [True], f"holder failed: {{holder_ok}}"
+assert installed is True, "first install must succeed even while another library call is in flight"
+
+lib.lnr_delete_client(None)
+n_before = len(first_logs)
+assert n_before >= 1, "first log callback must receive print_error!"
+
+reenter_mode[0] = "cb"
+assert liner.set_log_callback(second_logs.append) is False, "second install must return False"
+reenter_mode[0] = "none"
+assert liner.set_log_callback(None) is False, "None after install must return False"
+
+lib.lnr_delete_client(None)
+assert reenter_res == [("cb", False), ("none", False)], f"reentrant set_log_callback failed: {{reenter_res}}"
+assert len(first_logs) > n_before, "first log callback must stay active after refused calls"
+assert not second_logs, f"second callback must not receive logs, got {{second_logs}}"
+assert any("already set" in line for line in first_logs), f"missing already-set refusal log: {{first_logs}}"
+assert any("must not be null" in line for line in first_logs), f"missing null refusal log: {{first_logs}}"
+assert not from_cb
+
+c.close()
+assert c.hClient_ is None
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        assert proc.returncode == 0, f"init-only log cb failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        cb_refusals = proc.stderr.count("lnr_set_log_cb is not allowed inside a user callback")
+        assert cb_refusals == 3, (
+            f"expected 3 callback refusal logs on stderr (1 from addr cb + 2 reentrant), got {cb_refusals}:\n{proc.stderr}"
+        )
+    finally:
+        cleanup()
+
+
 def main() -> int:
     lib_path = _resolve_lib_path()
     log(f"using library: {lib_path}")
+    test_send_buffer_types(lib_path)
+    log("OK: send_to/send_all buffer types and zero-copy bytearray")
+    test_topic_caches(lib_path)
+    log("OK: UTF-8 topic caches and 256-entry reset")
     test_concurrent_set_status_callback(lib_path)
     log("OK: concurrent set_status_callback")
     test_drop_without_close_in_subprocess(lib_path)
@@ -846,7 +1166,9 @@ def main() -> int:
     test_run_trampoline_kept_when_a_drain_overlaps_run_in_subprocess(lib_path)
     log("OK: receive trampoline kept with the deferred handle across a drain during run()")
     test_refused_delete_and_busy_refusal_in_subprocess(lib_path)
-    log("OK: refused delete and busy set_status_callback, no retry")
+    log("OK: refused delete, busy stop, and init-only set_status_callback, no retry")
+    test_init_only_log_callback_in_subprocess(lib_path)
+    log("OK: init-only lnr_set_log_cb")
     return 0
 
 

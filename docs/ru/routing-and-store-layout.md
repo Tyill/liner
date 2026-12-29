@@ -29,7 +29,7 @@
    Sender сохраняет **`save_listener_for_sender(addr, listener_topic)`**, чтобы после рестарта можно было **`get_listeners_of_sender`** и снова подключиться к тем же пирам.
 
 4. **Устаревший кэш адресов**  
-   Клиент кэширует адреса по топику в памяти. Пока пиры работают, **внутренний канал** (`__#internal_channel`) обновляет кэш при connect/disconnect/subscribe/unsubscribe. **`refresh_address_topic`** — принудительное чтение из store (смена порта, гонки, подписка до `run`) — см. [using-the-api.md](using-the-api.md).
+   Клиент кэширует адреса по топику в памяти. Пока пиры работают, **внутренний канал** (`__#internal_channel`) обновляет кэш при connect/disconnect/subscribe/unsubscribe. **`refresh_address_topic`** — принудительное чтение из store (смена порта, гонки, подписка до `run`) — см. [using-the-api.md](using-the-api.md). После рестарта слушателя на том же адресе доставка живого сообщения может задерживаться до ~20 с (при неудачном connect `drain_failed_addrs()` сразу очищает `failed_addrs`: если у темы был один адрес, тема удаляется из `address_topic` и на следующем `send_to` снова читается из store; если адресов несколько, упавший адрес переносится в `lost_routes` и исключён из `route.addrs` до `refresh_address_topic` или события переподключения).
 
 5. **Порядок в SQLite**  
    Адреса для топика читаются **`ORDER BY addr ASC`**, что влияет на порядок round-robin. В Redis используется порядок **`HGETALL`** (на порядок для операций не полагайтесь).
