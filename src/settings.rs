@@ -11,7 +11,7 @@ pub const BYTESTREAM_READ_BUFFER_SIZE: usize = 8 * 1024;
 /// takes 16 `read(2)` calls, not 128.
 pub const LISTENER_READ_BUFFER_SIZE: usize = 64 * 1024;
 /// Memory the receive thread keeps in its decode buffers between messages. One grown by a
-/// larger message gives the rest back once the message is delivered.
+/// larger message gives the rest back once the receive thread goes idle.
 pub const LISTENER_DECODE_BUFFER_KEEP: usize = 1024 * 1024;
 pub const BYTESTREAM_WRITE_BUFFER_SIZE: usize = 8 * 1024;
 /// Coalescing threshold for outbound frames on a sender TCP stream before flushing to the socket.

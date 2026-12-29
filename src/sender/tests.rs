@@ -3296,3 +3296,93 @@ pub(crate) fn test_pause_write_stream_addrs(addrs: &[&str]) -> PauseWriteStreamG
     }
     PauseWriteStreamGuard(owned)
 }
+
+#[test]
+fn write_batch_guard_drop_preserves_order_and_frees_deleted_slot() {
+    use super::write::test_drop_write_batch_guard;
+
+    let mempool = Mutex::new(Mempool::new());
+    let mk = |num: u64| Message::new(&mempool, 5, 7, num, b"payload", true).unwrap();
+    let drain_nums = |messages: &Mutex<MessList>, mempool: &Mutex<Mempool>| -> Vec<u64> {
+        let mut ml = messages.lock().unwrap();
+        let nums = ml[0].iter().map(|m| m.number_mess).collect();
+        for m in ml[0].drain(..) {
+            m.free(mempool);
+        }
+        nums
+    };
+
+    // (a) Empty slot + non-empty batch (swap fast path).
+    {
+        let messages = Mutex::new(vec![VecDeque::new()]);
+        let count = SlotCount::default();
+        let mut buff = VecDeque::new();
+        let mut batch = VecDeque::from([mk(1), mk(2), mk(3)]);
+        test_drop_write_batch_guard(0, &messages, &count, &mempool, Vec::new(), &mut buff, &mut batch, VecDeque::new(), None);
+        assert!(batch.is_empty());
+        assert_eq!(slot_count_queued(&count), 3);
+        assert_eq!(drain_nums(&messages, &mempool), vec![1, 2, 3]);
+    }
+
+    // (b) batch.len() > slot.len() (extend + swap fast path).
+    {
+        let messages = Mutex::new(vec![VecDeque::from([mk(4), mk(5)])]);
+        let count = SlotCount::default();
+        let mut buff = VecDeque::new();
+        let mut batch = VecDeque::from([mk(1), mk(2), mk(3)]);
+        test_drop_write_batch_guard(0, &messages, &count, &mempool, Vec::new(), &mut buff, &mut batch, VecDeque::new(), None);
+        assert!(batch.is_empty());
+        assert_eq!(slot_count_queued(&count), 5);
+        assert_eq!(drain_nums(&messages, &mempool), vec![1, 2, 3, 4, 5]);
+    }
+
+    // (c) batch.len() <= slot.len() (push_front fast path).
+    {
+        let messages = Mutex::new(vec![VecDeque::from([mk(3), mk(4), mk(5)])]);
+        let count = SlotCount::default();
+        let mut buff = VecDeque::new();
+        let mut batch = VecDeque::from([mk(1), mk(2)]);
+        test_drop_write_batch_guard(0, &messages, &count, &mempool, Vec::new(), &mut buff, &mut batch, VecDeque::new(), None);
+        assert!(batch.is_empty());
+        assert_eq!(slot_count_queued(&count), 5);
+        assert_eq!(drain_nums(&messages, &mempool), vec![1, 2, 3, 4, 5]);
+    }
+
+    // (d) General unwind path with all 5 containers (including a None ping frame) + non-empty slot.
+    {
+        let messages = Mutex::new(vec![VecDeque::from([mk(9), mk(10)])]);
+        let count = SlotCount::default();
+        let to_requeue = vec![mk(1)];
+        let mut buff = VecDeque::from([mk(2), mk(3)]);
+        let frames = VecDeque::from([(10, Some(mk(4))), (20, None), (30, Some(mk(5)))]);
+        let current = Some(mk(6));
+        let mut batch = VecDeque::from([mk(7), mk(8)]);
+        test_drop_write_batch_guard(0, &messages, &count, &mempool, to_requeue, &mut buff, &mut batch, frames, current);
+        assert!(buff.is_empty());
+        assert!(batch.is_empty());
+        assert_eq!(slot_count_queued(&count), 10);
+        assert_eq!(drain_nums(&messages, &mempool), (1..=10).collect::<Vec<_>>());
+    }
+
+    // (e) Deleted slot (ix out of bounds): frees all 5 containers directly into mempool and clears them.
+    {
+        let mp = Mutex::new(Mempool::new());
+        let mk_e = |num: u64| Message::new(&mp, 5, 7, num, b"deleted-slot-msg", true).unwrap();
+        let to_requeue = vec![mk_e(1)];
+        let mut buff = VecDeque::from([mk_e(2)]);
+        let frames = VecDeque::from([(10, Some(mk_e(3))), (20, None)]);
+        let current = Some(mk_e(4));
+        let mut batch = VecDeque::from([mk_e(5), mk_e(6)]);
+
+        let messages = Mutex::new(Vec::new());
+        let count = SlotCount::default();
+        test_drop_write_batch_guard(99, &messages, &count, &mp, to_requeue, &mut buff, &mut batch, frames, current);
+        assert!(buff.is_empty());
+        assert!(batch.is_empty());
+        let after_free = {
+            let g = mp.lock().unwrap();
+            (g.debug_free_len(), g.debug_free_count())
+        };
+        assert_eq!(after_free, (262_144, 6));
+    }
+}

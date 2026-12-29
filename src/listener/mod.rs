@@ -84,7 +84,7 @@ impl QueuedMessage {
     /// [`Message::take_data_result`] for a frame of `mempool`: the payload in `out`, the frame
     /// back in the pool under the one take of it, which ends before the payload is unpacked or
     /// a refusal is reported.
-    fn take_data_result(self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+    fn take_data_result(&self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
         let (pos, len) = (self.mem_pos, self.mem_len);
         let place = crate::message::FramePlace {
             mem_alloc_pos: pos,
@@ -329,6 +329,11 @@ impl TopicCache {
     /// `true` when the table changed since this copy was taken.
     fn is_stale(&self, table: &TopicTable) -> bool {
         table.is_stale(self.gen)
+    }
+
+    /// Index of `key` in the current copy, without touching or refreshing the table.
+    fn lookup_cached_index(&self, key: i32) -> Option<usize> {
+        self.topics.binary_search_by_key(&key, |(k, _)| *k).ok()
     }
 
     /// The topic of `key`, as subscribed now. The copy is read without a lock; a key it lacks
@@ -741,6 +746,8 @@ impl Listener {
                 let mut decomp_scratch: Vec<u8> = Vec::new();
                 // Frames of one slot, on their way from its queue to `receive_cb`.
                 let mut batch: Vec<QueuedFrame> = Vec::new();
+                // Metadata/offsets for consecutive small uncompressed frames copied under one pool lock.
+                let mut ready: Vec<ReadyFrame> = Vec::new();
                 // Copy of the topic table, taken again after a subscribe or an unsubscribe.
                 let mut topic_cache = TopicCache::new(&shared_recv.listener_topic);
                 // Copy of the peer slot list, taken again only when `PeerSlots::gen` changes.
@@ -749,6 +756,7 @@ impl Listener {
                     let wake = &shared_recv.receive_thread_cvar;
                     // Frames waiting: the pass starts at once, without the lock of the wake-up.
                     let mut has_new_mess = shared_recv.peers.has_pending();
+                    let mut idle_timed_out = false;
                     if !has_new_mess {
                         let mut _started = wake.lock.lock().unwrap_or_else(|e| e.into_inner());
                         wake.sleeping.store(true, Ordering::SeqCst);
@@ -758,15 +766,16 @@ impl Listener {
                         has_new_mess = shared_recv.peers.has_pending_seq_cst();
                         if !has_new_mess {
                             *_started = false;
-                            _started = wake
+                            let (guard, wait_res) = wake
                                 .cvar
                                 .wait_timeout(
                                     _started,
                                     Duration::from_millis(settings::LISTENER_THREAD_WAIT_TIMEOUT_MS),
                                 )
-                                .unwrap_or_else(|e| e.into_inner())
-                                .0;
+                                .unwrap_or_else(|e| e.into_inner());
+                            _started = guard;
                             has_new_mess = *_started || shared_recv.peers.has_pending();
+                            idle_timed_out = !has_new_mess && wait_res.timed_out();
                         }
                         wake.sleeping.store(false, Ordering::SeqCst);
                     }
@@ -777,22 +786,24 @@ impl Listener {
                         if topic_cache.is_stale(&shared_recv.listener_topic) {
                             topic_cache = TopicCache::new(&shared_recv.listener_topic);
                         }
-                        do_receive_cb(&shared_recv.peers, &mut peer_cache, &shared_recv.listener_topic, &mut topic_cache, &shared_recv.internal_topic_key, &shared_recv.is_close, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata, internal_handler.as_ref().map(|(cb, u)| (*cb, u.0)), &mut batch);
-                        // Caught up: nothing is waiting any more. While frames keep coming the
-                        // buffers stay as they are: released after every pass, a large message
-                        // would have the next one page its room in again, and a queue fed faster
-                        // than it is taken would see its batch shrunk and grown on every pass.
-                        if !shared_recv.peers.has_pending() {
-                            // A large message grew the buffers; the small ones after it do not
-                            // need the memory.
-                            release_large_buffers(
-                                &mut [&mut buff_data, &mut decomp_scratch],
-                                settings::LISTENER_DECODE_BUFFER_KEEP,
-                            );
-                            // A batch of up to one flush keeps its allocation for the next pass,
-                            // where it becomes its slot's queue; what a burst left goes back.
-                            release_large_buffers(&mut [&mut batch], settings::LISTENER_RECEIVE_FLUSH_BATCH);
-                        }
+                        do_receive_cb_batched(&shared_recv.peers, &mut peer_cache, &shared_recv.listener_topic, &mut topic_cache, &shared_recv.internal_topic_key, &shared_recv.is_close, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata, internal_handler.as_ref().map(|(cb, u)| (*cb, u.0)), &mut batch, &mut ready);
+                    } else if idle_timed_out && !shared_recv.is_close.load(Ordering::Acquire) {
+                        // Release only after a full idle wait timeout: on a steady stream of
+                        // messages > 1 MiB, shrinking after every caught-up pass would reallocate
+                        // and fault pages on every frame (and force decompress_into to double from
+                        // 1 MiB each time). Symmetric with WriteBuffer::shrink / shrink_idle.
+                        release_large_buffers(
+                            &mut [&mut buff_data, &mut decomp_scratch],
+                            settings::LISTENER_DECODE_BUFFER_KEEP,
+                        );
+                        release_large_buffers(
+                            &mut [&mut batch],
+                            settings::LISTENER_RECEIVE_FLUSH_BATCH,
+                        );
+                        release_large_buffers(
+                            &mut [&mut ready],
+                            settings::LISTENER_RECEIVE_FLUSH_BATCH,
+                        );
                     }
                     let ctime = common::current_time_ms();
                     if !shared_recv.is_close.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
@@ -966,8 +977,9 @@ fn flush_received_messages(
     }
 }
 
-/// The receive thread's buffers after a pass, emptied first: each one is filled from an empty
-/// one, so what it still holds is the last message, and [`Vec::shrink_to`] alone would keep it.
+/// The receive thread's buffers after an idle timeout, emptied first: each one is filled from
+/// an empty one, so what it still holds is the last message, and [`Vec::shrink_to`] alone would
+/// keep it.
 fn release_large_buffers<T>(bufs: &mut [&mut Vec<T>], keep: usize) {
     for buf in bufs.iter_mut() {
         let buf: &mut Vec<T> = buf;

@@ -3977,3 +3977,308 @@ fn peer_slots_snapshot_if_stale_skips_lock_and_refreshes_on_push() {
     assert_eq!(cache.0.as_ptr(), ptr2);
 }
 
+#[test]
+fn do_receive_cb_batched_handles_mixed_split_close_and_internal_frames() {
+    use std::sync::atomic::AtomicUsize;
+
+    fn make_uncompressible(len: usize, seed: u64) -> Vec<u8> {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x & 0xff) as u8
+            })
+            .collect()
+    }
+
+    struct Capture {
+        events: Mutex<Vec<(bool, String, bool, Vec<u8>)>>,
+        is_close: Option<Arc<AtomicBool>>,
+        calls: AtomicUsize,
+    }
+
+    extern "C" fn capture_cb(
+        to: *const libc::c_char,
+        _from: *const libc::c_char,
+        data: *const u8,
+        dsize: usize,
+        udata: *mut libc::c_void,
+    ) {
+        let ctx = unsafe { &*(udata as *const Capture) };
+        let topic = unsafe { std::ffi::CStr::from_ptr(to) }.to_string_lossy().into_owned();
+        let bytes = unsafe { std::slice::from_raw_parts(data, dsize) }.to_vec();
+        let in_cb = crate::status::in_user_callback();
+        ctx.events.lock().unwrap().push((false, topic, in_cb, bytes));
+        ctx.calls.fetch_add(1, Ordering::SeqCst);
+        if let Some(flag) = &ctx.is_close {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn capture_internal(data: &[u8], udata: *mut libc::c_void) {
+        let ctx = unsafe { &*(udata as *const Capture) };
+        let in_cb = crate::status::in_user_callback();
+        ctx.events
+            .lock()
+            .unwrap()
+            .push((true, "__internal".to_string(), in_cb, data.to_vec()));
+        ctx.calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    let mut topics = HashMap::new();
+    topics.insert(7, topic_cstring("app"));
+    topics.insert(9, topic_cstring("__internal"));
+    let listener_topic = topic_table(topics);
+    let no_internal = Arc::new(AtomicI32::new(-1));
+
+    // (a) Mixed sub-batch: small + small + compressed + unsubscribed + >64 KiB + damaged + small + small.
+    {
+        let slot = test_peer_slot("peer");
+        let raw_comp = vec![b'z'; 1024];
+        let zbuf = zstd::bulk::compress(&raw_comp, crate::settings::DATA_COMPRESS_LEVEL).unwrap();
+        let big = make_uncompressible(crate::settings::WRITE_BUFFER_CAPACITY + 1024, 0x1234_5678);
+
+        let mut comp_m = QueuedMessage::new(&slot.mempool, 7, 3, &raw_comp, true).unwrap();
+        slot.mempool
+            .lock()
+            .unwrap()
+            .write_data(comp_m.mem_pos + crate::message::FRAME_PREFIX_LEN, &zbuf);
+        comp_m.flags = crate::message::COMPRESS | AT_LEAST_ONCE_DELIVERY;
+        comp_m.payload_len = zbuf.len() as u32;
+
+        let big_m = QueuedMessage::new(&slot.mempool, 7, 5, &big, true).unwrap();
+        assert_eq!(big_m.flags & crate::message::COMPRESS, 0);
+
+        let mut bad_m = QueuedMessage::new(&slot.mempool, 7, 6, b"bad", true).unwrap();
+        bad_m.payload_len = bad_m.mem_len as u32;
+
+        let frames = vec![
+            QueuedMessage::new(&slot.mempool, 7, 1, b"one", true).unwrap(),
+            QueuedMessage::new(&slot.mempool, 7, 2, b"two", true).unwrap(),
+            comp_m,
+            QueuedMessage::new(&slot.mempool, 99, 4, b"unsub", true).unwrap(),
+            big_m,
+            bad_m,
+            QueuedMessage::new(&slot.mempool, 7, 7, b"seven", true).unwrap(),
+            QueuedMessage::new(&slot.mempool, 7, 8, b"eight", true).unwrap(),
+        ];
+        {
+            let mut st = slot.state.lock().unwrap();
+            for m in frames {
+                slot.queue_locked(&mut st, QueuedFrame::Message(m));
+            }
+        }
+        let peers = PeerSlots::from_slots(vec![slot.clone()]);
+        let is_close = Arc::new(AtomicBool::new(false));
+        let cap = Capture {
+            events: Mutex::new(Vec::new()),
+            is_close: None,
+            calls: AtomicUsize::new(0),
+        };
+        let udata = unsafe { udata_from_ptr(&cap as *const Capture as *mut libc::c_void) };
+        let mut batch = Vec::new();
+        let mut ready = Vec::new();
+        do_receive_cb_batched(
+            &peers,
+            &mut peers.snapshot_with_gen(),
+            &listener_topic,
+            &mut TopicCache::new(&listener_topic),
+            &no_internal,
+            &is_close,
+            None,
+            None,
+            capture_cb,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &udata,
+            None,
+            &mut batch,
+            &mut ready,
+        );
+        assert!(batch.is_empty());
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 8);
+        let after_free = {
+            let g = slot.mempool.lock().unwrap();
+            (g.debug_free_len(), g.debug_free_count())
+        };
+        assert_eq!(after_free, (262_144, 8));
+        let got: Vec<Vec<u8>> = cap.events.lock().unwrap().iter().map(|e| e.3.clone()).collect();
+        assert_eq!(
+            got,
+            vec![b"one".to_vec(), b"two".to_vec(), raw_comp, big, b"seven".to_vec(), b"eight".to_vec()]
+        );
+    }
+
+    // (b) Split across WRITE_BUFFER_CAPACITY (two 40 KiB frames + 1 small frame).
+    {
+        let slot = test_peer_slot("peer");
+        let p1 = make_uncompressible(40 * 1024, 1);
+        let p2 = make_uncompressible(40 * 1024, 2);
+        let p3 = b"tail".to_vec();
+        let frames = vec![
+            QueuedMessage::new(&slot.mempool, 7, 1, &p1, true).unwrap(),
+            QueuedMessage::new(&slot.mempool, 7, 2, &p2, true).unwrap(),
+            QueuedMessage::new(&slot.mempool, 7, 3, &p3, true).unwrap(),
+        ];
+        {
+            let mut st = slot.state.lock().unwrap();
+            for m in frames {
+                slot.queue_locked(&mut st, QueuedFrame::Message(m));
+            }
+        }
+        let peers = PeerSlots::from_slots(vec![slot.clone()]);
+        let is_close = Arc::new(AtomicBool::new(false));
+        let cap = Capture {
+            events: Mutex::new(Vec::new()),
+            is_close: None,
+            calls: AtomicUsize::new(0),
+        };
+        let udata = unsafe { udata_from_ptr(&cap as *const Capture as *mut libc::c_void) };
+        let mut batch = Vec::new();
+        let mut ready = Vec::new();
+        do_receive_cb_batched(
+            &peers,
+            &mut peers.snapshot_with_gen(),
+            &listener_topic,
+            &mut TopicCache::new(&listener_topic),
+            &no_internal,
+            &is_close,
+            None,
+            None,
+            capture_cb,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &udata,
+            None,
+            &mut batch,
+            &mut ready,
+        );
+        assert!(batch.is_empty());
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 3);
+        let after_free = {
+            let g = slot.mempool.lock().unwrap();
+            (g.debug_free_len(), g.debug_free_count())
+        };
+        assert_eq!(after_free, (262_144, 3));
+        let got: Vec<Vec<u8>> = cap.events.lock().unwrap().iter().map(|e| e.3.clone()).collect();
+        assert_eq!(got, vec![p1, p2, p3]);
+    }
+
+    // (c) is_close set in callback 1 with frames spanning 2 sub-batches: tail freed without leak.
+    {
+        let slot = test_peer_slot("peer");
+        let p1 = make_uncompressible(40 * 1024, 11);
+        let p2 = make_uncompressible(40 * 1024, 12);
+        let p3 = b"tail-closed".to_vec();
+        let frames = vec![
+            QueuedMessage::new(&slot.mempool, 7, 1, &p1, true).unwrap(),
+            QueuedMessage::new(&slot.mempool, 7, 2, &p2, true).unwrap(),
+            QueuedMessage::new(&slot.mempool, 7, 3, &p3, true).unwrap(),
+        ];
+        {
+            let mut st = slot.state.lock().unwrap();
+            for m in frames {
+                slot.queue_locked(&mut st, QueuedFrame::Message(m));
+            }
+        }
+        let peers = PeerSlots::from_slots(vec![slot.clone()]);
+        let is_close = Arc::new(AtomicBool::new(false));
+        let cap = Capture {
+            events: Mutex::new(Vec::new()),
+            is_close: Some(is_close.clone()),
+            calls: AtomicUsize::new(0),
+        };
+        let udata = unsafe { udata_from_ptr(&cap as *const Capture as *mut libc::c_void) };
+        let mut batch = Vec::new();
+        let mut ready = Vec::new();
+        do_receive_cb_batched(
+            &peers,
+            &mut peers.snapshot_with_gen(),
+            &listener_topic,
+            &mut TopicCache::new(&listener_topic),
+            &no_internal,
+            &is_close,
+            None,
+            None,
+            capture_cb,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &udata,
+            None,
+            &mut batch,
+            &mut ready,
+        );
+        assert!(batch.is_empty());
+        assert_eq!(cap.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 1);
+        let after_free = {
+            let g = slot.mempool.lock().unwrap();
+            (g.debug_free_len(), g.debug_free_count())
+        };
+        assert_eq!(after_free, (262_144, 3));
+    }
+
+    // (d) Mixed internal + normal frames in same sub-batch: enter_user_callback and should_advance.
+    {
+        let slot = test_peer_slot("peer");
+        let frames = vec![
+            QueuedMessage::new(&slot.mempool, 9, 10, b"int-a", false).unwrap(),
+            QueuedMessage::new(&slot.mempool, 7, 11, b"app-b", true).unwrap(),
+            QueuedMessage::new(&slot.mempool, 9, 12, b"int-c", false).unwrap(),
+        ];
+        {
+            let mut st = slot.state.lock().unwrap();
+            for m in frames {
+                slot.queue_locked(&mut st, QueuedFrame::Message(m));
+            }
+        }
+        let peers = PeerSlots::from_slots(vec![slot.clone()]);
+        let internal_key = Arc::new(AtomicI32::new(9));
+        let is_close = Arc::new(AtomicBool::new(false));
+        let cap = Capture {
+            events: Mutex::new(Vec::new()),
+            is_close: None,
+            calls: AtomicUsize::new(0),
+        };
+        let cap_ptr = &cap as *const Capture as *mut libc::c_void;
+        let udata = unsafe { udata_from_ptr(cap_ptr) };
+        let mut batch = Vec::new();
+        let mut ready = Vec::new();
+        do_receive_cb_batched(
+            &peers,
+            &mut peers.snapshot_with_gen(),
+            &listener_topic,
+            &mut TopicCache::new(&listener_topic),
+            &internal_key,
+            &is_close,
+            None,
+            None,
+            capture_cb,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &udata,
+            Some((capture_internal, cap_ptr)),
+            &mut batch,
+            &mut ready,
+        );
+        assert!(batch.is_empty());
+        assert_eq!(slot.state.lock().unwrap().last_mess_num, 11);
+        let after_free = {
+            let g = slot.mempool.lock().unwrap();
+            (g.debug_free_len(), g.debug_free_count())
+        };
+        assert_eq!(after_free, (262_144, 3));
+        let events = cap.events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                (true, "__internal".to_string(), false, b"int-a".to_vec()),
+                (false, "app".to_string(), true, b"app-b".to_vec()),
+                (true, "__internal".to_string(), false, b"int-c".to_vec()),
+            ]
+        );
+    }
+}
+

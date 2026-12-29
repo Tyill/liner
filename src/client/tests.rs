@@ -6143,3 +6143,60 @@ fn sender_closes_connection_when_pong_times_out() {
     );
 }
 
+#[test]
+fn tls_last_error_non_ok_counter_tracks_entries_and_skips_clean_threads() {
+    std::thread::spawn(|| {
+        let non_ok = || TLS_LAST_ERROR_NON_OK.with(|c| c.get());
+        let len_cap = || TLS_LAST_ERROR.with(|c| (c.borrow().len(), c.borrow().capacity()));
+
+        assert_eq!(non_ok(), 0);
+        set_ok(u64::MAX - 10);
+        assert_eq!(tls_get_last_error_code(u64::MAX - 10), None);
+        assert_eq!(tls_get_last_error_msg(u64::MAX - 10), None);
+        tls_remove_last_error(u64::MAX - 10);
+        tls_set_last_error(u64::MAX - 10, ErrorCode::Ok, "");
+        assert_eq!(non_ok(), 0);
+        assert_eq!(len_cap(), (0, 0));
+
+        let id1 = u64::MAX - 1;
+        let id2 = u64::MAX - 2;
+        tls_set_last_error(id1, ErrorCode::Busy, "busy-1");
+        assert_eq!(non_ok(), 1);
+        assert_eq!(tls_get_last_error_code(id1), Some(ErrorCode::Busy));
+        assert_eq!(tls_get_last_error_msg(id1).as_deref(), Some("busy-1"));
+
+        set_ok(id2);
+        assert_eq!(non_ok(), 1);
+        assert_eq!(tls_get_last_error_code(id1), Some(ErrorCode::Busy));
+
+        set_ok(id1);
+        assert_eq!(non_ok(), 0);
+        assert_eq!(tls_get_last_error_code(id1), None);
+
+        tls_set_last_error(id1, ErrorCode::Internal, "e1");
+        tls_set_last_error(id2, ErrorCode::InvalidArg, "e2");
+        assert_eq!(non_ok(), 2);
+        tls_remove_last_error(id1);
+        assert_eq!(non_ok(), 1);
+        assert_eq!(tls_get_last_error_code(id1), None);
+        assert_eq!(tls_get_last_error_code(id2), Some(ErrorCode::InvalidArg));
+        tls_remove_last_error(id2);
+        assert_eq!(non_ok(), 0);
+
+        for i in 0..TLS_LAST_ERROR_CAP {
+            tls_set_last_error(u64::MAX - 100 - i as u64, ErrorCode::Internal, "dead");
+        }
+        assert_eq!(non_ok(), TLS_LAST_ERROR_CAP);
+        assert_eq!(len_cap().0, TLS_LAST_ERROR_CAP);
+
+        let newest = u64::MAX - 500;
+        tls_set_last_error(newest, ErrorCode::Busy, "newest");
+        assert_eq!(non_ok(), 1);
+        assert_eq!(len_cap().0, 1);
+        assert_eq!(tls_get_last_error_code(newest), Some(ErrorCode::Busy));
+        assert_eq!(tls_get_last_error_msg(newest).as_deref(), Some("newest"));
+    })
+    .join()
+    .unwrap();
+}
+

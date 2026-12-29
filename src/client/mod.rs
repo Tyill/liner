@@ -41,17 +41,25 @@ const TLS_LAST_ERROR_CAP: usize = 64;
 type LastError = (u64, ErrorCode, String);
 
 thread_local! {
-    /// `(client_id, code, message)`, at most [`TLS_LAST_ERROR_CAP`] of them. A list, not a
-    /// map: a thread works with a few clients, found in a couple of comparisons.
+    /// `(client_id, code, message)` for non-`Ok` entries only, at most [`TLS_LAST_ERROR_CAP`]
+    /// of them. A list, not a map: a thread works with a few clients, found in a couple of
+    /// comparisons. Absent entries mean `ErrorCode::Ok` / `""`.
     static TLS_LAST_ERROR: std::cell::RefCell<Vec<LastError>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Mirrors `TLS_LAST_ERROR.len()`: lets `set_ok`, `tls_remove_last_error`, and getters
+    /// return after a single `Cell::get()` on threads with no active errors.
+    static TLS_LAST_ERROR_NON_OK: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 fn tls_set_last_error(client_id: u64, code: ErrorCode, msg: &str) {
+    if code == ErrorCode::Ok && msg.is_empty() {
+        tls_remove_last_error(client_id);
+        return;
+    }
     TLS_LAST_ERROR.with(|cell| {
         let mut errors = cell.borrow_mut();
         if let Some((_, c, m)) = errors.iter_mut().find(|(id, _, _)| *id == client_id) {
-            // Left as is when it says this already: the `Ok` after every send.
             if *c != code || m.as_str() != msg {
                 *c = code;
                 m.clear();
@@ -62,12 +70,17 @@ fn tls_set_last_error(client_id: u64, code: ErrorCode, msg: &str) {
         if errors.len() >= TLS_LAST_ERROR_CAP {
             let live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
             errors.retain(|(id, _, _)| live.contains(id));
+            TLS_LAST_ERROR_NON_OK.with(|c| c.set(errors.len()));
         }
         errors.push((client_id, code, msg.to_string()));
+        TLS_LAST_ERROR_NON_OK.with(|c| c.set(errors.len()));
     });
 }
 
 fn tls_get_last_error_code(client_id: u64) -> Option<ErrorCode> {
+    if TLS_LAST_ERROR_NON_OK.with(|c| c.get()) == 0 {
+        return None;
+    }
     TLS_LAST_ERROR.with(|cell| {
         cell.borrow()
             .iter()
@@ -77,6 +90,9 @@ fn tls_get_last_error_code(client_id: u64) -> Option<ErrorCode> {
 }
 
 fn tls_get_last_error_msg(client_id: u64) -> Option<String> {
+    if TLS_LAST_ERROR_NON_OK.with(|c| c.get()) == 0 {
+        return None;
+    }
     TLS_LAST_ERROR.with(|cell| {
         cell.borrow()
             .iter()
@@ -86,8 +102,15 @@ fn tls_get_last_error_msg(client_id: u64) -> Option<String> {
 }
 
 fn tls_remove_last_error(client_id: u64) {
+    if TLS_LAST_ERROR_NON_OK.with(|c| c.get()) == 0 {
+        return;
+    }
     TLS_LAST_ERROR.with(|cell| {
-        cell.borrow_mut().retain(|(id, _, _)| *id != client_id);
+        let mut errors = cell.borrow_mut();
+        if let Some(pos) = errors.iter().position(|(id, _, _)| *id == client_id) {
+            errors.swap_remove(pos);
+            TLS_LAST_ERROR_NON_OK.with(|c| c.set(errors.len()));
+        }
     });
 }
 
@@ -399,7 +422,7 @@ fn client_fields(
 }
 
 fn set_ok(client_id: u64) {
-    tls_set_last_error(client_id, ErrorCode::Ok, "");
+    tls_remove_last_error(client_id);
 }
 
 fn set_fail(client_id: u64, code: ErrorCode, msg: &str) -> bool {
@@ -655,7 +678,7 @@ impl ClientRepr {
                 "set_status_cb: status callback is already set",
             );
         }
-        tls_set_last_error(self.client_id, ErrorCode::Ok, "");
+        set_ok(self.client_id);
         true
     }
 

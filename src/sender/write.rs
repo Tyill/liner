@@ -1035,30 +1035,82 @@ struct WriteBatchGuard<'a> {
 
 impl Drop for WriteBatchGuard<'_> {
     fn drop(&mut self) {
-        let mut recovered = std::mem::take(&mut self.to_requeue);
-        recovered.extend(self.buff.drain(..));
-        for (_, mess) in self.write_buf.frames.drain(..) {
-            if let Some(m) = mess {
-                recovered.push(m);
-            }
-        }
-        if let Some(m) = self.current.take() {
-            recovered.push(m);
-        }
-        recovered.extend(self.batch.drain(..));
-        if recovered.is_empty() {
+        if self.to_requeue.is_empty()
+            && self.buff.is_empty()
+            && self.write_buf.frames.is_empty()
+            && self.current.is_none()
+            && self.batch.is_empty()
+        {
             return;
         }
         let mut ml = self.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = ml.get_mut(self.ix) {
             // Ahead of what the queue got meanwhile: these were taken earlier, their numbers
             // are lower, and a step sends a slot in ascending order only.
-            slot_prepend(slot, recovered);
+            if self.to_requeue.is_empty()
+                && self.buff.is_empty()
+                && self.write_buf.frames.is_empty()
+                && self.current.is_none()
+            {
+                // Normal `WouldBlock` with an unsent tail in `batch`: no temporary `Vec`.
+                if slot.is_empty() {
+                    std::mem::swap(slot, self.batch);
+                } else if self.batch.len() > slot.len() {
+                    self.batch.extend(slot.drain(..));
+                    std::mem::swap(slot, self.batch);
+                } else {
+                    for m in self.batch.drain(..).rev() {
+                        slot.push_front(m);
+                    }
+                }
+            } else {
+                // General unwind / disconnect path: prepend directly in reverse FIFO order.
+                for m in self.batch.drain(..).rev() {
+                    slot.push_front(m);
+                }
+                if let Some(m) = self.current.take() {
+                    slot.push_front(m);
+                }
+                for (_, mess) in self.write_buf.frames.drain(..).rev() {
+                    if let Some(m) = mess {
+                        slot.push_front(m);
+                    }
+                }
+                for m in self.buff.drain(..).rev() {
+                    slot.push_front(m);
+                }
+                for m in self.to_requeue.drain(..).rev() {
+                    slot.push_front(m);
+                }
+            }
             slot_count_set_queued(self.count, slot.len());
         } else {
             drop(ml);
             print_error!(&format!("write_stream: messages index out of bounds {}", self.ix));
-            Message::free_all(&mut recovered, self.mempool);
+            if let Ok(mut mp) = self.mempool.lock() {
+                for m in self.to_requeue.iter() {
+                    m.free_locked(&mut mp);
+                }
+                for m in self.buff.iter() {
+                    m.free_locked(&mut mp);
+                }
+                for (_, mess) in self.write_buf.frames.iter() {
+                    if let Some(m) = mess {
+                        m.free_locked(&mut mp);
+                    }
+                }
+                if let Some(m) = self.current.as_ref() {
+                    m.free_locked(&mut mp);
+                }
+                for m in self.batch.iter() {
+                    m.free_locked(&mut mp);
+                }
+            }
+            self.to_requeue.clear();
+            self.buff.clear();
+            self.write_buf.frames.clear();
+            self.current = None;
+            self.batch.clear();
         }
     }
 }
@@ -1938,5 +1990,38 @@ pub(super) fn append_streams(poll: &mut mio::Poll, streams: &mut WriteStreamList
     let retry_at = drive_connects(&mut io, streams, ctx, wait);
     sync_write_interest(&mut io, streams);
     retry_at
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn test_drop_write_batch_guard(
+    ix: usize,
+    messages: &Mutex<MessList>,
+    count: &SlotCount,
+    mempool: &Mutex<Mempool>,
+    to_requeue: Vec<Message>,
+    buff: &mut VecDeque<Message>,
+    batch: &mut VecDeque<Message>,
+    frames: VecDeque<(usize, Option<Message>)>,
+    current: Option<Message>,
+) {
+    let write_buf = WriteBuffer {
+        buf: Vec::new(),
+        sent: 0,
+        frames,
+        messages: 0,
+    };
+    let guard = WriteBatchGuard {
+        ix,
+        messages,
+        count,
+        mempool,
+        to_requeue,
+        buff,
+        batch,
+        write_buf,
+        current,
+    };
+    drop(guard);
 }
 
