@@ -12,10 +12,18 @@ pub(super) unsafe fn new_client_inner(
         print_error!("null pointer argument");
         return std::ptr::null_mut();
     }
-    let Ok(unique_name) = CStr::from_ptr(unique_name).to_str() else { return std::ptr::null_mut(); };
-    let Ok(topic) = CStr::from_ptr(topic).to_str() else { return std::ptr::null_mut(); };
-    let Ok(localhost) = CStr::from_ptr(localhost).to_str() else { return std::ptr::null_mut(); };
-    let Ok(store_path) = CStr::from_ptr(store_path).to_str() else { return std::ptr::null_mut(); };
+    let Ok(unique_name) = CStr::from_ptr(unique_name).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(topic) = CStr::from_ptr(topic).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(localhost) = CStr::from_ptr(localhost).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Ok(store_path) = CStr::from_ptr(store_path).to_str() else {
+        return std::ptr::null_mut();
+    };
 
     if unique_name.is_empty() {
         print_error!("unique_name empty");
@@ -112,14 +120,23 @@ pub unsafe extern "C" fn lnr_new_client_postgres(
     postgres_url: *const i8,
 ) -> *mut Client {
     ffi_catch("lnr_new_client_postgres", std::ptr::null_mut(), || {
-        if unique_name.is_null() || topic.is_null() || localhost.is_null() || postgres_url.is_null() {
+        if unique_name.is_null() || topic.is_null() || localhost.is_null() || postgres_url.is_null()
+        {
             print_error!("null pointer argument");
             return std::ptr::null_mut();
         }
-        let Ok(unique_name) = CStr::from_ptr(unique_name).to_str() else { return std::ptr::null_mut(); };
-        let Ok(topic) = CStr::from_ptr(topic).to_str() else { return std::ptr::null_mut(); };
-        let Ok(localhost) = CStr::from_ptr(localhost).to_str() else { return std::ptr::null_mut(); };
-        let Ok(postgres_url) = CStr::from_ptr(postgres_url).to_str() else { return std::ptr::null_mut(); };
+        let Ok(unique_name) = CStr::from_ptr(unique_name).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(topic) = CStr::from_ptr(topic).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(localhost) = CStr::from_ptr(localhost).to_str() else {
+            return std::ptr::null_mut();
+        };
+        let Ok(postgres_url) = CStr::from_ptr(postgres_url).to_str() else {
+            return std::ptr::null_mut();
+        };
 
         if unique_name.is_empty() {
             print_error!("unique_name empty");
@@ -494,7 +511,9 @@ pub unsafe extern "C" fn lnr_list_peer_addrs(
         if let Some(cb) = cb {
             for addr in rows {
                 let Ok(a) = CString::new(addr) else { continue };
-                let Ok(n) = CString::new(client.unique_name()) else { continue };
+                let Ok(n) = CString::new(client.unique_name()) else {
+                    continue;
+                };
                 let _in_user_cb = crate::status::enter_user_callback();
                 cb(a.as_ptr(), n.as_ptr(), udata);
             }
@@ -588,15 +607,19 @@ pub unsafe extern "C" fn lnr_published_addr(client: *mut Client) -> *const i8 {
     })
 }
 
-/// Launching a client to send messages and listen for incoming messages. 
-/// 
+/// Launching a client to send messages and listen for incoming messages.
+///
 /// Possible errors when launching a client:
 /// - no connection to redis
 /// - the address for the client is busy
-/// 
+///
 /// # Safety
 #[no_mangle]
-pub unsafe extern "C" fn lnr_run(client: *mut Client, receive_cb: Option<UCbackIntern>, udata: *mut libc::c_void)->bool{
+pub unsafe extern "C" fn lnr_run(
+    client: *mut Client,
+    receive_cb: Option<UCbackIntern>,
+    udata: *mut libc::c_void,
+) -> bool {
     ffi_catch_client("lnr_run", client, false, || {
         let Some(client) = get_live_client(client) else {
             return false;
@@ -611,18 +634,21 @@ pub unsafe extern "C" fn lnr_run(client: *mut Client, receive_cb: Option<UCbackI
 }
 
 /// Send message to other client.
-/// Call only when the client is already running. 
-/// 
+/// Call only when the client is already running.
+///
 /// Possible errors:
 /// - no connection to redis
 /// - no other client with this topic
-/// 
+///
 /// # Safety
 #[no_mangle]
-pub unsafe extern "C" fn lnr_send_to(client: *mut Client,
-                          topic: *const i8,
-                          data: *const u8, data_size: usize,
-                          at_least_once_delivery: bool)->bool{
+pub unsafe extern "C" fn lnr_send_to(
+    client: *mut Client,
+    topic: *const i8,
+    data: *const u8,
+    data_size: usize,
+    at_least_once_delivery: bool,
+) -> bool {
     ffi_catch_client("lnr_send_to", client, false, || {
         let Some(client) = get_live_client(client) else {
             return false;
@@ -646,19 +672,22 @@ pub unsafe extern "C" fn lnr_send_to(client: *mut Client,
     })
 }
 
-/// Send message to other clients. 
+/// Send message to other clients.
 /// Call only when the client is already running.
-/// 
+///
 /// Possible errors:
 /// - no connection to redis
 /// - no other client with this topic
-/// 
+///
 /// # Safety
 #[no_mangle]
-pub unsafe extern "C" fn lnr_send_all(client: *mut Client,
-                          topic: *const i8,
-                          data: *const u8, data_size: usize,
-                          at_least_once_delivery: bool)->bool{
+pub unsafe extern "C" fn lnr_send_all(
+    client: *mut Client,
+    topic: *const i8,
+    data: *const u8,
+    data_size: usize,
+    at_least_once_delivery: bool,
+) -> bool {
     ffi_catch_client("lnr_send_all", client, false, || {
         let Some(client) = get_live_client(client) else {
             return false;
@@ -681,15 +710,14 @@ pub unsafe extern "C" fn lnr_send_all(client: *mut Client,
 }
 
 /// Subscribe to the topic and receive messages from other clients.
-/// 
+///
 /// Possible errors:
 /// - no connection to redis
 /// - no other client with this topic
-/// 
+///
 /// # Safety
 #[no_mangle]
-pub unsafe extern "C" fn lnr_subscribe(client: *mut Client,
-                          topic: *const i8)->bool{
+pub unsafe extern "C" fn lnr_subscribe(client: *mut Client, topic: *const i8) -> bool {
     ffi_catch_client("lnr_subscribe", client, false, || {
         let Some(client) = get_live_client(client) else {
             return false;
@@ -707,15 +735,14 @@ pub unsafe extern "C" fn lnr_subscribe(client: *mut Client,
 }
 
 /// Unsubscribe from the topic and do not receive messages from other clients.
-/// 
+///
 /// Possible errors:
 /// - no connection to redis
 /// - no other client with this topic
-/// 
+///
 /// # Safety
 #[no_mangle]
-pub unsafe extern "C" fn lnr_unsubscribe(client: *mut Client,
-                          topic: *const i8)->bool{
+pub unsafe extern "C" fn lnr_unsubscribe(client: *mut Client, topic: *const i8) -> bool {
     ffi_catch_client("lnr_unsubscribe", client, false, || {
         let Some(client) = get_live_client(client) else {
             return false;
@@ -733,15 +760,14 @@ pub unsafe extern "C" fn lnr_unsubscribe(client: *mut Client,
 }
 
 /// Refresh address of topic (actual for new clients)
-/// 
+///
 /// Possible errors:
 /// - no connection to redis
 /// - no other client with this topic
-/// 
+///
 /// # Safety
 #[no_mangle]
-pub unsafe extern "C" fn lnr_refresh_address_topic(client: *mut Client,
-                                                   topic: *const i8)->bool{
+pub unsafe extern "C" fn lnr_refresh_address_topic(client: *mut Client, topic: *const i8) -> bool {
     ffi_catch_client("lnr_refresh_address_topic", client, false, || {
         let Some(client) = get_live_client(client) else {
             return false;
@@ -759,13 +785,13 @@ pub unsafe extern "C" fn lnr_refresh_address_topic(client: *mut Client,
 }
 /// Clearing messages that were not previously sent for some reason.
 /// Call only when the client is not running yet.
-/// 
+///
 /// Possible errors:
 /// - no connection to redis
-/// 
+///
 /// # Safety
 #[no_mangle]
-pub unsafe extern "C" fn lnr_clear_stored_messages(client: *mut Client)->bool{
+pub unsafe extern "C" fn lnr_clear_stored_messages(client: *mut Client) -> bool {
     ffi_catch_client("lnr_clear_stored_messages", client, false, || {
         let Some(client) = get_live_client(client) else {
             return false;
@@ -776,13 +802,13 @@ pub unsafe extern "C" fn lnr_clear_stored_messages(client: *mut Client)->bool{
 
 /// Cleaning client addresses.
 /// Call only when the client is not running yet.
-/// 
+///
 /// Possible errors:
 /// - no connection to redis
-/// 
+///
 /// # Safety
 #[no_mangle]
-pub unsafe extern "C" fn lnr_clear_addresses_of_topic(client: *mut Client)->bool{
+pub unsafe extern "C" fn lnr_clear_addresses_of_topic(client: *mut Client) -> bool {
     ffi_catch_client("lnr_clear_addresses_of_topic", client, false, || {
         let Some(client) = get_live_client(client) else {
             return false;
@@ -796,7 +822,7 @@ pub unsafe extern "C" fn lnr_clear_addresses_of_topic(client: *mut Client)->bool
 /// # Safety
 /// `client` must be a valid pointer returned from `lnr_new_client_*`, or null.
 #[no_mangle]
-pub unsafe extern "C" fn lnr_delete_client(client: *mut Client)->bool{
+pub unsafe extern "C" fn lnr_delete_client(client: *mut Client) -> bool {
     ffi_catch("lnr_delete_client", false, || {
         if client.is_null() {
             print_error!("client was not created");
@@ -804,9 +830,8 @@ pub unsafe extern "C" fn lnr_delete_client(client: *mut Client)->bool{
         }
         if crate::status::in_user_callback() {
             match get_live_client(client) {
-                Some(client) => client.set_ffi_invalid_arg(
-                    "lnr_delete_client is not allowed inside a user callback",
-                ),
+                Some(client) => client
+                    .set_ffi_invalid_arg("lnr_delete_client is not allowed inside a user callback"),
                 None => print_error!("client already deleted or unknown"),
             }
             return false;

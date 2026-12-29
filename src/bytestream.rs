@@ -1,12 +1,12 @@
 use crate::hello;
+use crate::mempool::Mempool;
 use crate::message::{FrameHeader, FRAME_PREFIX_LEN};
 use crate::{print_error, settings};
-use crate::mempool::Mempool;
 
 use std::io::{Read, Write};
-use std::time::{Duration, Instant};
 use std::sync::Mutex;
 use std::thread;
+use std::time::{Duration, Instant};
 
 fn would_block_timeout() -> Duration {
     Duration::from_millis(settings::BYTESTREAM_WOULD_BLOCK_TIMEOUT_MS)
@@ -52,7 +52,9 @@ pub enum FeedOutcome {
     /// Wire frame length exceeded `max_message_size`; its body was drained without
     /// allocation and `number_mess` was read from the start of the body so the listener
     /// can drop/advance cursor and report via `status_cb` without closing the stream.
-    TooLarge { number_mess: u64 },
+    TooLarge {
+        number_mess: u64,
+    },
     Shutdown,
 }
 
@@ -77,14 +79,19 @@ impl FeedRefused {
                 len,
                 settings::max_message_size()
             ),
-            Self::Length(0) => format!("invalid bytestream length: 0 (max {})", settings::max_message_size()),
+            Self::Length(0) => format!(
+                "invalid bytestream length: 0 (max {})",
+                settings::max_message_size()
+            ),
             Self::Length(len) => format!(
                 "invalid bytestream length: {} (min {})",
-                len,
-                FRAME_PREFIX_LEN
+                len, FRAME_PREFIX_LEN
             ),
             Self::PayloadOverrunsAlloc { need, have } => {
-                format!("message payload overruns alloc: need {}, have {}", need, have)
+                format!(
+                    "message payload overruns alloc: need {}, have {}",
+                    need, have
+                )
             }
             Self::NotAPing => format!(
                 "message too short: {} (min {})",
@@ -210,7 +217,11 @@ impl FrameReadState {
     /// Bytes that are not a frame come back in the third element: the caller logs them once
     /// the pool is let go, the log callback does not run under the pool's lock. The outcome is
     /// the same as `feed` would give, in the same call.
-    pub(crate) fn feed_locked(&mut self, data: &[u8], mp: &mut Mempool) -> (usize, FeedOutcome, Option<FeedRefused>) {
+    pub(crate) fn feed_locked(
+        &mut self,
+        data: &[u8],
+        mp: &mut Mempool,
+    ) -> (usize, FeedOutcome, Option<FeedRefused>) {
         if data.is_empty() {
             return (0, FeedOutcome::NeedMore, None);
         }
@@ -249,7 +260,11 @@ impl FrameReadState {
                     return (consumed + used, outcome, Some(FeedRefused::Length(msg_len)));
                 }
                 *self = Self::new();
-                return (consumed, FeedOutcome::Shutdown, Some(FeedRefused::Length(msg_len)));
+                return (
+                    consumed,
+                    FeedOutcome::Shutdown,
+                    Some(FeedRefused::Length(msg_len)),
+                );
             }
             if msg_len == hello::PING_BODY_LEN {
                 self.in_ping = true;
@@ -259,7 +274,11 @@ impl FrameReadState {
             }
             if msg_len == 0 || msg_len < FRAME_PREFIX_LEN {
                 *self = Self::new();
-                return (consumed, FeedOutcome::Shutdown, Some(FeedRefused::Length(msg_len)));
+                return (
+                    consumed,
+                    FeedOutcome::Shutdown,
+                    Some(FeedRefused::Length(msg_len)),
+                );
             }
             self.msize = msg_len;
             debug_assert_eq!(self.prefix_got, 0);
@@ -292,7 +311,11 @@ impl FrameReadState {
                     self.hdr_got = 0;
                     return (
                         consumed + mem_len,
-                        FeedOutcome::Frame { mem_pos, mem_len, header },
+                        FeedOutcome::Frame {
+                            mem_pos,
+                            mem_len,
+                            header,
+                        },
                         None,
                     );
                 }
@@ -337,7 +360,15 @@ impl FrameReadState {
                 self.msize = 0;
                 self.hdr_got = 0;
                 self.prefix_got = 0;
-                return (consumed, FeedOutcome::Frame { mem_pos, mem_len, header }, None);
+                return (
+                    consumed,
+                    FeedOutcome::Frame {
+                        mem_pos,
+                        mem_len,
+                        header,
+                    },
+                    None,
+                );
             }
             self.mem_pos = mem_pos;
             self.header = Some(header);
@@ -364,7 +395,15 @@ impl FrameReadState {
             self.msize = 0;
             self.hdr_got = 0;
             self.prefix_got = 0;
-            return (consumed, FeedOutcome::Frame { mem_pos, mem_len, header }, None);
+            return (
+                consumed,
+                FeedOutcome::Frame {
+                    mem_pos,
+                    mem_len,
+                    header,
+                },
+                None,
+            );
         }
         (consumed, FeedOutcome::NeedMore, None)
     }
@@ -442,11 +481,17 @@ where
         match stream.read(&mut buff[..want]) {
             Ok(0) => {
                 // Stream closed mid-message: free and signal shutdown.
-                mempool.lock().unwrap_or_else(|e| e.into_inner()).free(mem_pos, mem_alloc_length);
+                mempool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .free(mem_pos, mem_alloc_length);
                 return (0, 0, true);
             }
             Ok(n) => {
-                mempool.lock().unwrap_or_else(|e| e.into_inner()).write_data(mem_pos + mem_fill_length, &buff[..n]);
+                mempool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write_data(mem_pos + mem_fill_length, &buff[..n]);
                 mem_fill_length += n;
                 payload_wait_start = None;
             }
@@ -459,14 +504,20 @@ where
                     let started = payload_wait_start.get_or_insert_with(Instant::now);
                     if started.elapsed() > would_block_timeout() {
                         print_error!("bytestream payload WouldBlock timeout");
-                        mempool.lock().unwrap_or_else(|e| e.into_inner()).free(mem_pos, mem_alloc_length);
+                        mempool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .free(mem_pos, mem_alloc_length);
                         return (0, 0, true);
                     }
                     thread::yield_now();
                     continue;
                 }
                 print_error!(&format!("{}", k));
-                mempool.lock().unwrap_or_else(|e| e.into_inner()).free(mem_pos, mem_alloc_length);
+                mempool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .free(mem_pos, mem_alloc_length);
                 return (0, 0, true);
             }
         }
@@ -475,42 +526,48 @@ where
     (mem_pos, mem_alloc_length, false)
 }
 
-pub fn write_stream<T>(stream: &mut T, mem_alloc_pos: usize, mem_alloc_length: usize, mempool: &Mutex<Mempool>)->bool
+pub fn write_stream<T>(
+    stream: &mut T,
+    mem_alloc_pos: usize,
+    mem_alloc_length: usize,
+    mempool: &Mutex<Mempool>,
+) -> bool
 where
     T: Write,
-{    
+{
     const BUFF_LEN: usize = settings::BYTESTREAM_WRITE_BUFFER_SIZE;
     let mut buff = [0; BUFF_LEN];
-    buff[..std::mem::size_of::<u32>()].copy_from_slice((mem_alloc_length as u32).to_be_bytes().as_ref());
+    buff[..std::mem::size_of::<u32>()]
+        .copy_from_slice((mem_alloc_length as u32).to_be_bytes().as_ref());
     let mut wsz: usize = 0;
     let mut offs: usize = std::mem::size_of::<u32>();
     let mut is_continue = false;
     let mess_size = mem_alloc_length;
-    while wsz < mess_size{
+    while wsz < mess_size {
         let endlen = std::cmp::min(mess_size - wsz + offs, BUFF_LEN);
-        if !is_continue{
+        if !is_continue {
             let Ok(mp) = mempool.lock() else {
                 print_error!("write_stream: mempool lock poisoned");
                 return false;
             };
             mp.read_data(mem_alloc_pos + wsz, &mut buff[offs..endlen]);
         }
-        match stream.write_all(&buff[..endlen]){
+        match stream.write_all(&buff[..endlen]) {
             Ok(_) => {
                 wsz += endlen - offs;
                 offs = 0;
                 is_continue = false;
-            },
+            }
             Err(err) => {
                 let e = err.kind();
-                if e == std::io::ErrorKind::WouldBlock || e == std::io::ErrorKind::Interrupted{
+                if e == std::io::ErrorKind::WouldBlock || e == std::io::ErrorKind::Interrupted {
                     is_continue = true;
                     continue;
-                }else{
+                } else {
                     print_error!(&format!("{}", e));
-                    break;                  
+                    break;
                 }
-            },            
+            }
         }
     }
     wsz == mess_size
@@ -520,8 +577,8 @@ where
 mod tests {
     use super::*;
     use crate::message::HEADER_LEN;
-    use std::sync::Arc;
     use std::io::{Cursor, Error, ErrorKind};
+    use std::sync::Arc;
 
     fn mp() -> Arc<Mutex<Mempool>> {
         Arc::new(Mutex::new(Mempool::new()))
@@ -549,7 +606,12 @@ mod tests {
 
     impl WouldBlockReader {
         fn new(data: Vec<u8>, plan: Vec<Result<usize, ErrorKind>>) -> Self {
-            Self { data, pos: 0, plan, step: 0 }
+            Self {
+                data,
+                pos: 0,
+                plan,
+                step: 0,
+            }
         }
     }
 
@@ -562,7 +624,9 @@ mod tests {
                     Err(k) => return Err(Error::from(k)),
                     Ok(0) => return Ok(0),
                     Ok(max_n) => {
-                        let n = max_n.min(out.len()).min(self.data.len().saturating_sub(self.pos));
+                        let n = max_n
+                            .min(out.len())
+                            .min(self.data.len().saturating_sub(self.pos));
                         if n == 0 {
                             return Ok(0);
                         }
@@ -591,7 +655,11 @@ mod tests {
 
     impl WouldBlockWriter {
         fn new(plan: Vec<Result<(), ErrorKind>>) -> Self {
-            Self { sink: Vec::new(), plan, step: 0 }
+            Self {
+                sink: Vec::new(),
+                plan,
+                step: 0,
+            }
         }
         fn into_inner(self) -> Vec<u8> {
             self.sink
@@ -694,10 +762,7 @@ mod tests {
         msg.extend_from_slice(&payload);
 
         // WouldBlock before any bytes are available: should be retryable with no allocation.
-        let mut r = WouldBlockReader::new(
-            msg.clone(),
-            vec![Err(ErrorKind::WouldBlock)],
-        );
+        let mut r = WouldBlockReader::new(msg.clone(), vec![Err(ErrorKind::WouldBlock)]);
         let (p1, l1, s1) = read_stream(&mut r, &mp);
         assert_eq!((p1, l1, s1), (0, 0, false));
 
@@ -797,10 +862,7 @@ mod tests {
         let data: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
         let (pos, len) = alloc_and_write(&mp, &data);
 
-        let mut w = WouldBlockWriter::new(vec![
-            Err(ErrorKind::Interrupted),
-            Ok(()),
-        ]);
+        let mut w = WouldBlockWriter::new(vec![Err(ErrorKind::Interrupted), Ok(())]);
         assert!(write_stream(&mut w, pos, len, &mp));
 
         let out = w.into_inner();
@@ -872,7 +934,9 @@ mod tests {
         let (n, o) = st.feed(&msg[8..], &mp);
         assert_eq!(n, msg.len() - 8);
         match o {
-            FeedOutcome::Frame { mem_pos, mem_len, .. } => {
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
                 assert_eq!(mem_len, msg.len() - 4);
                 assert_eq!(read_from_mp(&mp, mem_pos, mem_len), msg[4..]);
             }
@@ -892,7 +956,9 @@ mod tests {
 
         let (n1, o1) = st.feed(&msg, &mp);
         match o1 {
-            FeedOutcome::Frame { mem_pos, mem_len, .. } => {
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
                 assert_eq!(mem_len, HEADER_LEN + 4 + a.len());
                 assert_eq!(read_from_mp(&mp, mem_pos, mem_len), msg[4..4 + mem_len]);
             }
@@ -900,9 +966,14 @@ mod tests {
         }
         let (n2, o2) = st.feed(&msg[n1..], &mp);
         match o2 {
-            FeedOutcome::Frame { mem_pos, mem_len, .. } => {
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
                 assert_eq!(mem_len, HEADER_LEN + 4 + b.len());
-                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), msg[msg.len() - mem_len..]);
+                assert_eq!(
+                    read_from_mp(&mp, mem_pos, mem_len),
+                    msg[msg.len() - mem_len..]
+                );
             }
             other => panic!("{:?}", other),
         }
@@ -987,7 +1058,15 @@ mod tests {
         // The frame in two parts: the header comes with the second, like the last bytes.
         let (n, outcome) = st.feed(&wire[..5], &mp);
         assert_eq!((n, outcome), (5, FeedOutcome::NeedMore));
-        let (n, FeedOutcome::Frame { mem_pos, mem_len, header }) = st.feed(&wire[5..], &mp) else {
+        let (
+            n,
+            FeedOutcome::Frame {
+                mem_pos,
+                mem_len,
+                header,
+            },
+        ) = st.feed(&wire[5..], &mp)
+        else {
             panic!("expected a frame");
         };
         assert_eq!(n, wire.len() - 5);
@@ -1018,7 +1097,10 @@ mod tests {
         assert!(!st.has_in_progress_alloc());
         assert_eq!(fresh_mp.lock().unwrap().debug_free_len(), 0);
         assert_eq!(fresh_mp.lock().unwrap().debug_free_count(), 0);
-        assert_eq!(mess.get_data(&mp, &mut Vec::new(), &mut Vec::new()), Some(payload.len()));
+        assert_eq!(
+            mess.get_data(&mp, &mut Vec::new(), &mut Vec::new()),
+            Some(payload.len())
+        );
         mess.free(&mp);
     }
 
@@ -1063,7 +1145,9 @@ mod tests {
         let (n_next, o_next) = st.feed(&combined[n..], &mp);
         assert_eq!(n_next, next_frame.len());
         match o_next {
-            FeedOutcome::Frame { mem_pos, mem_len, .. } => {
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
                 assert_eq!(read_from_mp(&mp, mem_pos, mem_len), next_frame[4..]);
             }
             other => panic!("expected next frame after skip, got {:?}", other),
@@ -1095,7 +1179,9 @@ mod tests {
         let (n6, o6) = st.feed(&combined[52 + n5..], &mp);
         assert_eq!(n6, next_frame.len());
         match o6 {
-            FeedOutcome::Frame { mem_pos, mem_len, .. } => {
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
                 assert_eq!(read_from_mp(&mp, mem_pos, mem_len), next_frame[4..]);
             }
             other => panic!("expected next frame after split skip, got {:?}", other),
@@ -1141,7 +1227,11 @@ mod tests {
         let (n, o) = st.feed(&msg[14..], &mp);
         assert_eq!(n, FRAME_PREFIX_LEN - 10);
         match o {
-            FeedOutcome::Frame { mem_pos, mem_len, header } => {
+            FeedOutcome::Frame {
+                mem_pos,
+                mem_len,
+                header,
+            } => {
                 assert_eq!(mem_len, FRAME_PREFIX_LEN);
                 assert_eq!(header.payload_len, 0);
                 assert_eq!(read_from_mp(&mp, mem_pos, mem_len), msg[4..]);

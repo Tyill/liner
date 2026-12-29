@@ -21,10 +21,10 @@ use std::sync::{Arc, Mutex};
 use redis::Redis;
 #[cfg(feature = "sqlite")]
 use sqlite::Sqlite;
-#[cfg(feature = "redis")]
-use store::{DbError, DbResult};
 #[cfg(not(feature = "redis"))]
 use store::DbResult;
+#[cfg(feature = "redis")]
+use store::{DbError, DbResult};
 
 #[cfg(feature = "postgres")]
 use postgres::Postgres;
@@ -98,10 +98,7 @@ pub(crate) struct MessageVecGuard<'a> {
 }
 
 impl<'a> MessageVecGuard<'a> {
-    pub(crate) fn with_capacity(
-        mempool: &'a Mutex<crate::mempool::Mempool>,
-        cap: usize,
-    ) -> Self {
+    pub(crate) fn with_capacity(mempool: &'a Mutex<crate::mempool::Mempool>, cap: usize) -> Self {
         Self {
             mempool,
             msgs: Vec::with_capacity(cap),

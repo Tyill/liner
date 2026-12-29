@@ -1,25 +1,25 @@
 use crate::bytestream::{FeedOutcome, FrameReadState};
+use crate::common;
 use crate::hello::{self, Hello, HelloAck, HelloResult};
-use crate::message::{AT_LEAST_ONCE_DELIVERY, FrameDropReason};
+use crate::mempool::Mempool;
 #[cfg(test)]
 use crate::message::Message;
-use crate::mempool::Mempool;
-use crate::store::Store;
+use crate::message::{FrameDropReason, AT_LEAST_ONCE_DELIVERY};
 use crate::settings::{self, INTERNAL_CHANNEL_TOPIC};
-use crate::common;
-use crate::{UCbackIntern, UData};
-use crate::{print_error, print_debug};
 use crate::status::{StatusEmitter, StatusMsg, LNR_LISTENER_STORE_ERROR};
+use crate::store::Store;
+use crate::{print_debug, print_error};
+use crate::{UCbackIntern, UData};
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::thread::JoinHandle;
-use std::thread;
-use std::time::Duration;
-use std::sync::{ Arc, Mutex, Condvar};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::io;
 use std::ffi::CString;
+use std::io;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use mio::net::{TcpListener, TcpStream};
 use mio::{Events, Interest, Poll, Token, Waker};
@@ -84,7 +84,12 @@ impl QueuedMessage {
     /// [`Message::take_data_result`] for a frame of `mempool`: the payload in `out`, the frame
     /// back in the pool under the one take of it, which ends before the payload is unpacked or
     /// a refusal is reported.
-    fn take_data_result(&self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+    fn take_data_result(
+        &self,
+        mempool: &Mutex<Mempool>,
+        out: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<usize, FrameDropReason> {
         let (pos, len) = (self.mem_pos, self.mem_len);
         let place = crate::message::FramePlace {
             mem_alloc_pos: pos,
@@ -92,12 +97,23 @@ impl QueuedMessage {
             flags: self.flags,
             payload_len: self.payload_len,
         };
-        crate::message::Message::decode_in_pool(mempool, place, Some(&mut |mp| mp.free(pos, len)), out, scratch)
+        crate::message::Message::decode_in_pool(
+            mempool,
+            place,
+            Some(&mut |mp| mp.free(pos, len)),
+            out,
+            scratch,
+        )
     }
 
     /// The payload of the frame, which stays queued: [`Message::get_data_result`] for it (tests).
     #[cfg(test)]
-    fn get_data(&self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+    fn get_data(
+        &self,
+        mempool: &Mutex<Mempool>,
+        out: &mut Vec<u8>,
+        scratch: &mut Vec<u8>,
+    ) -> Result<usize, FrameDropReason> {
         let place = crate::message::FramePlace {
             mem_alloc_pos: self.mem_pos,
             mem_alloc_length: self.mem_len,
@@ -109,11 +125,31 @@ impl QueuedMessage {
 
     /// A frame as a sender makes one: what the tests of the receive path queue.
     #[cfg(test)]
-    fn new(mempool: &Mutex<Mempool>, listener_topic_key: i32, number_mess: u64, data: &[u8], at_least_once: bool) -> Option<Self> {
-        let message = Message::new(mempool, 0, listener_topic_key, number_mess, data, at_least_once)?;
+    fn new(
+        mempool: &Mutex<Mempool>,
+        listener_topic_key: i32,
+        number_mess: u64,
+        data: &[u8],
+        at_least_once: bool,
+    ) -> Option<Self> {
+        let message = Message::new(
+            mempool,
+            0,
+            listener_topic_key,
+            number_mess,
+            data,
+            at_least_once,
+        )?;
         let (flags, mem_pos, mem_len, payload_len) = message.frame_place();
         std::mem::forget(message);
-        Some(Self { number_mess, listener_topic_key, flags, payload_len, mem_pos, mem_len })
+        Some(Self {
+            number_mess,
+            listener_topic_key,
+            flags,
+            payload_len,
+            mem_pos,
+            mem_len,
+        })
     }
 }
 
@@ -225,7 +261,10 @@ impl PeerSlots {
         (list.clone(), self.gen.load(Ordering::Acquire))
     }
 
-    fn snapshot_if_stale<'a>(&self, cache: &'a mut (Vec<Arc<PeerSlot>>, u64)) -> &'a [Arc<PeerSlot>] {
+    fn snapshot_if_stale<'a>(
+        &self,
+        cache: &'a mut (Vec<Arc<PeerSlot>>, u64),
+    ) -> &'a [Arc<PeerSlot>] {
         if self.gen.load(Ordering::Acquire) != cache.1 {
             let list = self.lock().unwrap_or_else(|e| e.into_inner());
             if list.len() > cache.0.len() {
@@ -302,8 +341,10 @@ impl TopicTable {
     /// is never marked as newer than it is. Key and topic, by key.
     fn copy(&self) -> (TopicCopy, u64) {
         let map = self.lock();
-        let mut topics: Vec<(i32, Arc<CString>)> =
-            map.iter().map(|(key, topic)| (*key, topic.clone())).collect();
+        let mut topics: Vec<(i32, Arc<CString>)> = map
+            .iter()
+            .map(|(key, topic)| (*key, topic.clone()))
+            .collect();
         topics.sort_unstable_by_key(|(key, _)| *key);
         (topics, self.gen.load(Ordering::Relaxed))
     }
@@ -351,7 +392,10 @@ impl TopicCache {
         // forgets the topics unsubscribed in the same time.
         drop(live);
         (self.topics, self.gen) = table.copy();
-        let ix = self.topics.binary_search_by_key(&key, |(key, _)| *key).ok()?;
+        let ix = self
+            .topics
+            .binary_search_by_key(&key, |(key, _)| *key)
+            .ok()?;
         Some(&self.topics[ix].1)
     }
 }
@@ -586,7 +630,7 @@ struct ReadCtx {
 /// Each `connection_key` owns one `PeerSlot` for the life of the listener.
 /// The sender connects from an ephemeral port, so a reconnect is recognised by the
 /// `connection_key` the store binds to its hello frame (see [`Conns::on_ready`]), not by `SocketAddr`.
-pub struct Listener{
+pub struct Listener {
     stream_thread: Option<JoinHandle<()>>,
     receive_thread: Option<JoinHandle<()>>,
     shared: Arc<ListenerShared>,
@@ -604,16 +648,24 @@ fn topic_cstring(topic: &str) -> Arc<CString> {
 
 impl Listener {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(mut listener: TcpListener,
-               db: Arc<Mutex<dyn Store>>, source_topic: &str, subscriptions: &HashMap<i32, String>, receive_cb: UCbackIntern, udata: UData,
-               internal_handler: Option<(InternalReceiveCb, UData)>,
-               status_emitter: StatusEmitter)->Result<Listener, String>{
+    pub fn new(
+        mut listener: TcpListener,
+        db: Arc<Mutex<dyn Store>>,
+        source_topic: &str,
+        subscriptions: &HashMap<i32, String>,
+        receive_cb: UCbackIntern,
+        udata: UData,
+        internal_handler: Option<(InternalReceiveCb, UData)>,
+        status_emitter: StatusEmitter,
+    ) -> Result<Listener, String> {
         #[cfg(test)]
         if test_force_listener_new_error_load() {
             return Err("test inject: listener new failed".to_string());
         }
         let mut poll = Poll::new().map_err(|e| format!("couldn't create poll queue: {}", e))?;
-        db.lock().unwrap_or_else(|e| e.into_inner()).set_source_topic(source_topic);
+        db.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_source_topic(source_topic);
         let db_ = db.clone();
         let status_emitter_stream = status_emitter.clone();
         let status_emitter_recv = status_emitter;
@@ -643,9 +695,11 @@ impl Listener {
             let mut lr = shared.listener_topic.lock();
             lr.insert(topic_key, topic_cstring(source_topic));
             if source_topic == INTERNAL_CHANNEL_TOPIC {
-                shared.internal_topic_key.store(topic_key, Ordering::Relaxed);
+                shared
+                    .internal_topic_key
+                    .store(topic_key, Ordering::Relaxed);
             }
-            for s in subscriptions.iter(){
+            for s in subscriptions.iter() {
                 lr.insert(*s.0, topic_cstring(s.1));
                 if s.1.as_str() == INTERNAL_CHANNEL_TOPIC {
                     shared.internal_topic_key.store(*s.0, Ordering::Relaxed);
@@ -656,12 +710,12 @@ impl Listener {
         poll.registry()
             .register(&mut listener, SERVER, Interest::READABLE)
             .map_err(|e| format!("couldn't register listener: {}", e))?;
-        let waker =
-            Waker::new(poll.registry(), WAKER).map_err(|e| format!("couldn't create Waker: {}", e))?;
+        let waker = Waker::new(poll.registry(), WAKER)
+            .map_err(|e| format!("couldn't create Waker: {}", e))?;
         let shared_stream = shared.clone();
         let is_alive = Arc::new(AtomicBool::new(true));
         let is_alive_stream = is_alive.clone();
-        let stream_thread = thread::spawn(move|| {
+        let stream_thread = thread::spawn(move || {
             let status_on_panic = status_emitter_stream.clone();
             let shared_on_panic = shared_stream.clone();
             let stream_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -674,14 +728,14 @@ impl Listener {
                 let mut slots = Slots::default();
                 let mut events = Events::with_capacity(settings::EPOLL_LISTEN_EVENTS_COUNT);
                 let mut poll_err_msg: Option<String> = None;
-                loop{ 
+                loop {
                     let poll_res = if test_take_err_listener_poll(&ctx.shared) {
                         Err(std::io::Error::other("injected poll.poll error"))
                     } else {
                         poll.poll(&mut events, conns.next_handshake_timeout())
                     };
-                    if let Err(err) = poll_res{
-                        if err.kind() != std::io::ErrorKind::Interrupted{
+                    if let Err(err) = poll_res {
+                        if err.kind() != std::io::ErrorKind::Interrupted {
                             let msg = format!("couldn't poll.poll: {}", err);
                             print_error!(&msg);
                             poll_err_msg = Some(msg);
@@ -690,7 +744,7 @@ impl Listener {
                     }
                     let mut should_exit = false;
                     for ev in &events {
-                        match ev.token() {                    
+                        match ev.token() {
                             SERVER => {
                                 if test_take_panic_listener_stream(&ctx.shared) {
                                     panic!("injected listener stream panic");
@@ -747,84 +801,118 @@ impl Listener {
 
         let shared_recv = shared.clone();
         let is_alive_recv = is_alive.clone();
-        let receive_thread = thread::spawn(move|| {
+        let receive_thread = thread::spawn(move || {
             let status_on_panic = status_emitter_recv.clone();
             let shared_on_panic = shared_recv.clone();
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                let mut prev_time: [u64; 1] = [common::current_time_ms(); 1];
-                let mut buff_data: Vec<u8> = vec![0; 4096];
-                let mut decomp_scratch: Vec<u8> = Vec::new();
-                // Frames of one slot, on their way from its queue to `receive_cb`.
-                let mut batch: Vec<QueuedFrame> = Vec::new();
-                // Metadata/offsets for consecutive small uncompressed frames copied under one pool lock.
-                let mut ready: Vec<ReadyFrame> = Vec::new();
-                // Copy of the topic table, taken again after a subscribe or an unsubscribe.
-                let mut topic_cache = TopicCache::new(&shared_recv.listener_topic);
-                // Copy of the peer slot list, taken again only when `PeerSlots::gen` changes.
-                let mut peer_cache = shared_recv.peers.snapshot_with_gen();
-                while !shared_recv.is_close.load(Ordering::Acquire){
-                    let wake = &shared_recv.receive_thread_cvar;
-                    // Frames waiting: the pass starts at once, without the lock of the wake-up.
-                    let mut has_new_mess = shared_recv.peers.has_pending();
-                    let mut idle_timed_out = false;
-                    if !has_new_mess {
-                        let mut _started = wake.lock.lock().unwrap_or_else(|e| e.into_inner());
-                        wake.sleeping.store(true, Ordering::SeqCst);
-                        // A flush ends with its queue and `peers.queued()` (`SeqCst`) before
-                        // checking `sleeping` (`SeqCst`): either this load sees the pending
-                        // frame or the flush sees `sleeping == true` and notifies.
-                        has_new_mess = shared_recv.peers.has_pending_seq_cst();
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    let mut prev_time: [u64; 1] = [common::current_time_ms(); 1];
+                    let mut buff_data: Vec<u8> = vec![0; 4096];
+                    let mut decomp_scratch: Vec<u8> = Vec::new();
+                    // Frames of one slot, on their way from its queue to `receive_cb`.
+                    let mut batch: Vec<QueuedFrame> = Vec::new();
+                    // Metadata/offsets for consecutive small uncompressed frames copied under one pool lock.
+                    let mut ready: Vec<ReadyFrame> = Vec::new();
+                    // Copy of the topic table, taken again after a subscribe or an unsubscribe.
+                    let mut topic_cache = TopicCache::new(&shared_recv.listener_topic);
+                    // Copy of the peer slot list, taken again only when `PeerSlots::gen` changes.
+                    let mut peer_cache = shared_recv.peers.snapshot_with_gen();
+                    while !shared_recv.is_close.load(Ordering::Acquire) {
+                        let wake = &shared_recv.receive_thread_cvar;
+                        // Frames waiting: the pass starts at once, without the lock of the wake-up.
+                        let mut has_new_mess = shared_recv.peers.has_pending();
+                        let mut idle_timed_out = false;
                         if !has_new_mess {
-                            *_started = false;
-                            let (guard, wait_res) = wake
-                                .cvar
-                                .wait_timeout(
-                                    _started,
-                                    Duration::from_millis(settings::LISTENER_THREAD_WAIT_TIMEOUT_MS),
-                                )
-                                .unwrap_or_else(|e| e.into_inner());
-                            _started = guard;
-                            has_new_mess = *_started || shared_recv.peers.has_pending();
-                            idle_timed_out = !has_new_mess && wait_res.timed_out();
+                            let mut _started = wake.lock.lock().unwrap_or_else(|e| e.into_inner());
+                            wake.sleeping.store(true, Ordering::SeqCst);
+                            // A flush ends with its queue and `peers.queued()` (`SeqCst`) before
+                            // checking `sleeping` (`SeqCst`): either this load sees the pending
+                            // frame or the flush sees `sleeping == true` and notifies.
+                            has_new_mess = shared_recv.peers.has_pending_seq_cst();
+                            if !has_new_mess {
+                                *_started = false;
+                                let (guard, wait_res) = wake
+                                    .cvar
+                                    .wait_timeout(
+                                        _started,
+                                        Duration::from_millis(
+                                            settings::LISTENER_THREAD_WAIT_TIMEOUT_MS,
+                                        ),
+                                    )
+                                    .unwrap_or_else(|e| e.into_inner());
+                                _started = guard;
+                                has_new_mess = *_started || shared_recv.peers.has_pending();
+                                idle_timed_out = !has_new_mess && wait_res.timed_out();
+                            }
+                            wake.sleeping.store(false, Ordering::SeqCst);
                         }
-                        wake.sleeping.store(false, Ordering::SeqCst);
-                    }
-                    if has_new_mess && !shared_recv.is_close.load(Ordering::Acquire){
-                        if test_take_panic_listener_recv(&shared_recv) {
-                            panic!("injected listener recv panic");
+                        if has_new_mess && !shared_recv.is_close.load(Ordering::Acquire) {
+                            if test_take_panic_listener_recv(&shared_recv) {
+                                panic!("injected listener recv panic");
+                            }
+                            if topic_cache.is_stale(&shared_recv.listener_topic) {
+                                topic_cache = TopicCache::new(&shared_recv.listener_topic);
+                            }
+                            do_receive_cb_batched(
+                                &shared_recv.peers,
+                                &mut peer_cache,
+                                &shared_recv.listener_topic,
+                                &mut topic_cache,
+                                &shared_recv.internal_topic_key,
+                                &shared_recv.is_close,
+                                Some(&db_),
+                                Some(&status_emitter_recv),
+                                receive_cb,
+                                &mut buff_data,
+                                &mut decomp_scratch,
+                                &udata,
+                                internal_handler.as_ref().map(|(cb, u)| (*cb, u.0)),
+                                &mut batch,
+                                &mut ready,
+                            );
+                        } else if idle_timed_out && !shared_recv.is_close.load(Ordering::Acquire) {
+                            // Release only after a full idle wait timeout: on a steady stream of
+                            // messages > 1 MiB, shrinking after every caught-up pass would reallocate
+                            // and fault pages on every frame (and force decompress_into to double from
+                            // 1 MiB each time). Symmetric with WriteBuffer::shrink / shrink_idle.
+                            release_large_buffers(
+                                &mut [&mut buff_data, &mut decomp_scratch],
+                                settings::LISTENER_DECODE_BUFFER_KEEP,
+                            );
+                            release_large_buffers(
+                                &mut [&mut batch],
+                                settings::LISTENER_RECEIVE_FLUSH_BATCH,
+                            );
+                            release_large_buffers(
+                                &mut [&mut ready],
+                                settings::LISTENER_RECEIVE_FLUSH_BATCH,
+                            );
                         }
-                        if topic_cache.is_stale(&shared_recv.listener_topic) {
-                            topic_cache = TopicCache::new(&shared_recv.listener_topic);
+                        let ctime = common::current_time_ms();
+                        if !shared_recv.is_close.load(Ordering::Acquire)
+                            && timeout_update_last_mess_number(ctime, &mut prev_time[0])
+                        {
+                            update_last_mess_number(
+                                &shared_recv.peers,
+                                &mut peer_cache,
+                                &db_,
+                                &status_emitter_recv,
+                                &shared_recv.is_close,
+                            );
                         }
-                        do_receive_cb_batched(&shared_recv.peers, &mut peer_cache, &shared_recv.listener_topic, &mut topic_cache, &shared_recv.internal_topic_key, &shared_recv.is_close, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata, internal_handler.as_ref().map(|(cb, u)| (*cb, u.0)), &mut batch, &mut ready);
-                    } else if idle_timed_out && !shared_recv.is_close.load(Ordering::Acquire) {
-                        // Release only after a full idle wait timeout: on a steady stream of
-                        // messages > 1 MiB, shrinking after every caught-up pass would reallocate
-                        // and fault pages on every frame (and force decompress_into to double from
-                        // 1 MiB each time). Symmetric with WriteBuffer::shrink / shrink_idle.
-                        release_large_buffers(
-                            &mut [&mut buff_data, &mut decomp_scratch],
-                            settings::LISTENER_DECODE_BUFFER_KEEP,
-                        );
-                        release_large_buffers(
-                            &mut [&mut batch],
-                            settings::LISTENER_RECEIVE_FLUSH_BATCH,
-                        );
-                        release_large_buffers(
-                            &mut [&mut ready],
-                            settings::LISTENER_RECEIVE_FLUSH_BATCH,
-                        );
                     }
-                    let ctime = common::current_time_ms();
-                    if !shared_recv.is_close.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
-                        update_last_mess_number(&shared_recv.peers, &mut peer_cache, &db_, &status_emitter_recv, &shared_recv.is_close);
-                    }
-                }
-                // Persist acks for batches already delivered to `receive_cb`; unread frames
-                // stay unacked and are resent on reconnect for at-least-once deliveries.
-                // `is_close` is true here, so store errors won't invoke a possibly-freed status callback.
-                update_last_mess_number(&shared_recv.peers, &mut peer_cache, &db_, &status_emitter_recv, &shared_recv.is_close);
-            })) {
+                    // Persist acks for batches already delivered to `receive_cb`; unread frames
+                    // stay unacked and are resent on reconnect for at-least-once deliveries.
+                    // `is_close` is true here, so store errors won't invoke a possibly-freed status callback.
+                    update_last_mess_number(
+                        &shared_recv.peers,
+                        &mut peer_cache,
+                        &db_,
+                        &status_emitter_recv,
+                        &shared_recv.is_close,
+                    );
+                }))
+            {
                 is_alive_recv.store(false, Ordering::Release);
                 let msg = format!(
                     "listener receive thread panicked: {}",
@@ -838,13 +926,13 @@ impl Listener {
             if !shared_on_panic.is_close.load(Ordering::Acquire) {
                 is_alive_recv.store(false, Ordering::Release);
             }
-        });        
-        Ok(Self{            
+        });
+        Ok(Self {
             stream_thread: Some(stream_thread),
             receive_thread: Some(receive_thread),
             shared,
             is_alive,
-            waker
+            waker,
         })
     }
     pub fn is_alive(&self) -> bool {
@@ -863,13 +951,15 @@ impl Listener {
         }
         ids
     }
-    pub fn subscribe(&mut self, topic: &str, topic_key: i32){
+    pub fn subscribe(&mut self, topic: &str, topic_key: i32) {
         self.shared.listener_topic.insert(topic_key, topic);
         if topic == INTERNAL_CHANNEL_TOPIC {
-            self.shared.internal_topic_key.store(topic_key, Ordering::Relaxed);
+            self.shared
+                .internal_topic_key
+                .store(topic_key, Ordering::Relaxed);
         }
-    }   
-    pub fn unsubscribe(&mut self, topic_key: i32){
+    }
+    pub fn unsubscribe(&mut self, topic_key: i32) {
         if self.shared.internal_topic_key.load(Ordering::Relaxed) == topic_key {
             self.shared.internal_topic_key.store(-1, Ordering::Relaxed);
         }

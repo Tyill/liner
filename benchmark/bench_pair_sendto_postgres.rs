@@ -90,14 +90,16 @@ fn main() {
     assert!(client1.run(Box::new(|_to: &str, from: &str, _data: &[u8]| {
         println!("receive_from {}", from);
     })));
-    assert!(client2.run(Box::new(|_to: &str, _from: &str, _data: &[u8]| {
-        let n = RECEIVE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-        if n == MESS_SEND_COUNT_I32 {
-            RECEIVE_COUNT.store(0, Ordering::Relaxed);
-            let send = *LAST_SEND_MS.lock().unwrap();
-            println!("receive_from {} ms", current_time_ms() - send);
-        }
-    })));
+    assert!(
+        client2.run(Box::new(|_to: &str, _from: &str, _data: &[u8]| {
+            let n = RECEIVE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if n == MESS_SEND_COUNT_I32 {
+                RECEIVE_COUNT.store(0, Ordering::Relaxed);
+                let send = *LAST_SEND_MS.lock().unwrap();
+                println!("receive_from {} ms", current_time_ms() - send);
+            }
+        }))
+    );
 
     assert!(client1.refresh_address_topic("topic_client2"));
 

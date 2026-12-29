@@ -7,13 +7,15 @@ impl ClientRepr {
         let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
         if is_stopping_worker {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::AlreadyRunning,
                 "you can't set_advertise_addr from a worker callback while stopping",
             );
         }
         if state.is_run {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::AlreadyRunning,
                 "you can't set_advertise_addr because client already is running",
             );
@@ -31,7 +33,8 @@ impl ClientRepr {
             }
             Some(s) => {
                 if str_to_socket_addr(s).is_none() {
-                    return client_fail!(state, 
+                    return client_fail!(
+                        state,
                         ErrorCode::InvalidArg,
                         &format!("invalid advertise address: {}", s),
                     );
@@ -51,7 +54,10 @@ impl ClientRepr {
         }
         // Greet on demand: topics of a peer added by address are learned from its hello-ack.
         self.greet_unknown_topic(
-            state.address_topic.get(topic).is_some_and(|route| !route.addrs.is_empty()),
+            state
+                .address_topic
+                .get(topic)
+                .is_some_and(|route| !route.addrs.is_empty()),
             state.sender.as_mut(),
         );
         match refresh_address_topic_cache(
@@ -64,7 +70,8 @@ impl ClientRepr {
                 client_ok!(state);
                 true
             }
-            RefreshResult::NoAddr => client_fail!(state, 
+            RefreshResult::NoAddr => client_fail!(
+                state,
                 ErrorCode::NoAddr,
                 &format!("not found addr for topic {}", topic),
             ),
@@ -76,18 +83,25 @@ impl ClientRepr {
         let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
         if is_stopping_worker {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::ClearWhileRunning,
                 "you can't clear_stored_messages from a worker callback while stopping",
             );
         }
         if state.is_run {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::ClearWhileRunning,
                 "you can't clear_stored_messages because client already is running",
             );
         }
-        if let Err(err) = self.db.lock().unwrap_or_else(|e| e.into_inner()).clear_stored_messages() {
+        if let Err(err) = self
+            .db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_stored_messages()
+        {
             return client_fail!(state, ErrorCode::Store, &format!("{}", err));
         }
         client_ok!(state);
@@ -97,18 +111,25 @@ impl ClientRepr {
         let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
         if is_stopping_worker {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::ClearWhileRunning,
                 "you can't clear_addresses_of_topic from a worker callback while stopping",
             );
         }
         if state.is_run {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::ClearWhileRunning,
                 "you can't clear_addresses_of_topic because client already is running",
             );
         }
-        if let Err(err) = self.db.lock().unwrap_or_else(|e| e.into_inner()).clear_addresses_of_topic() {
+        if let Err(err) = self
+            .db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_addresses_of_topic()
+        {
             return client_fail!(state, ErrorCode::Store, &format!("{}", err));
         }
         state.address_topic.clear();
@@ -128,7 +149,11 @@ impl ClientRepr {
     /// A topic with no known address: greet the peers that are known by address only and have
     /// not answered yet. Their hello-ack gives their topics, which then resolve from the store
     /// as usual. Called with the state lock held; takes the store only to apply the answers.
-    pub(super) fn greet_unknown_topic(&self, topic_known: bool, sender: Option<&mut crate::sender::Sender>) {
+    pub(super) fn greet_unknown_topic(
+        &self,
+        topic_known: bool,
+        sender: Option<&mut crate::sender::Sender>,
+    ) {
         let Some(sender) = sender else { return };
         if topic_known || !sender.has_pending_peers() {
             return;
@@ -146,31 +171,43 @@ impl ClientRepr {
         let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
         if is_stopping_worker {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::AlreadyRunning,
                 "you can't add_peer_addr from a worker callback while stopping",
             );
         }
         if state.is_run {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::AlreadyRunning,
                 "you can't add_peer_addr because client already is running",
             );
         }
         let peer = addr.trim();
         if peer.is_empty() || peer.len() > crate::hello::HELLO_ADDR_LEN {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::InvalidArg,
                 "peer address must be 1..=64 bytes",
             );
         }
         if !is_peer_addr_valid(peer) {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::InvalidArg,
-                &format!("peer address must be host:port with port 1..=65535: {}", peer),
+                &format!(
+                    "peer address must be host:port with port 1..=65535: {}",
+                    peer
+                ),
             );
         }
-        if let Err(err) = self.db.lock().unwrap_or_else(|e| e.into_inner()).save_peer_addr(peer) {
+        if let Err(err) = self
+            .db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .save_peer_addr(peer)
+        {
             return client_fail!(
                 state,
                 ErrorCode::Store,
@@ -212,7 +249,12 @@ impl ClientRepr {
                 "peer address must be 1..=64 bytes"
             );
         }
-        let removed = match self.db.lock().unwrap_or_else(|e| e.into_inner()).remove_peer_addr(peer) {
+        let removed = match self
+            .db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_peer_addr(peer)
+        {
             Ok(removed) => removed,
             Err(err) => {
                 return client_fail!(
@@ -232,7 +274,12 @@ impl ClientRepr {
     pub fn list_peer_addrs(&self) -> Option<Vec<String>> {
         let mut guard = self.lock_state();
         let state = &mut *guard;
-        match self.db.lock().unwrap_or_else(|e| e.into_inner()).get_peer_addrs() {
+        match self
+            .db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_peer_addrs()
+        {
             Ok(rows) => {
                 client_ok!(state);
                 Some(rows)
@@ -247,13 +294,20 @@ impl ClientRepr {
     pub fn list_addresses(&self, topic: &str) -> Option<Vec<(String, String)>> {
         let mut guard = self.lock_state();
         let state = &mut *guard;
-        match self.db.lock().unwrap_or_else(|e| e.into_inner()).get_topic_directory(topic) {
+        match self
+            .db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_topic_directory(topic)
+        {
             Ok(rows) => {
                 let addrs: Vec<String> = rows.iter().map(|(a, _)| a.clone()).collect();
                 if addrs.is_empty() {
                     state.address_topic.remove(topic);
                 } else {
-                    state.address_topic.insert(topic.to_string(), TopicRoute::new(addrs));
+                    state
+                        .address_topic
+                        .insert(topic.to_string(), TopicRoute::new(addrs));
                 }
                 client_ok!(state);
                 Some(rows)
@@ -402,8 +456,8 @@ pub(super) fn compute_published_addr(
     bind: &str,
 ) -> Result<String, String> {
     if let Some(adv) = advertise {
-        let mut adv_sa = str_to_socket_addr(adv)
-            .ok_or_else(|| format!("invalid advertise address: {}", adv))?;
+        let mut adv_sa =
+            str_to_socket_addr(adv).ok_or_else(|| format!("invalid advertise address: {}", adv))?;
         if adv_sa.port() == 0 {
             let bound = bound.ok_or_else(|| {
                 "advertise port is 0 but bind did not produce a local address".to_string()

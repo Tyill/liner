@@ -7,15 +7,25 @@ pub(super) struct LinerCallbacks {
     pub(super) status: std::cell::UnsafeCell<Option<StatusUCback>>,
 }
 
-pub(super) extern "C" fn cb_(to: *const i8, from: *const i8,  data: *const u8, dsize: usize, udata: *mut libc::c_void){
+pub(super) extern "C" fn cb_(
+    to: *const i8,
+    from: *const i8,
+    data: *const u8,
+    dsize: usize,
+    udata: *mut libc::c_void,
+) {
     ffi_catch("cb_", (), || unsafe {
-        if let Some(cbs) = udata.cast::<LinerCallbacks>().as_ref(){
+        if let Some(cbs) = udata.cast::<LinerCallbacks>().as_ref() {
             // SAFETY: `recv` is written only in `Liner::run(&mut self)` while not running,
             // and `Liner::stop` / `Drop` joins the receive thread before any overwrite or free.
             // Only the single receive thread invokes `cb_`, and `ffi_catch` prevents unwind.
-            if let Some(ucback) = (*cbs.recv.get()).as_mut(){
-                let Ok(to) = CStr::from_ptr(to).to_str() else { return; };
-                let Ok(from) = CStr::from_ptr(from).to_str() else { return; };
+            if let Some(ucback) = (*cbs.recv.get()).as_mut() {
+                let Ok(to) = CStr::from_ptr(to).to_str() else {
+                    return;
+                };
+                let Ok(from) = CStr::from_ptr(from).to_str() else {
+                    return;
+                };
                 (ucback)(to, from, std::slice::from_raw_parts(data, dsize));
             }
         }
@@ -57,7 +67,13 @@ pub(super) extern "C" fn status_cb_(
     });
 }
 pub struct UData(pub(crate) *mut libc::c_void);
-pub(crate) type UCbackIntern = extern "C" fn(to: *const i8, from: *const i8, data: *const u8, dsize: usize, udata: *mut libc::c_void);
+pub(crate) type UCbackIntern = extern "C" fn(
+    to: *const i8,
+    from: *const i8,
+    data: *const u8,
+    dsize: usize,
+    udata: *mut libc::c_void,
+);
 
 unsafe impl Send for UData {}
 

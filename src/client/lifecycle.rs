@@ -6,7 +6,8 @@ impl ClientRepr {
         let (mut guard, is_stopping_worker) = self.lock_state_wait_stopping();
         let state = &mut *guard;
         if is_stopping_worker {
-            return client_fail!(state,
+            return client_fail!(
+                state,
                 ErrorCode::AlreadyRunning,
                 "you can't run client from a worker callback while stopping",
             );
@@ -18,7 +19,8 @@ impl ClientRepr {
         let sa = match str_to_socket_addr(&self.localhost) {
             Some(sa) => sa,
             None => {
-                return client_fail!(state, 
+                return client_fail!(
+                    state,
                     ErrorCode::Bind,
                     &format!("invalid bind address: {}", self.localhost),
                 );
@@ -67,7 +69,12 @@ impl ClientRepr {
                 &mut state.listener,
                 &mut state.subscriptions,
             ) {
-                rollback_run_catalog(&mut *db, &self.source_topic, &registered_extra, &mut state.subscriptions);
+                rollback_run_catalog(
+                    &mut *db,
+                    &self.source_topic,
+                    &registered_extra,
+                    &mut state.subscriptions,
+                );
                 state.published_addr = None;
                 return client_fail!(
                     state,
@@ -77,7 +84,12 @@ impl ClientRepr {
             }
             for topic in state.subscriptions.values() {
                 if let Err(err) = db.regist_topic(topic) {
-                    rollback_run_catalog(&mut *db, &self.source_topic, &registered_extra, &mut state.subscriptions);
+                    rollback_run_catalog(
+                        &mut *db,
+                        &self.source_topic,
+                        &registered_extra,
+                        &mut state.subscriptions,
+                    );
                     state.published_addr = None;
                     return client_fail!(state, ErrorCode::Store, &format!("{}", err));
                 }
@@ -119,7 +131,10 @@ impl ClientRepr {
             &state.subscriptions,
             receive_cb,
             udata,
-            Some((client_internal_receive, UData(client_ptr as *mut libc::c_void))),
+            Some((
+                client_internal_receive,
+                UData(client_ptr as *mut libc::c_void),
+            )),
             self.status_emitter.clone(),
         ) {
             Ok(l) => l,
@@ -281,13 +296,15 @@ impl ClientRepr {
             return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
         }
         if topic == self.source_topic {
-            return client_fail!(state, 
+            return client_fail!(
+                state,
                 ErrorCode::SelfTopic,
                 "you can't subscribe on your own topic",
             );
         }
         if topic == INTERNAL_CHANNEL_TOPIC {
-            return client_fail!(state, 
+            return client_fail!(
+                state,
                 ErrorCode::InternalTopic,
                 "you can't subscribe on internal channel topic",
             );
@@ -334,13 +351,15 @@ impl ClientRepr {
             return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
         }
         if topic == self.source_topic {
-            return client_fail!(state, 
+            return client_fail!(
+                state,
                 ErrorCode::SelfTopic,
                 "you can't unsubscribe on your own topic",
             );
         }
         if topic == INTERNAL_CHANNEL_TOPIC {
-            return client_fail!(state, 
+            return client_fail!(
+                state,
                 ErrorCode::InternalTopic,
                 "you can't unsubscribe on internal channel topic",
             );
@@ -384,7 +403,6 @@ impl ClientRepr {
         client_ok!(state);
         true
     }
-
 }
 /// Undo the catalog part of a failed `run()`: the source topic and the topics registered
 /// with it (the internal channel among them, see [`Client::run`]) leave the catalog, and

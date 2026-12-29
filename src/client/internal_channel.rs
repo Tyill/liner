@@ -152,12 +152,7 @@ pub(super) fn emit_internal_event(
         if let Ok(Some(addr)) = get_address_topic(INTERNAL_CHANNEL_TOPIC, &mut *db, true) {
             address_topic.insert(INTERNAL_CHANNEL_TOPIC.to_string(), TopicRoute::new(addr));
         }
-        match resolve_send_addresses(
-            INTERNAL_CHANNEL_TOPIC,
-            false,
-            address_topic,
-            &mut *db,
-        ) {
+        match resolve_send_addresses(INTERNAL_CHANNEL_TOPIC, false, address_topic, &mut *db) {
             ResolveAddrs::Ok => address_topic[INTERNAL_CHANNEL_TOPIC].addrs.clone(),
             _ => {
                 address_topic.remove(INTERNAL_CHANNEL_TOPIC);
@@ -173,7 +168,10 @@ pub(super) fn emit_internal_event(
                     continue;
                 }
             }
-            if !sender.ensure_send_route(&mut *db, &addr, INTERNAL_CHANNEL_TOPIC).is_ready() {
+            if !sender
+                .ensure_send_route(&mut *db, &addr, INTERNAL_CHANNEL_TOPIC)
+                .is_ready()
+            {
                 continue;
             }
         }
@@ -254,14 +252,14 @@ pub(super) fn apply_internal_channel_event(client: &ClientRepr, data: &[u8]) {
         }
     };
     if let Some(kind) = pending_kind {
-        client.status_emitter.emit(kind, topic, peer, event.as_str());
+        client
+            .status_emitter
+            .emit(kind, topic, peer, event.as_str());
     }
 }
 
 fn is_related_topic(topic: &str, related_topics: &HashSet<String>) -> bool {
-    !topic.is_empty()
-        && topic != INTERNAL_CHANNEL_TOPIC
-        && related_topics.contains(topic)
+    !topic.is_empty() && topic != INTERNAL_CHANNEL_TOPIC && related_topics.contains(topic)
 }
 
 /// Mark topic as related for status filtering. No alloc when already present.

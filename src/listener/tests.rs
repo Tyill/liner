@@ -12,7 +12,10 @@ fn timeout_update_last_mess_number_updates_only_after_timeout() {
     assert_eq!(prev, 1_000u64);
 
     // greater => update and prev changes.
-    assert!(timeout_update_last_mess_number(1_000u64 + timeout + 1, &mut prev));
+    assert!(timeout_update_last_mess_number(
+        1_000u64 + timeout + 1,
+        &mut prev
+    ));
     assert_eq!(prev, 1_000u64 + timeout + 1);
 }
 
@@ -49,7 +52,9 @@ extern "C" fn test_receive_cb(
     udata: *mut libc::c_void,
 ) {
     let to = unsafe { CStr::from_ptr(to) }.to_string_lossy().to_string();
-    let from = unsafe { CStr::from_ptr(from) }.to_string_lossy().to_string();
+    let from = unsafe { CStr::from_ptr(from) }
+        .to_string_lossy()
+        .to_string();
     let data = unsafe { std::slice::from_raw_parts(data, dsize) }.to_vec();
 
     // Prefer the passed udata storage (more isolated per-test).
@@ -187,7 +192,7 @@ fn do_receive_cb_calls_callback_for_subscribed_topic() {
     let mut topic_cache = TopicCache::new(&listener_topic);
 
     let data = b"hello";
-    let msg = QueuedMessage::new(&slot.mempool, 7,1, data, false).unwrap();
+    let msg = QueuedMessage::new(&slot.mempool, 7, 1, data, false).unwrap();
     slot.queue(QueuedFrame::Message(msg));
 
     let (udata_ptr, raw_mutex) = make_udata_ptr();
@@ -197,7 +202,9 @@ fn do_receive_cb_calls_callback_for_subscribed_topic() {
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
 
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].0, "to_topic");
@@ -213,7 +220,7 @@ fn pending_counts_the_queues_waiting_for_the_receive_thread() {
     let peers: PeerList = Arc::new(PeerSlots::from_slots(vec![slot.clone()]));
     let cvar = ReceiveWake::new();
     let frame =
-        |n| QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7,n, b"m", false).unwrap());
+        |n| QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7, n, b"m", false).unwrap());
     let pending = || peers.pending.load(Ordering::SeqCst);
 
     flush_received_messages(&slot, &mut Vec::new(), &cvar, &peers);
@@ -236,7 +243,10 @@ fn pending_counts_the_queues_waiting_for_the_receive_thread() {
     let udata = unsafe { udata_from_ptr(udata_ptr) };
     let mut buff = vec![0u8; 16];
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
-    assert!(!peers.has_pending(), "the taken queue is not waited for again");
+    assert!(
+        !peers.has_pending(),
+        "the taken queue is not waited for again"
+    );
     assert_eq!(pending(), 0);
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
     assert_eq!(pending(), 0, "an empty queue is nothing to wait for");
@@ -251,7 +261,9 @@ fn pending_counts_the_queues_waiting_for_the_receive_thread() {
     assert!(!peers.has_pending());
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
     assert_eq!(records.len(), 4);
 }
 
@@ -272,14 +284,22 @@ fn receive_pass_leaves_the_queue_allocation_with_the_slot() {
 
     for pass in 0..3u64 {
         if pass < 2 {
-            assert_eq!(queue_capacity(), 0, "pass {}: the slot holds an empty batch", pass);
+            assert_eq!(
+                queue_capacity(),
+                0,
+                "pass {}: the slot holds an empty batch",
+                pass
+            );
         }
         {
             let mut state = slot.state.lock().unwrap();
             for n in [pass * 2, pass * 2 + 1] {
-                slot.queue_locked(&mut state, QueuedFrame::Message(
-                    QueuedMessage::new(&slot.mempool, 7,n, b"m", false).unwrap(),
-                ));
+                slot.queue_locked(
+                    &mut state,
+                    QueuedFrame::Message(
+                        QueuedMessage::new(&slot.mempool, 7, n, b"m", false).unwrap(),
+                    ),
+                );
             }
         }
         do_receive_cb(
@@ -301,9 +321,14 @@ fn receive_pass_leaves_the_queue_allocation_with_the_slot() {
         assert!(batch.is_empty());
     }
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
     assert_eq!(records.len(), 6);
-    assert!(queue_capacity() >= 2, "the allocation of the first pass is back with the slot");
+    assert!(
+        queue_capacity() >= 2,
+        "the allocation of the first pass is back with the slot"
+    );
 }
 
 /// After a pass the receive thread's buffers give back what they grew to, emptied first:
@@ -318,12 +343,23 @@ fn large_buffers_are_released_after_a_pass() {
     let mut drained: Vec<u8> = Vec::with_capacity(1 << 20);
     let small_before = small.capacity();
 
-    release_large_buffers(&mut [&mut big, &mut small, &mut held, &mut drained], 1024 * 1024);
+    release_large_buffers(
+        &mut [&mut big, &mut small, &mut held, &mut drained],
+        1024 * 1024,
+    );
 
     assert_eq!((big.capacity(), big.len()), (1024 * 1024, 0));
     assert_eq!((small.capacity(), small.len()), (small_before, 1));
-    assert_eq!(held.capacity(), 1024 * 1024, "a buffer with data still in it is emptied: the next message fills it from empty");
-    assert_eq!(drained.capacity(), 1024 * 1024, "an empty buffer keeps room for what it takes next");
+    assert_eq!(
+        held.capacity(),
+        1024 * 1024,
+        "a buffer with data still in it is emptied: the next message fills it from empty"
+    );
+    assert_eq!(
+        drained.capacity(),
+        1024 * 1024,
+        "an empty buffer keeps room for what it takes next"
+    );
 
     release_large_buffers(&mut [&mut big, &mut drained], 0);
 
@@ -357,7 +393,7 @@ fn receive_pass_releases_what_a_large_message_grew() {
     flush_received_messages(
         &slot,
         &mut vec![QueuedFrame::Message(
-            QueuedMessage::new(&slot.mempool, 7,1, &noise, false).unwrap(),
+            QueuedMessage::new(&slot.mempool, 7, 1, &noise, false).unwrap(),
         )],
         &cvar,
         &peers,
@@ -397,7 +433,9 @@ fn receive_pass_releases_what_a_large_message_grew() {
     );
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].2, noise);
 }
@@ -417,7 +455,10 @@ fn topic_cache_finds_topics_in_a_sorted_copy() {
     assert_eq!(keys, vec![-5, 10, 20, 30]);
 
     for (key, name) in [(10, "a"), (20, "b"), (30, "c"), (-5, "z")] {
-        assert_eq!(cache.topic(&listener_topic, key).unwrap().to_str(), Ok(name));
+        assert_eq!(
+            cache.topic(&listener_topic, key).unwrap().to_str(),
+            Ok(name)
+        );
     }
     assert!(cache.topic(&listener_topic, 99).is_none());
     assert!(!cache.is_stale(&listener_topic));
@@ -430,7 +471,7 @@ fn do_receive_cb_does_not_call_callback_for_unsubscribed_topic() {
     let listener_topic = TopicTable::default();
     let mut topic_cache = TopicCache::new(&listener_topic);
 
-    let msg = QueuedMessage::new(&slot.mempool, 123, 1,b"hello", false).unwrap();
+    let msg = QueuedMessage::new(&slot.mempool, 123, 1, b"hello", false).unwrap();
     slot.queue(QueuedFrame::Message(msg));
 
     let (udata_ptr, raw_mutex) = make_udata_ptr();
@@ -440,7 +481,9 @@ fn do_receive_cb_does_not_call_callback_for_unsubscribed_topic() {
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
 
     assert!(records.is_empty());
 }
@@ -453,7 +496,7 @@ fn do_receive_cb_does_not_panic_on_nul_in_topics() {
     listener_topic.insert(7, "to\0topic");
     let mut topic_cache = TopicCache::new(&listener_topic);
 
-    let msg = QueuedMessage::new(&slot.mempool, 7,1, b"hello", false).unwrap();
+    let msg = QueuedMessage::new(&slot.mempool, 7, 1, b"hello", false).unwrap();
     slot.queue(QueuedFrame::Message(msg));
 
     let (udata_ptr, raw_mutex) = make_udata_ptr();
@@ -463,7 +506,9 @@ fn do_receive_cb_does_not_panic_on_nul_in_topics() {
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
 
     assert_eq!(records.len(), 1);
     // we fall back to empty strings on NUL
@@ -487,7 +532,7 @@ fn do_receive_cb_delivers_to_a_topic_subscribed_after_its_copy_was_taken() {
     // While it runs: `subscribe("topic_b")`, and a new peer with a frame for the new subscriber.
     listener_topic.insert(2, "topic_b");
     let second = peer_slot(88, "second");
-    let msg = QueuedMessage::new(&second.mempool,2, 1, b"for the new subscriber", false).unwrap();
+    let msg = QueuedMessage::new(&second.mempool, 2, 1, b"for the new subscriber", false).unwrap();
     second.queue(QueuedFrame::Message(msg));
     peers.push(second.clone());
 
@@ -497,19 +542,29 @@ fn do_receive_cb_delivers_to_a_topic_subscribed_after_its_copy_was_taken() {
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
-    assert_eq!(records.len(), 1, "delivered, not dropped as \"is not subscribed\"");
+    assert_eq!(
+        records.len(),
+        1,
+        "delivered, not dropped as \"is not subscribed\""
+    );
     assert_eq!(records[0].0, "topic_b");
     assert_eq!(records[0].1, "second");
     assert_eq!(records[0].2, b"for the new subscriber");
     assert_eq!(second.state.lock().unwrap().last_mess_num, 1);
-    assert!(!topic_cache.is_stale(&listener_topic), "the copy is brought up to date");
+    assert!(
+        !topic_cache.is_stale(&listener_topic),
+        "the copy is brought up to date"
+    );
 
     // A topic nobody subscribed to is still dropped, with the same copy.
-    let msg = QueuedMessage::new(&second.mempool,3, 2, b"nobody subscribed to this", false).unwrap();
+    let msg =
+        QueuedMessage::new(&second.mempool, 3, 2, b"nobody subscribed to this", false).unwrap();
     second.queue(QueuedFrame::Message(msg));
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
     assert_eq!(unsafe { &*raw_mutex }.lock().unwrap().len(), 1);
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
 }
 
 #[test]
@@ -551,7 +606,9 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
             let mut started = lock.lock().unwrap();
             let has_pending = peers_c.has_pending();
             if !*started && !has_pending {
-                let (s, _timeout) = cvar.wait_timeout(started, Duration::from_millis(50)).unwrap();
+                let (s, _timeout) = cvar
+                    .wait_timeout(started, Duration::from_millis(50))
+                    .unwrap();
                 started = s;
             }
             *started = false;
@@ -562,7 +619,8 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
             do_receive_cb(
                 &peers_c,
                 &mut peers_c.snapshot_with_gen(),
-                &listener_topic_c, &mut TopicCache::new(&listener_topic_c),
+                &listener_topic_c,
+                &mut TopicCache::new(&listener_topic_c),
                 &no_internal,
                 &is_close,
                 None,
@@ -585,7 +643,7 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
         joins.push(std::thread::spawn(move || {
             for i in 0..per_producer {
                 let number = (p * per_producer + i) as u64 + 1;
-                let msg = QueuedMessage::new(&slot_p.mempool, 7, number,b"x", false).unwrap();
+                let msg = QueuedMessage::new(&slot_p.mempool, 7, number, b"x", false).unwrap();
                 slot_p.queue(QueuedFrame::Message(msg));
 
                 // Notify consumer.
@@ -603,7 +661,9 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
     consumer.join().unwrap();
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
 
     assert_eq!(records.len(), expected);
 }
@@ -680,7 +740,11 @@ fn tcp_split_frame_does_not_spin_on_wouldblock() {
             Ok(0) => panic!("eof before complete frame"),
             Ok(n) => {
                 match frame.feed(&scratch[..n], &mempool).1 {
-                    FeedOutcome::Frame { mem_pos, mem_len, header } => {
+                    FeedOutcome::Frame {
+                        mem_pos,
+                        mem_len,
+                        header,
+                    } => {
                         decoded = Some(Message::from_header(mem_pos, mem_len, header));
                     }
                     FeedOutcome::NeedMore => {}
@@ -722,7 +786,9 @@ fn sender_name(connection_key: i32) -> String {
 fn register_sender_db(db: &Mutex<dyn Store>, connection_key: i32) {
     let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
     for i in 1..=connection_key {
-        let key = db.register_sender_hello(&sender_name(i), "sender_under_test", "").unwrap();
+        let key = db
+            .register_sender_hello(&sender_name(i), "sender_under_test", "")
+            .unwrap();
         assert_eq!(key, i, "keys must follow the store sequence");
     }
 }
@@ -735,7 +801,8 @@ fn register_sender(ctx: &ReadCtx, connection_key: i32) {
 #[cfg(feature = "sqlite")]
 fn test_ctx() -> ReadCtx {
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
-        crate::store::sqlite::Sqlite::new("listener_conns_test", ":memory:").unwrap()));
+        crate::store::sqlite::Sqlite::new("listener_conns_test", ":memory:").unwrap(),
+    ));
     ReadCtx {
         shared: Arc::new(ListenerShared {
             peers: PeerSlots::default(),
@@ -794,11 +861,17 @@ fn read_hello_ack(peer: &mut std::net::TcpStream) -> crate::hello::HelloAck {
 
 /// Connect, open the connection with the hello of `connection_key`, then send one frame.
 #[cfg(feature = "sqlite")]
-fn connect_and_send(addr: std::net::SocketAddr, connection_key: i32, number: u64) -> std::net::TcpStream {
+fn connect_and_send(
+    addr: std::net::SocketAddr,
+    connection_key: i32,
+    number: u64,
+) -> std::net::TcpStream {
     use std::io::Write;
     let mut client = std::net::TcpStream::connect(addr).unwrap();
     client.write_all(&hello_frame(connection_key)).unwrap();
-    client.write_all(&wire_frame(connection_key, number)).unwrap();
+    client
+        .write_all(&wire_frame(connection_key, number))
+        .unwrap();
     client
 }
 
@@ -822,7 +895,9 @@ impl Harness {
     fn with_senders(keys: &[i32]) -> Self {
         let poll = Poll::new().unwrap();
         let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        poll.registry().register(&mut listener, SERVER, Interest::READABLE).unwrap();
+        poll.registry()
+            .register(&mut listener, SERVER, Interest::READABLE)
+            .unwrap();
         let ctx = test_ctx();
         for key in keys {
             register_sender(&ctx, *key);
@@ -833,8 +908,16 @@ impl Harness {
     fn from_ctx(ctx: ReadCtx) -> Self {
         let poll = Poll::new().unwrap();
         let mut listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        poll.registry().register(&mut listener, SERVER, Interest::READABLE).unwrap();
-        Harness { poll, listener, conns: Conns::default(), slots: Slots::default(), ctx }
+        poll.registry()
+            .register(&mut listener, SERVER, Interest::READABLE)
+            .unwrap();
+        Harness {
+            poll,
+            listener,
+            conns: Conns::default(),
+            slots: Slots::default(),
+            ctx,
+        }
     }
 
     fn addr(&self) -> std::net::SocketAddr {
@@ -860,12 +943,20 @@ impl Harness {
     /// of its last line, so the tokens closed meanwhile are still not free.
     fn pump_events(&mut self) {
         let mut events = Events::with_capacity(16);
-        self.poll.poll(&mut events, Some(Duration::from_millis(20))).unwrap();
+        self.poll
+            .poll(&mut events, Some(Duration::from_millis(20)))
+            .unwrap();
         for ev in events.iter() {
             match ev.token() {
                 SERVER => self.conns.accept(&self.poll, &self.listener),
                 token => {
-                    self.conns.on_ready(&self.poll, token, ev.is_read_closed(), &self.ctx, &mut self.slots);
+                    self.conns.on_ready(
+                        &self.poll,
+                        token,
+                        ev.is_read_closed(),
+                        &self.ctx,
+                        &mut self.slots,
+                    );
                 }
             }
         }
@@ -884,12 +975,20 @@ impl Harness {
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, conn)| matches!(conn, Some(Conn::AwaitingHello { .. }) | Some(Conn::WritingAck { .. })))
+            .filter(|(_, conn)| {
+                matches!(
+                    conn,
+                    Some(Conn::AwaitingHello { .. }) | Some(Conn::WritingAck { .. })
+                )
+            })
             .map(|(ix, _)| ix)
             .collect();
         live.sort_unstable();
         live.dedup();
-        assert_eq!(listed, live, "half-open connections: the list and the connections went apart");
+        assert_eq!(
+            listed, live,
+            "half-open connections: the list and the connections went apart"
+        );
     }
 
     /// Run the poll loop until `done` holds (panics after 2 s).
@@ -938,16 +1037,32 @@ fn queued_flag_follows_the_queue_through_flushes_and_passes() {
             QueuedMessage::new(&slot.mempool, 7, frame_no, b"m", false).unwrap(),
         )];
         flush_received_messages(&slot, &mut flush, &cvar, &peers);
-        assert!(flush.is_empty(), "flush {}: the queue took the frames with their buffer", frame_no);
-        assert_eq!((queued(), flagged(), peers.has_pending()), (1, true, true), "flush {}", frame_no);
+        assert!(
+            flush.is_empty(),
+            "flush {}: the queue took the frames with their buffer",
+            frame_no
+        );
+        assert_eq!(
+            (queued(), flagged(), peers.has_pending()),
+            (1, true, true),
+            "flush {}",
+            frame_no
+        );
         call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
-        assert_eq!((queued(), flagged(), peers.has_pending()), (0, false, false), "pass {}", frame_no);
+        assert_eq!(
+            (queued(), flagged(), peers.has_pending()),
+            (0, false, false),
+            "pass {}",
+            frame_no
+        );
     }
     // A flag left up over an empty queue is let down by the pass that comes for it.
     slot.has_messages.store(true, Ordering::Release);
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
     assert!(!flagged(), "a pass over an empty queue lets the flag down");
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -963,11 +1078,11 @@ fn reconnect_shares_slot_while_old_tcp_drains() {
     // Reconnect from a new ephemeral port: same slot, both TCPs stay open. The resend of 1
     // is a duplicate even though the stored ack (0) lags.
     let mut second = connect_and_send(addr, 42, 1);
-    assert_ne!(second.local_addr().unwrap().port(), first.local_addr().unwrap().port());
-    h.pump_until(|h| {
-        h.conns.len() == 2
-            && h.conns.live().all(|c| matches!(c, Conn::Bound { .. }))
-    });
+    assert_ne!(
+        second.local_addr().unwrap().port(),
+        first.local_addr().unwrap().port()
+    );
+    h.pump_until(|h| h.conns.len() == 2 && h.conns.live().all(|c| matches!(c, Conn::Bound { .. })));
     second.write_all(&wire_frame(42, 2)).unwrap();
     h.pump_until(|h| h.received(42).len() == 2);
 
@@ -1009,7 +1124,11 @@ fn frame_under_foreign_connection_key_closes_the_connection() {
     assert_eq!(h.received(42), vec![1], "the foreign frame is not queued");
     peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let mut byte = [0u8; 1];
-    assert_eq!(peer.read(&mut byte).expect("EOF"), 0, "the connection is closed by the listener");
+    assert_eq!(
+        peer.read(&mut byte).expect("EOF"),
+        0,
+        "the connection is closed by the listener"
+    );
 
     // The cursor stayed at 1: the next frame of the right slot is 3, 2 was never taken.
     let mut again = connect_and_send(h.addr(), 42, 1);
@@ -1032,11 +1151,16 @@ fn hello_of_another_version_gets_bad_version() {
     peer.write_all(&wire).unwrap();
     let mut events = Events::with_capacity(16);
     for _ in 0..4 {
-        h.poll.poll(&mut events, Some(Duration::from_millis(50))).unwrap();
+        h.poll
+            .poll(&mut events, Some(Duration::from_millis(50)))
+            .unwrap();
         for ev in &events {
             match ev.token() {
                 SERVER => h.conns.accept(&h.poll, &h.listener),
-                token => h.conns.on_ready(&h.poll, token, ev.is_read_closed(), &h.ctx, &mut h.slots),
+                token => {
+                    h.conns
+                        .on_ready(&h.poll, token, ev.is_read_closed(), &h.ctx, &mut h.slots)
+                }
             }
         }
     }
@@ -1051,19 +1175,30 @@ fn hello_of_another_version_gets_bad_version() {
 fn hello_ack_lists_internal_channel_first_and_is_written_whole() {
     const INTERNAL: i32 = 2506;
     let ctx = test_ctx();
-    ctx.shared.internal_topic_key.store(INTERNAL, Ordering::Relaxed);
+    ctx.shared
+        .internal_topic_key
+        .store(INTERNAL, Ordering::Relaxed);
     {
         let mut topics = ctx.shared.listener_topic.lock();
         for key in (100..100 + crate::hello::HELLO_ACK_TOPICS_MAX as i32).rev() {
-            topics.insert(key, Arc::new(CString::new(format!("topic_{}", key)).unwrap()));
+            topics.insert(
+                key,
+                Arc::new(CString::new(format!("topic_{}", key)).unwrap()),
+            );
         }
     }
     let ack = hello_ack(77, &ctx);
     assert_eq!(ack.len(), crate::hello::HELLO_ACK_TOPICS_MAX);
     assert!(!ack.truncated);
-    assert_eq!(ack.topics[0].0, INTERNAL, "the internal channel comes first");
+    assert_eq!(
+        ack.topics[0].0, INTERNAL,
+        "the internal channel comes first"
+    );
     let rest: Vec<i32> = ack.topics[1..].iter().map(|(key, _)| *key).collect();
-    assert!(rest.windows(2).all(|pair| pair[0] < pair[1]), "the rest is sorted by key");
+    assert!(
+        rest.windows(2).all(|pair| pair[0] < pair[1]),
+        "the rest is sorted by key"
+    );
     assert!(!rest.contains(&INTERNAL));
 
     let server = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
@@ -1079,7 +1214,10 @@ fn hello_ack_lists_internal_channel_first_and_is_written_whole() {
     let mut sent = 0usize;
     let start = std::time::Instant::now();
     while !push_hello_ack(&mut tcp, &wire, &mut sent).expect("the peer reads the whole ack") {
-        assert!(start.elapsed() < Duration::from_secs(2), "the ack is not drained");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the ack is not drained"
+        );
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(reader.join().unwrap(), ack);
@@ -1110,12 +1248,17 @@ fn connect_with_tiny_rcvbuf(addr: std::net::SocketAddr) -> std::net::TcpStream {
     let peer = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
         sin_port: addr.port().to_be(),
-        sin_addr: libc::in_addr { s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be() },
+        sin_addr: libc::in_addr {
+            s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+        },
         ..unsafe { std::mem::zeroed() }
     };
     let rc = unsafe {
-        libc::connect(fd, &peer as *const libc::sockaddr_in as *const libc::sockaddr,
-                      std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t)
+        libc::connect(
+            fd,
+            &peer as *const libc::sockaddr_in as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
     };
     assert_eq!(rc, 0, "connect");
     unsafe { std::net::TcpStream::from_raw_fd(fd) }
@@ -1129,7 +1272,11 @@ fn harness_with_big_ack(topics: usize) -> Harness {
     // Accepted sockets inherit the send buffer of the listener.
     set_socket_int(h.listener.as_raw_fd(), libc::SO_SNDBUF, 4096);
     for key in 0..topics {
-        h.ctx.shared.listener_topic.lock().insert(1000 + key as i32, topic_cstring(&format!("topic_{}", key)));
+        h.ctx
+            .shared
+            .listener_topic
+            .lock()
+            .insert(1000 + key as i32, topic_cstring(&format!("topic_{}", key)));
     }
     h
 }
@@ -1146,7 +1293,8 @@ fn evicting_expired_handshakes_counts_each_kind_separately() {
     let mut silent = Vec::new();
     for _ in 0..2 {
         let mut conn = std::net::TcpStream::connect(h.addr()).unwrap();
-        conn.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        conn.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
         conn.write_all(&[0, 0, 0]).unwrap();
         silent.push(conn);
     }
@@ -1181,14 +1329,26 @@ fn evicting_expired_handshakes_counts_each_kind_separately() {
     expire(&mut h, 1, 0);
     assert_eq!(h.conns.len(), 2);
     assert_eq!(h.conns.awaiting_count, 1, "one hello still waits");
-    assert_eq!(h.conns.writing_acks, 1, "the ack being written is not a timed-out hello");
-    assert!(h.conns.next_handshake_timeout().is_some(), "the rest still has its deadline");
+    assert_eq!(
+        h.conns.writing_acks, 1,
+        "the ack being written is not a timed-out hello"
+    );
+    assert!(
+        h.conns.next_handshake_timeout().is_some(),
+        "the rest still has its deadline"
+    );
 
     expire(&mut h, 2, 0);
     assert_eq!(h.conns.len(), 1);
     assert_eq!((h.conns.awaiting_count, h.conns.writing_acks), (0, 1));
-    assert!(matches!(h.conns.live().next(), Some(Conn::WritingAck { .. })));
-    assert!(h.conns.next_handshake_timeout().is_some(), "the ack deadline is kept");
+    assert!(matches!(
+        h.conns.live().next(),
+        Some(Conn::WritingAck { .. })
+    ));
+    assert!(
+        h.conns.next_handshake_timeout().is_some(),
+        "the ack deadline is kept"
+    );
 
     expire(&mut h, 2, 1);
     assert!(h.conns.is_empty());
@@ -1205,10 +1365,14 @@ fn evicting_expired_handshakes_counts_each_kind_separately() {
             match conn.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => assert!(n > 0),
-                Err(e) if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                ) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    break
+                }
                 other => panic!("expected a closed connection, got {:?}", other),
             }
         }
@@ -1230,17 +1394,22 @@ fn hello_ack_larger_than_the_socket_buffers_does_not_block_the_poll_thread() {
     // The peer does not read: the ack stops at the buffers and the loop is back at once.
     let started = std::time::Instant::now();
     h.pump_until(|h| h.conns.writing_acks == 1);
-    assert!(started.elapsed() < Duration::from_millis(500), "the poll thread is not held by the ack");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the poll thread is not held by the ack"
+    );
     assert!(h.conns.live().all(|c| matches!(c, Conn::WritingAck { .. })));
     assert_eq!(h.received(42).len(), 0);
-    assert!(h.conns.next_handshake_timeout().is_some_and(|t| t <= Duration::from_millis(settings::HELLO_ACK_WRITE_TIMEOUT_MS)));
+    assert!(h
+        .conns
+        .next_handshake_timeout()
+        .is_some_and(|t| t <= Duration::from_millis(settings::HELLO_ACK_WRITE_TIMEOUT_MS)));
 
     // The peer drains the ack while the loop answers its writability: the connection is
     // bound once the whole table is out, then it reads what comes next.
     let mut writer = peer.try_clone().unwrap();
     let reader = std::thread::spawn(move || read_hello_ack(&mut peer));
-    h.pump_until(|h| h.conns.len() == 1
-        && h.conns.live().all(|c| matches!(c, Conn::Bound { .. })));
+    h.pump_until(|h| h.conns.len() == 1 && h.conns.live().all(|c| matches!(c, Conn::Bound { .. })));
     let ack = reader.join().unwrap();
     assert_eq!(ack.result, HelloResult::Ok);
     assert_eq!(ack.len(), 400, "the topic table is whole");
@@ -1264,7 +1433,8 @@ fn hello_ack_nobody_drains_closes_the_connection_after_the_timeout() {
     let limit = Duration::from_millis(settings::HELLO_ACK_WRITE_TIMEOUT_MS);
     // Nothing else wakes the poll thread for this connection: the stuck ack itself is the
     // nearest handshake deadline, so the poll does not sleep past it.
-    let deadline = h.conns
+    let deadline = h
+        .conns
         .next_handshake_timeout()
         .expect("a stuck hello-ack arms the poll timeout");
     assert!(
@@ -1274,7 +1444,10 @@ fn hello_ack_nobody_drains_closes_the_connection_after_the_timeout() {
     );
     let started = std::time::Instant::now();
     h.pump_until_within(limit + Duration::from_secs(3), |h| h.conns.is_empty());
-    assert!(started.elapsed() >= limit, "the connection is given the whole timeout");
+    assert!(
+        started.elapsed() >= limit,
+        "the connection is given the whole timeout"
+    );
     assert_eq!(h.conns.writing_acks, 0);
     assert!(h.conns.next_handshake_timeout().is_none());
     // What reached the buffers before the close comes first, then the end of the connection.
@@ -1285,16 +1458,25 @@ fn hello_ack_nobody_drains_closes_the_connection_after_the_timeout() {
         let n = match peer.read(&mut rest) {
             Ok(0) => break,
             Ok(n) => n,
-            Err(e) if matches!(
-                e.kind(),
-                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-            ) => break,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                break
+            }
             other => panic!("expected a closed connection, got {:?}", other),
         };
         taken += n;
     }
     let whole = crate::hello::ack_frame_len(400);
-    assert!(taken < whole, "the ack was cut: {} bytes of {}", taken, whole);
+    assert!(
+        taken < whole,
+        "the ack was cut: {} bytes of {}",
+        taken,
+        whole
+    );
 }
 
 /// A new session starts from the ack in the store, on a slot that has seen nothing yet.
@@ -1303,7 +1485,12 @@ fn hello_ack_nobody_drains_closes_the_connection_after_the_timeout() {
 fn start_session_lifts_a_fresh_cursor_to_the_stored_ack() {
     let ctx = test_ctx();
     let slot = PeerSlot::new(42, "s");
-    assert!(ctx.db.lock().unwrap().set_last_mess_number_from_listener(42, 0, 7).unwrap());
+    assert!(ctx
+        .db
+        .lock()
+        .unwrap()
+        .set_last_mess_number_from_listener(42, 0, 7)
+        .unwrap());
 
     assert!(matches!(start_session(&slot, &ctx), SessionStart::Ready));
 
@@ -1313,8 +1500,15 @@ fn start_session_lifts_a_fresh_cursor_to_the_stored_ack() {
     drop(s);
     // The cursor only goes up on a ready session: a stored ack behind it is a reset, where
     // the slot follows the store.
-    ctx.db.lock().unwrap().set_last_mess_number_from_listener(42, 0, 3).unwrap();
-    assert!(matches!(start_session(&slot, &ctx), SessionStart::StoreReset));
+    ctx.db
+        .lock()
+        .unwrap()
+        .set_last_mess_number_from_listener(42, 0, 3)
+        .unwrap();
+    assert!(matches!(
+        start_session(&slot, &ctx),
+        SessionStart::StoreReset
+    ));
     assert_eq!(slot.cursor.load(Ordering::Relaxed), 3);
     let s = slot.state.lock().unwrap();
     assert_eq!((s.last_mess_num, s.last_mess_num_saved), (3, 3));
@@ -1330,7 +1524,7 @@ fn store_reset_stops_waiting_for_the_dropped_queue() {
     flush_received_messages(
         &slot,
         &mut vec![QueuedFrame::Message(
-            QueuedMessage::new(&slot.mempool, 7,1, b"m", false).unwrap(),
+            QueuedMessage::new(&slot.mempool, 7, 1, b"m", false).unwrap(),
         )],
         &ctx.shared.receive_thread_cvar,
         &ctx.shared.peers,
@@ -1344,11 +1538,17 @@ fn store_reset_stops_waiting_for_the_dropped_queue() {
         s.last_mess_num_saved = 2;
     }
 
-    assert!(matches!(start_session(&slot, &ctx), SessionStart::StoreReset));
+    assert!(matches!(
+        start_session(&slot, &ctx),
+        SessionStart::StoreReset
+    ));
 
     assert!(!ctx.shared.peers.has_pending());
     assert!(slot.state.lock().unwrap().messages.is_empty());
-    assert!(!slot.has_messages.load(Ordering::Acquire), "the receive thread is not sent for the dropped queue");
+    assert!(
+        !slot.has_messages.load(Ordering::Acquire),
+        "the receive thread is not sent for the dropped queue"
+    );
 }
 
 /// More frames than one flush, read in one event: the flushes into one queue are waited for
@@ -1372,14 +1572,34 @@ fn burst_over_one_flush_is_waited_for_once() {
     let udata = unsafe { udata_from_ptr(udata_ptr) };
     let mut topic_cache = TopicCache::new(&h.ctx.shared.listener_topic);
     let (mut buff, mut scratch, mut batch) = (vec![0u8; 16], Vec::new(), Vec::new());
-    call_do_receive_cb_ctx(&h.ctx, &mut topic_cache, &udata, &mut buff, &mut scratch, &mut batch);
+    call_do_receive_cb_ctx(
+        &h.ctx,
+        &mut topic_cache,
+        &udata,
+        &mut buff,
+        &mut scratch,
+        &mut batch,
+    );
     assert_eq!(h.received(42).len(), 0);
     assert!(!h.ctx.shared.peers.has_pending());
-    call_do_receive_cb_ctx(&h.ctx, &mut topic_cache, &udata, &mut buff, &mut scratch, &mut batch);
-    assert_eq!(pending(), 0, "the next pass over empty queues counts nothing");
+    call_do_receive_cb_ctx(
+        &h.ctx,
+        &mut topic_cache,
+        &udata,
+        &mut buff,
+        &mut scratch,
+        &mut batch,
+    );
+    assert_eq!(
+        pending(),
+        0,
+        "the next pass over empty queues counts nothing"
+    );
 
     let records = unsafe { &*raw_mutex }.lock().unwrap().clone();
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
     assert_eq!(records.len(), total as usize);
 }
 
@@ -1430,9 +1650,22 @@ fn ack_write_detects_store_reset() {
     }
     ctx.shared.peers.push(slot.clone());
     let is_close = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&ctx.shared.peers, &mut ctx.shared.peers.snapshot_with_gen(), &ctx.db, &ctx.status_emitter, &is_close);
+    update_last_mess_number(
+        &ctx.shared.peers,
+        &mut ctx.shared.peers.snapshot_with_gen(),
+        &ctx.db,
+        &ctx.status_emitter,
+        &is_close,
+    );
     assert!(slot.state.lock().unwrap().store_reset);
-    assert_eq!(ctx.db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap(), 3);
+    assert_eq!(
+        ctx.db
+            .lock()
+            .unwrap()
+            .get_last_mess_number_for_listener(42)
+            .unwrap(),
+        3
+    );
 }
 
 #[cfg(feature = "sqlite")]
@@ -1469,15 +1702,27 @@ fn closed_connection_token_is_reused_after_the_events() {
     drop(gone);
     let start = std::time::Instant::now();
     while h.conns.len() == 2 {
-        assert!(start.elapsed() < Duration::from_secs(2), "the closed TCP is still held");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "the closed TCP is still held"
+        );
         h.pump_events();
     }
-    assert_eq!(h.conns.freed, vec![gone_ix], "the closed TCP's token waits for the end of the events");
+    assert_eq!(
+        h.conns.freed,
+        vec![gone_ix],
+        "the closed TCP's token waits for the end of the events"
+    );
     assert!(h.conns.free.is_empty());
     // A stale event of the same poll still names the closed TCP: nothing is on its token.
-    h.conns.on_ready(&h.poll, mio::Token(gone_ix), true, &h.ctx, &mut h.slots);
+    h.conns
+        .on_ready(&h.poll, mio::Token(gone_ix), true, &h.ctx, &mut h.slots);
     assert_eq!(h.conns.len(), 1);
-    assert_eq!(h.conns.freed, vec![gone_ix], "the stale event does not free the token twice");
+    assert_eq!(
+        h.conns.freed,
+        vec![gone_ix],
+        "the stale event does not free the token twice"
+    );
 
     h.pump_once();
     assert_eq!(h.conns.free, vec![gone_ix]);
@@ -1489,12 +1734,20 @@ fn closed_connection_token_is_reused_after_the_events() {
     third.write_all(&wire_frame(44, 6)).unwrap();
     h.pump_until(|h| h.received(44).last() == Some(&6));
     assert_eq!(h.received(44), vec![5, 6]);
-    assert_eq!(h.conns.slots.len(), 2, "the new TCP took the closed one's token, no new one");
+    assert_eq!(
+        h.conns.slots.len(),
+        2,
+        "the new TCP took the closed one's token, no new one"
+    );
 
     drop((_kept, third));
     h.pump_until(|h| h.conns.is_empty());
     assert_eq!(h.conns.len(), 0);
-    assert_eq!((h.conns.free.len(), h.conns.freed.len()), (2, 0), "every token is free for the next TCP");
+    assert_eq!(
+        (h.conns.free.len(), h.conns.freed.len()),
+        (2, 0),
+        "every token is free for the next TCP"
+    );
 }
 
 #[cfg(feature = "sqlite")]
@@ -1506,13 +1759,18 @@ fn connection_closed_mid_header_is_dropped() {
     client.write_all(&[0, 0, 0]).unwrap();
     h.pump_until(|h| h.conns.len() == 1);
     assert!(
-        h.conns.live().all(|c| matches!(c, Conn::AwaitingHello { .. })),
+        h.conns
+            .live()
+            .all(|c| matches!(c, Conn::AwaitingHello { .. })),
         "partial hello frame waits unbound"
     );
 
     drop(client);
     h.pump_until(|h| h.conns.is_empty());
-    assert!(h.ctx.shared.peers.snapshot().is_empty(), "no slot for an unidentified peer");
+    assert!(
+        h.ctx.shared.peers.snapshot().is_empty(),
+        "no slot for an unidentified peer"
+    );
 }
 
 #[cfg(feature = "sqlite")]
@@ -1538,7 +1796,10 @@ fn malformed_hello_is_rejected_and_closed() {
     };
     assert!(closed, "connection is closed after a rejected hello");
     assert!(h.slots.entries.is_empty(), "no slot for a rejected hello");
-    assert!(h.ctx.shared.peers.snapshot().is_empty(), "no peer for a rejected hello");
+    assert!(
+        h.ctx.shared.peers.snapshot().is_empty(),
+        "no peer for a rejected hello"
+    );
     assert_eq!(h.conns.awaiting_count, 0);
 }
 
@@ -1549,16 +1810,22 @@ fn hello_registers_an_unknown_sender_and_answers_with_its_key() {
     use std::ffi::CString;
     use std::io::Write;
     let mut h = Harness::new();
-    h.ctx.shared.listener_topic.lock().insert(7, Arc::new(CString::new("topic7").unwrap()));
+    h.ctx
+        .shared
+        .listener_topic
+        .lock()
+        .insert(7, Arc::new(CString::new("topic7").unwrap()));
 
     // Nothing is known about this sender: its hello is what registers it.
     let mut peer = std::net::TcpStream::connect(h.addr()).unwrap();
     peer.write_all(&hello_frame(1)).unwrap();
-    h.pump_until(|h| {
-        h.conns.len() == 1 && h.conns.live().all(|c| matches!(c, Conn::Bound { .. }))
-    });
+    h.pump_until(|h| h.conns.len() == 1 && h.conns.live().all(|c| matches!(c, Conn::Bound { .. })));
 
-    let key = h.ctx.db.lock().unwrap_or_else(|e| e.into_inner())
+    let key = h
+        .ctx
+        .db
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
         .register_sender_hello(&sender_name(1), "sender_under_test", "")
         .unwrap();
     assert_eq!(h.slots.entries.len(), 1, "one slot for the sender");
@@ -1573,9 +1840,7 @@ fn hello_registers_an_unknown_sender_and_answers_with_its_key() {
     // Reconnect from another port: same sender, same key, same slot.
     let mut again = std::net::TcpStream::connect(h.addr()).unwrap();
     again.write_all(&hello_frame(1)).unwrap();
-    h.pump_until(|h| {
-        h.conns.len() == 2 && h.conns.live().all(|c| matches!(c, Conn::Bound { .. }))
-    });
+    h.pump_until(|h| h.conns.len() == 2 && h.conns.live().all(|c| matches!(c, Conn::Bound { .. })));
     assert_eq!(read_hello_ack(&mut again).key, key);
     assert_eq!(h.slots.entries.len(), 1, "a reconnect reuses the slot");
     assert_eq!(h.ctx.shared.peers.snapshot().len(), 1);
@@ -1585,10 +1850,7 @@ fn hello_registers_an_unknown_sender_and_answers_with_its_key() {
 #[test]
 fn store_error_on_hello_registration_closes_connection_without_slot() {
     use std::io::Read;
-    let dir = std::env::temp_dir().join(format!(
-        "liner_listener_hello_err_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("liner_listener_hello_err_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("store.db");
     let ctx = ReadCtx {
@@ -1618,8 +1880,12 @@ fn store_error_on_hello_registration_closes_connection_without_slot() {
 
     // The failure is reported on the socket, then the connection is closed.
     h.pump_until(|h| h.conns.accepted == 1 && h.conns.is_empty());
-    assert_eq!(read_hello_ack(&mut peer).result, crate::hello::HelloResult::StoreError);
-    peer.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+    assert_eq!(
+        read_hello_ack(&mut peer).result,
+        crate::hello::HelloResult::StoreError
+    );
+    peer.set_read_timeout(Some(Duration::from_millis(20)))
+        .unwrap();
     let mut buf = [0u8; 16];
     let closed = match peer.read(&mut buf[..]) {
         Ok(0) => true,
@@ -1628,8 +1894,14 @@ fn store_error_on_hello_registration_closes_connection_without_slot() {
     };
     assert!(closed);
 
-    assert!(h.slots.entries.is_empty(), "no slot when the hello registration fails");
-    assert!(h.ctx.shared.peers.snapshot().is_empty(), "no peer when the hello registration fails");
+    assert!(
+        h.slots.entries.is_empty(),
+        "no slot when the hello registration fails"
+    );
+    assert!(
+        h.ctx.shared.peers.snapshot().is_empty(),
+        "no peer when the hello registration fails"
+    );
     assert_eq!(h.conns.awaiting_count, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1649,12 +1921,17 @@ fn awaiting_key_connection_evicted_after_handshake_timeout() {
     );
 
     let mut silent = std::net::TcpStream::connect(h.addr()).unwrap();
-    silent.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    silent
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
     silent.write_all(&[0, 0, 0]).unwrap();
     h.pump_until(|h| h.conns.len() == 2);
     assert_eq!(h.conns.awaiting_count, 1);
 
-    let timeout = h.conns.next_handshake_timeout().expect("awaiting-key timeout");
+    let timeout = h
+        .conns
+        .next_handshake_timeout()
+        .expect("awaiting-key timeout");
     assert!(timeout <= Duration::from_millis(settings::LISTENER_HANDSHAKE_TIMEOUT_MS));
 
     // Backdate accepted_at past the handshake limit to avoid a 10 s wall-clock wait.
@@ -1670,7 +1947,10 @@ fn awaiting_key_connection_evicted_after_handshake_timeout() {
     h.conns.evict_expired_handshakes(&h.poll);
 
     assert_eq!(h.conns.len(), 1, "only the bound connection should remain");
-    assert_eq!(h.conns.awaiting_count, 0, "evicted handshakes must decrement awaiting_count");
+    assert_eq!(
+        h.conns.awaiting_count, 0,
+        "evicted handshakes must decrement awaiting_count"
+    );
     assert!(h.conns.live().all(|c| matches!(c, Conn::Bound { .. })));
     assert!(h.conns.next_handshake_timeout().is_none());
 
@@ -1678,7 +1958,10 @@ fn awaiting_key_connection_evicted_after_handshake_timeout() {
     let closed = match silent.read(&mut buf) {
         Ok(0) => true,
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
-        other => panic!("expected EOF or ConnectionReset for evicted peer, got {:?}", other),
+        other => panic!(
+            "expected EOF or ConnectionReset for evicted peer, got {:?}",
+            other
+        ),
     };
     assert!(closed);
 }
@@ -1694,7 +1977,9 @@ fn frame_of_wrong_size_drops_awaiting_hello_connection() {
 
     // Header whose length field is `'GET '` (~1.1 GiB): an HTTP request, not a hello.
     let mut probe = std::net::TcpStream::connect(h.addr()).unwrap();
-    probe.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    probe
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
     probe.write_all(b"GET").unwrap();
     h.pump_until(|h| h.conns.len() == 2);
     assert_eq!(h.conns.awaiting_count, 1);
@@ -1703,7 +1988,10 @@ fn frame_of_wrong_size_drops_awaiting_hello_connection() {
     h.pump_until(|h| h.conns.len() == 1);
 
     assert!(h.conns.live().all(|c| matches!(c, Conn::Bound { .. })));
-    assert_eq!(h.conns.awaiting_count, 0, "dropped handshake must release its slot");
+    assert_eq!(
+        h.conns.awaiting_count, 0,
+        "dropped handshake must release its slot"
+    );
     assert!(
         h.conns.next_handshake_timeout().is_none(),
         "dropped handshake must not arm handshake timeout"
@@ -1713,7 +2001,10 @@ fn frame_of_wrong_size_drops_awaiting_hello_connection() {
     let closed = match probe.read(&mut buf) {
         Ok(0) => true,
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => true,
-        other => panic!("expected EOF or ConnectionReset for a wrong-size first frame, got {:?}", other),
+        other => panic!(
+            "expected EOF or ConnectionReset for a wrong-size first frame, got {:?}",
+            other
+        ),
     };
     assert!(closed);
 }
@@ -1736,7 +2027,11 @@ fn awaiting_key_handshakes_capped_at_limit() {
         let accepted = i + 1;
         h.pump_until(|h| h.conns.accepted >= accepted);
     }
-    assert_eq!(h.conns.len(), 256, "awaiting-key connections must be capped at 256");
+    assert_eq!(
+        h.conns.len(),
+        256,
+        "awaiting-key connections must be capped at 256"
+    );
     assert_eq!(h.conns.awaiting_count, 256);
 
     // The 4 oldest silent connections must have been evicted and closed.
@@ -1753,7 +2048,11 @@ fn awaiting_key_handshakes_capped_at_limit() {
     // The newest connection must still be accepted and able to complete its handshake.
     let mut hello_then_frame = hello_frame(42);
     hello_then_frame.extend_from_slice(&wire_frame(42, 1));
-    clients.last_mut().unwrap().write_all(&hello_then_frame).unwrap();
+    clients
+        .last_mut()
+        .unwrap()
+        .write_all(&hello_then_frame)
+        .unwrap();
     h.pump_until(|h| h.received(42) == vec![1]);
     assert_eq!(h.conns.awaiting_count, 255);
 }
@@ -1808,11 +2107,23 @@ fn read_conn_assembles_a_frame_longer_than_the_read_buffer() {
     h.pump_until(|h| h.received(42).len() == 3);
     assert_eq!(h.received(42), vec![1, 2, 3]);
 
-    let slot = h.ctx.shared.peers.snapshot().iter().find(|p| p.connection_key == 42).unwrap().clone();
+    let slot = h
+        .ctx
+        .shared
+        .peers
+        .snapshot()
+        .iter()
+        .find(|p| p.connection_key == 42)
+        .unwrap()
+        .clone();
     let messages = &slot.state.lock().unwrap().messages;
-    let QueuedFrame::Message(second) = &messages[1] else { panic!("frame 2 is a message") };
+    let QueuedFrame::Message(second) = &messages[1] else {
+        panic!("frame 2 is a message")
+    };
     let (mut out, mut scratch) = (Vec::new(), Vec::new());
-    let len = second.get_data(&slot.mempool, &mut out, &mut scratch).expect("payload");
+    let len = second
+        .get_data(&slot.mempool, &mut out, &mut scratch)
+        .expect("payload");
     assert_eq!(len, big.len());
     assert_eq!(out, big);
 }
@@ -1826,7 +2137,10 @@ fn closed_half_open_connections_leave_the_list() {
 
     /// Closing `peer` after this resets the connection instead of shutting it down.
     fn reset(peer: &mut std::net::TcpStream) {
-        let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
         let rc = unsafe {
             libc::setsockopt(
                 peer.as_raw_fd(),
@@ -1870,24 +2184,48 @@ fn closed_half_open_connections_leave_the_list() {
 
     let mut h = Harness::with_senders(&[42]);
     let shared = h.ctx.shared.clone();
-    let slot_of_42 = || shared.peers.snapshot().iter().find(|p| p.connection_key == 42).cloned();
+    let slot_of_42 = || {
+        shared
+            .peers
+            .snapshot()
+            .iter()
+            .find(|p| p.connection_key == 42)
+            .cloned()
+    };
 
     // The hello is good, but the peer reset the connection before its ack was written.
     let mut peer = accepted(&mut h);
     let ix = awaiting_ix(&h);
-    let Some(Conn::AwaitingHello { tcp, accepted_at, mut buf, .. }) = h.conns.slots[ix].take() else {
+    let Some(Conn::AwaitingHello {
+        tcp,
+        accepted_at,
+        mut buf,
+        ..
+    }) = h.conns.slots[ix].take()
+    else {
         panic!("awaiting hello")
     };
     buf[..].copy_from_slice(&hello_frame(42));
-    h.conns.slots[ix] =
-        Some(Conn::AwaitingHello { tcp, accepted_at, buf, filled: hello::HELLO_FRAME_LEN });
+    h.conns.slots[ix] = Some(Conn::AwaitingHello {
+        tcp,
+        accepted_at,
+        buf,
+        filled: hello::HELLO_FRAME_LEN,
+    });
     reset(&mut peer);
     drop(peer);
     std::thread::sleep(Duration::from_millis(50));
-    h.conns.on_ready(&h.poll, Token(ix), false, &h.ctx, &mut h.slots);
-    assert!(slot_of_42().is_some(), "the hello was accepted: its ack is what closed the connection");
+    h.conns
+        .on_ready(&h.poll, Token(ix), false, &h.ctx, &mut h.slots);
+    assert!(
+        slot_of_42().is_some(),
+        "the hello was accepted: its ack is what closed the connection"
+    );
     assert!(h.conns.slots[ix].is_none() && h.conns.awaiting_count == 0);
-    assert!(h.conns.half_open.is_empty(), "an ack that failed at once leaves the list");
+    assert!(
+        h.conns.half_open.is_empty(),
+        "an ack that failed at once leaves the list"
+    );
     h.conns.end_of_events();
 
     // An ack left for writability, and the peer reset the connection meanwhile.
@@ -1898,9 +2236,13 @@ fn closed_half_open_connections_leave_the_list() {
     reset(&mut peer);
     drop(peer);
     std::thread::sleep(Duration::from_millis(50));
-    h.conns.on_ready(&h.poll, Token(ix), false, &h.ctx, &mut h.slots);
+    h.conns
+        .on_ready(&h.poll, Token(ix), false, &h.ctx, &mut h.slots);
     let closed = h.conns.slots[ix].is_none() && h.conns.writing_acks == 0;
-    assert!(closed && h.conns.half_open.is_empty(), "an ack that failed on writability leaves the list");
+    assert!(
+        closed && h.conns.half_open.is_empty(),
+        "an ack that failed on writability leaves the list"
+    );
     h.conns.end_of_events();
 
     // The sender's store was reset: its old connections are closed where they are.
@@ -1909,7 +2251,10 @@ fn closed_half_open_connections_leave_the_list() {
     to_writing_ack(&mut h, ix, hello_frame(42), slot_of_42());
     h.conns.close_slot(&h.poll, 42);
     let closed = h.conns.slots[ix].is_none() && h.conns.writing_acks == 0;
-    assert!(closed && h.conns.half_open.is_empty(), "an ack closed with its slot leaves the list");
+    assert!(
+        closed && h.conns.half_open.is_empty(),
+        "an ack closed with its slot leaves the list"
+    );
     h.conns.end_of_events();
 }
 
@@ -1939,7 +2284,9 @@ fn read_conn_reports_a_refused_length_once_without_the_pool_lock() {
             return;
         }
         let shared = unsafe { &*(udata as *const Arc<ListenerShared>) };
-        let line = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+        let line = unsafe { std::ffi::CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned();
         let counter = match line.as_str() {
             l if l.contains("invalid bytestream length: 0") => &ZERO_LENGTH_LINES,
             l if l.contains("invalid bytestream length: 20") => &TOO_SHORT_LINES,
@@ -1956,7 +2303,11 @@ fn read_conn_reports_a_refused_length_once_without_the_pool_lock() {
         };
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The line is logged on this thread, so a pool still taken here is taken by `read_conn`.
-        let pool_taken = shared.peers.snapshot().iter().any(|slot| slot.mempool.try_lock().is_err());
+        let pool_taken = shared
+            .peers
+            .snapshot()
+            .iter()
+            .any(|slot| slot.mempool.try_lock().is_err());
         if pool_taken {
             UNDER_LOCK.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1996,7 +2347,10 @@ fn read_conn_reports_a_refused_length_once_without_the_pool_lock() {
     let oversized_len = (crate::settings::max_message_size() + 1) as u32;
     let mut h = Harness::with_senders(&[42, 43, 44, 45, 46, 47]);
     let shared = h.ctx.shared.clone();
-    crate::log::set_log_cb(Some(on_log), UData(std::ptr::from_ref(&shared) as *mut libc::c_void));
+    crate::log::set_log_cb(
+        Some(on_log),
+        UData(std::ptr::from_ref(&shared) as *mut libc::c_void),
+    );
     let _restore = RestoreLogCb;
 
     let mut s = std::net::TcpStream::connect(h.addr()).unwrap();
@@ -2047,16 +2401,13 @@ fn read_conn_reports_a_refused_length_once_without_the_pool_lock() {
     overrun.extend_from_slice(&9999u32.to_be_bytes());
     s6.write_all(&overrun).unwrap();
 
-    h.pump_until_within(
-        Duration::from_secs(5),
-        |_| {
-            ZERO_LENGTH_LINES.load(std::sync::atomic::Ordering::SeqCst) > 0
-                && TOO_SHORT_LINES.load(std::sync::atomic::Ordering::SeqCst) > 0
-                && OVERSIZED_LINES.load(std::sync::atomic::Ordering::SeqCst) >= 2
-                && NOT_A_PING_LINES.load(std::sync::atomic::Ordering::SeqCst) > 0
-                && OVERRUN_LINES.load(std::sync::atomic::Ordering::SeqCst) > 0
-        },
-    );
+    h.pump_until_within(Duration::from_secs(5), |_| {
+        ZERO_LENGTH_LINES.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && TOO_SHORT_LINES.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && OVERSIZED_LINES.load(std::sync::atomic::Ordering::SeqCst) >= 2
+            && NOT_A_PING_LINES.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && OVERRUN_LINES.load(std::sync::atomic::Ordering::SeqCst) > 0
+    });
     // More turns of the loop: a closed connection is reported no second time.
     for _ in 0..20 {
         h.pump_once();
@@ -2073,8 +2424,15 @@ fn read_conn_reports_a_refused_length_once_without_the_pool_lock() {
         (1, 1, 2, 1, 1),
         "each refused frame is reported once"
     );
-    assert_eq!(load(&OTHER_LINES), 0, "a refused length raises no other line");
-    assert!(!UNDER_LOCK.load(std::sync::atomic::Ordering::SeqCst), "a line was logged while a pool was taken");
+    assert_eq!(
+        load(&OTHER_LINES),
+        0,
+        "a refused length raises no other line"
+    );
+    assert!(
+        !UNDER_LOCK.load(std::sync::atomic::Ordering::SeqCst),
+        "a line was logged while a pool was taken"
+    );
 }
 
 /// The receive callback runs inside the user-callback flag, like `status_cb` and `log_cb`:
@@ -2126,8 +2484,15 @@ fn do_receive_cb_runs_the_receive_callback_inside_the_user_callback_flag() {
         &mut Vec::new(),
     );
 
-    assert_eq!(INSIDE.load(Ordering::SeqCst), 1, "the receive callback must run inside the flag");
-    assert!(!crate::status::in_user_callback(), "flag must be cleared after the callback returns");
+    assert_eq!(
+        INSIDE.load(Ordering::SeqCst),
+        1,
+        "the receive callback must run inside the flag"
+    );
+    assert!(
+        !crate::status::in_user_callback(),
+        "flag must be cleared after the callback returns"
+    );
 }
 
 /// A frame of a slot's queue is unpacked and its refusal reported outside the pool lock: the
@@ -2149,7 +2514,9 @@ fn do_receive_cb_reports_a_damaged_frame_without_the_pool_lock() {
             return;
         }
         let slot = unsafe { &*(udata as *const PeerSlot) };
-        let line = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+        let line = unsafe { std::ffi::CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned();
         if line.contains("decompress") {
             DECOMPRESS_LINES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -2178,23 +2545,39 @@ fn do_receive_cb_reports_a_damaged_frame_without_the_pool_lock() {
     let udata = unsafe { udata_from_ptr(udata_ptr) };
     let mut buff = vec![0u8; 16];
     let cvar = ReceiveWake::new();
-    crate::log::set_log_cb(Some(on_log), UData(std::ptr::from_ref(&*slot) as *mut libc::c_void));
+    crate::log::set_log_cb(
+        Some(on_log),
+        UData(std::ptr::from_ref(&*slot) as *mut libc::c_void),
+    );
     let _restore = RestoreLogCb;
 
     // Two plain frames made out to be damaged ones: the first with the compressed flag over
     // plain bytes, the second with a payload length past its frame.
-    let mut not_zstd = QueuedMessage::new(&slot.mempool, 7, 1, b"not a zstd stream", false).unwrap();
+    let mut not_zstd =
+        QueuedMessage::new(&slot.mempool, 7, 1, b"not a zstd stream", false).unwrap();
     not_zstd.flags |= crate::message::COMPRESS;
     let mut overrun = QueuedMessage::new(&slot.mempool, 7, 2, b"another frame", false).unwrap();
     overrun.payload_len = u32::MAX;
-    let mut flush = vec![QueuedFrame::Message(not_zstd), QueuedFrame::Message(overrun)];
+    let mut flush = vec![
+        QueuedFrame::Message(not_zstd),
+        QueuedFrame::Message(overrun),
+    ];
     flush_received_messages(&slot, &mut flush, &cvar, &peers);
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);
 
     let load = |c: &AtomicUsize| c.load(std::sync::atomic::Ordering::SeqCst);
-    assert_eq!((load(&DECOMPRESS_LINES), load(&OVERRUN_LINES)), (1, 1), "each damaged frame is reported once");
-    assert!(!UNDER_LOCK.load(std::sync::atomic::Ordering::SeqCst), "a line was logged while the pool was taken");
-    unsafe { drop(Box::from_raw(raw_mutex)); }
+    assert_eq!(
+        (load(&DECOMPRESS_LINES), load(&OVERRUN_LINES)),
+        (1, 1),
+        "each damaged frame is reported once"
+    );
+    assert!(
+        !UNDER_LOCK.load(std::sync::atomic::Ordering::SeqCst),
+        "a line was logged while the pool was taken"
+    );
+    unsafe {
+        drop(Box::from_raw(raw_mutex));
+    }
 }
 
 #[cfg(feature = "sqlite")]
@@ -2237,7 +2620,8 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
         udata: *mut libc::c_void,
     ) {
         let ctx = unsafe { &*(udata as *const StopCtx) };
-        let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(data, size) }).into_owned();
+        let s =
+            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(data, size) }).into_owned();
         ctx.received.lock().unwrap().push(s);
         if ctx.calls.fetch_add(1, Ordering::SeqCst) == 0 {
             ctx.is_close.store(true, Ordering::Release);
@@ -2254,25 +2638,44 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
     s.write_all(&raw_wire_frame(1, 42, 7, b"m1")).unwrap();
     s.write_all(&raw_wire_frame(2, 42, 7, b"m2")).unwrap();
     s.write_all(&raw_wire_frame(3, 42, 7, b"m3")).unwrap();
-    s.write_all(&raw_wire_frame(4, 42, 7, &vec![b'X'; 2048])).unwrap();
+    s.write_all(&raw_wire_frame(4, 42, 7, &vec![b'X'; 2048]))
+        .unwrap();
 
     h.pump_until(|h| {
         let peers = h.ctx.shared.peers.lock().unwrap();
-        peers.iter().any(|p| p.connection_key == 42 && p.state.lock().unwrap().messages.len() >= 4)
+        peers
+            .iter()
+            .any(|p| p.connection_key == 42 && p.state.lock().unwrap().messages.len() >= 4)
     });
 
     // read_conn must have queued DroppedOversized(#4) without advancing DB/slot cursor yet.
     assert_eq!(
-        h.ctx.db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap_or(0),
+        h.ctx
+            .db
+            .lock()
+            .unwrap()
+            .get_last_mess_number_for_listener(42)
+            .unwrap_or(0),
         0,
         "read_conn must not advance DB cursor before receive_thread delivers #1..#3"
     );
-    let slot = h.ctx.shared.peers.snapshot().iter().find(|p| p.connection_key == 42).unwrap().clone();
+    let slot = h
+        .ctx
+        .shared
+        .peers
+        .snapshot()
+        .iter()
+        .find(|p| p.connection_key == 42)
+        .unwrap()
+        .clone();
     {
         let st = slot.state.lock().unwrap();
         assert_eq!(st.last_mess_num, 0);
         assert_eq!(st.messages.len(), 4);
-        assert!(matches!(st.messages[3], QueuedFrame::DroppedOversized { number_mess: 4 }));
+        assert!(matches!(
+            st.messages[3],
+            QueuedFrame::DroppedOversized { number_mess: 4 }
+        ));
     }
 
     // Now run do_receive_cb stopping right after #1: DB cursor must stay at #1, not #4.
@@ -2291,7 +2694,8 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
     do_receive_cb(
         &h.ctx.shared.peers,
         &mut h.ctx.shared.peers.snapshot_with_gen(),
-        &listener_topic, &mut TopicCache::new(&listener_topic),
+        &listener_topic,
+        &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
         Some(&h.ctx.db),
@@ -2307,7 +2711,13 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
     assert_eq!(*stop_ctx.received.lock().unwrap(), vec!["m1".to_string()]);
     assert_eq!(slot.state.lock().unwrap().last_mess_num, 1);
     assert!(
-        h.ctx.db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap_or(0) <= 1,
+        h.ctx
+            .db
+            .lock()
+            .unwrap()
+            .get_last_mess_number_for_listener(42)
+            .unwrap_or(0)
+            <= 1,
         "DB cursor must not jump to #4 on mid-batch stop after read_conn"
     );
     drop(s);
@@ -2319,7 +2729,10 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
     use std::io::Write;
     let mut h = Harness::with_senders(&[10]);
     let internal_key = 99;
-    h.ctx.shared.internal_topic_key.store(internal_key, Ordering::Relaxed);
+    h.ctx
+        .shared
+        .internal_topic_key
+        .store(internal_key, Ordering::Relaxed);
 
     let make_frame = |ck: i32, topic_key: i32, number: u64, at_least_once: bool| {
         let mempool = Arc::new(Mutex::new(Mempool::new()));
@@ -2334,12 +2747,16 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
     // Best-effort internal event with a high number must not advance the ack cursor
     // or cause a subsequent lower-numbered app message to be dropped.
     peer.write_all(&hello_frame(10)).unwrap();
-    peer.write_all(&make_frame(10, internal_key, 100, false)).unwrap();
+    peer.write_all(&make_frame(10, internal_key, 100, false))
+        .unwrap();
     peer.write_all(&make_frame(10, 1, 5, false)).unwrap();
     h.pump_until(|h| h.received(10) == vec![100, 5]);
 
     let mut topics: HashMap<i32, Arc<CString>> = HashMap::new();
-    topics.insert(internal_key, Arc::new(CString::new("__#internal_channel").unwrap()));
+    topics.insert(
+        internal_key,
+        Arc::new(CString::new("__#internal_channel").unwrap()),
+    );
     topics.insert(1, Arc::new(CString::new("app").unwrap()));
     let listener_topic = topic_table(topics);
 
@@ -2349,7 +2766,8 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
         _data: *const u8,
         _dsize: usize,
         _udata: *mut libc::c_void,
-    ) {}
+    ) {
+    }
 
     let is_close = Arc::new(AtomicBool::new(false));
     let mut buff_data = Vec::new();
@@ -2357,7 +2775,8 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
     do_receive_cb(
         &h.ctx.shared.peers,
         &mut h.ctx.shared.peers.snapshot_with_gen(),
-        &listener_topic, &mut TopicCache::new(&listener_topic),
+        &listener_topic,
+        &mut TopicCache::new(&listener_topic),
         &h.ctx.shared.internal_topic_key,
         &is_close,
         None,
@@ -2375,12 +2794,14 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
 
     // Durable internal event (e.g. subscribed/unsubscribed, at_least_once = true)
     // must advance the ack cursor in both read_conn (replay filter) and do_receive_cb.
-    peer.write_all(&make_frame(10, internal_key, 100, true)).unwrap();
+    peer.write_all(&make_frame(10, internal_key, 100, true))
+        .unwrap();
     h.pump_until(|h| h.received(10) == vec![100]);
     do_receive_cb(
         &h.ctx.shared.peers,
         &mut h.ctx.shared.peers.snapshot_with_gen(),
-        &listener_topic, &mut TopicCache::new(&listener_topic),
+        &listener_topic,
+        &mut TopicCache::new(&listener_topic),
         &h.ctx.shared.internal_topic_key,
         &is_close,
         None,
@@ -2426,7 +2847,8 @@ fn ping_between_data_frames_is_answered_with_the_same_frame() {
         .expect("the pong follows the ping");
     assert_eq!(pong, ping);
     assert_eq!(
-        h.slots.entries[&10].cursor.load(Ordering::Relaxed), 2,
+        h.slots.entries[&10].cursor.load(Ordering::Relaxed),
+        2,
         "a ping is no message: the replay cursor belongs to the data frames alone"
     );
 }
@@ -2471,10 +2893,8 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
     OWN_THREAD.with(|t| t.set(Some(std::thread::current().id())));
 
     let nanos = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "liner_log_cb_lock_{}_{nanos}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("liner_log_cb_lock_{}_{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("store.db");
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
@@ -2517,7 +2937,13 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
     }
     let peers: PeerList = Arc::new(PeerSlots::from_slots(vec![slot]));
     let open = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&peers, &mut peers.snapshot_with_gen(), &db, &ctx.status_emitter, &open);
+    update_last_mess_number(
+        &peers,
+        &mut peers.snapshot_with_gen(),
+        &db,
+        &ctx.status_emitter,
+        &open,
+    );
     lines("update_last_mess_number");
 
     // The stored ack cannot be read at the start of a session.
@@ -2548,8 +2974,8 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn update_last_mess_number_reports_a_store_error_without_the_store_lock() {
-    use std::sync::atomic::AtomicBool;
     use crate::store::sqlite::Sqlite;
+    use std::sync::atomic::AtomicBool;
 
     static STORE_FREE: AtomicBool = AtomicBool::new(false);
 
@@ -2609,8 +3035,8 @@ fn update_last_mess_number_reports_a_store_error_without_the_store_lock() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn update_last_mess_number_skips_status_callback_when_closed() {
-    use std::sync::atomic::AtomicUsize;
     use crate::store::sqlite::Sqlite;
+    use std::sync::atomic::AtomicUsize;
 
     extern "C" fn count_status_cb(
         _kind: libc::c_int,
@@ -2653,7 +3079,13 @@ fn update_last_mess_number_skips_status_callback_when_closed() {
     );
 
     let closed = Arc::new(AtomicBool::new(true));
-    update_last_mess_number(&peers, &mut peers.snapshot_with_gen(), &db, &emitter, &closed);
+    update_last_mess_number(
+        &peers,
+        &mut peers.snapshot_with_gen(),
+        &db,
+        &emitter,
+        &closed,
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     let open = Arc::new(AtomicBool::new(false));
@@ -2690,8 +3122,8 @@ fn do_receive_cb_stops_mid_batch_when_closed_in_callback() {
     {
         let mut st = slot.state.lock().unwrap();
         for num in 1..=3 {
-            let m = QueuedMessage::new(&slot.mempool, 7,num, b"payload", true).unwrap();
-            slot.queue_locked(&mut st,QueuedFrame::Message(m));
+            let m = QueuedMessage::new(&slot.mempool, 7, num, b"payload", true).unwrap();
+            slot.queue_locked(&mut st, QueuedFrame::Message(m));
         }
     }
     let peers: PeerList = Arc::new(PeerSlots::from_slots(vec![slot.clone()]));
@@ -2711,7 +3143,8 @@ fn do_receive_cb_stops_mid_batch_when_closed_in_callback() {
     do_receive_cb(
         &peers,
         &mut peers.snapshot_with_gen(),
-        &listener_topic, &mut TopicCache::new(&listener_topic),
+        &listener_topic,
+        &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
         None,
@@ -2731,9 +3164,9 @@ fn do_receive_cb_stops_mid_batch_when_closed_in_callback() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn listener_drop_from_receive_cb_does_not_panic_self_join() {
+    use crate::store::sqlite::Sqlite;
     use std::io::Write;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
-    use crate::store::sqlite::Sqlite;
 
     struct Ctx {
         listener: Mutex<Option<Listener>>,
@@ -2800,17 +3233,24 @@ fn listener_drop_from_receive_cb_does_not_panic_self_join() {
         thread::sleep(Duration::from_millis(10));
     }
     thread::sleep(Duration::from_millis(50));
-    assert!(ctx.done.load(Ordering::SeqCst), "receive_cb should complete without self-join panic");
-    assert_eq!(ctx.calls.load(Ordering::SeqCst), 1, "remaining frames in batch must not be delivered after drop");
+    assert!(
+        ctx.done.load(Ordering::SeqCst),
+        "receive_cb should complete without self-join panic"
+    );
+    assert_eq!(
+        ctx.calls.load(Ordering::SeqCst),
+        1,
+        "remaining frames in batch must not be delivered after drop"
+    );
     assert!(ctx.listener.lock().unwrap().is_none());
 }
 
 #[cfg(feature = "sqlite")]
 #[test]
 fn listener_drop_from_callback_skips_status_callback_on_final_flush_error() {
+    use crate::store::sqlite::Sqlite;
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
-    use crate::store::sqlite::Sqlite;
 
     struct TempDbGuard(String);
     impl Drop for TempDbGuard {
@@ -2963,8 +3403,8 @@ fn poisoned_peers_and_slot_state_recover_delivery() {
 
     let cvar = ReceiveWake::new();
     let mut batch = vec![
-        QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7,1, b"m1", true).unwrap()),
-        QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7,2, b"m2", true).unwrap()),
+        QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7, 1, b"m1", true).unwrap()),
+        QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7, 2, b"m2", true).unwrap()),
     ];
     flush_received_messages(&slot, &mut batch, &cvar, &peers);
     assert!(peers.has_pending());
@@ -2992,7 +3432,8 @@ fn poisoned_peers_and_slot_state_recover_delivery() {
     do_receive_cb(
         &peers,
         &mut peers.snapshot_with_gen(),
-        &listener_topic, &mut TopicCache::new(&listener_topic),
+        &listener_topic,
+        &mut TopicCache::new(&listener_topic),
         &internal_key,
         &is_close,
         None,
@@ -3005,9 +3446,15 @@ fn poisoned_peers_and_slot_state_recover_delivery() {
         &mut Vec::new(),
     );
 
-    assert_eq!(*seen.lock().unwrap(), vec!["m1".to_string(), "m2".to_string()]);
     assert_eq!(
-        slot.state.lock().unwrap_or_else(|e| e.into_inner()).last_mess_num,
+        *seen.lock().unwrap(),
+        vec!["m1".to_string(), "m2".to_string()]
+    );
+    assert_eq!(
+        slot.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_mess_num,
         2
     );
 }
@@ -3038,10 +3485,7 @@ fn poisoned_peers_and_slot_state_recover_session_and_ack() {
     let hello = crate::hello::Hello::new(&sender_name(42), "sender_under_test", "", 42).unwrap();
     let (slot, start) = slots.attach(&hello, &ctx).expect("registered sender");
     assert!(matches!(start, SessionStart::Ready));
-    assert_eq!(
-        ctx.shared.peers.snapshot().len(),
-        1
-    );
+    assert_eq!(ctx.shared.peers.snapshot().len(), 1);
 
     let slot_p = slot.clone();
     assert!(thread::spawn(move || {
@@ -3060,9 +3504,18 @@ fn poisoned_peers_and_slot_state_recover_session_and_ack() {
         st.last_mess_num = 5;
     }
     let is_close = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&ctx.shared.peers, &mut ctx.shared.peers.snapshot_with_gen(), &ctx.db, &ctx.status_emitter, &is_close);
+    update_last_mess_number(
+        &ctx.shared.peers,
+        &mut ctx.shared.peers.snapshot_with_gen(),
+        &ctx.db,
+        &ctx.status_emitter,
+        &is_close,
+    );
     assert_eq!(
-        slot.state.lock().unwrap_or_else(|e| e.into_inner()).last_mess_num_saved,
+        slot.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_mess_num_saved,
         5
     );
 }
@@ -3120,8 +3573,8 @@ fn poisoned_receive_thread_cvar_stays_alive_and_exits_cleanly() {
 
 #[test]
 fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
-    use std::ffi::{CStr, CString};
     use crate::status::LNR_LISTENER_STORE_ERROR;
+    use std::ffi::{CStr, CString};
 
     struct MaxSizeGuard(usize);
     impl Drop for MaxSizeGuard {
@@ -3135,19 +3588,19 @@ fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
 
     // Compress a payload larger than compress_threshold while limit is still large; wire size is tiny.
     let slot = PeerSlot::new(11, "");
-    let m1 = QueuedMessage::new(&slot.mempool, 7,1, b"ok1", false).unwrap();
+    let m1 = QueuedMessage::new(&slot.mempool, 7, 1, b"ok1", false).unwrap();
     let big = vec![0u8; settings::compress_threshold() + 2048];
-    let m2 = QueuedMessage::new(&slot.mempool, 7,2, &big, true).unwrap();
-    let m3 = QueuedMessage::new(&slot.mempool, 7,3, b"ok3", false).unwrap();
+    let m2 = QueuedMessage::new(&slot.mempool, 7, 2, &big, true).unwrap();
+    let m3 = QueuedMessage::new(&slot.mempool, 7, 3, b"ok3", false).unwrap();
     // Trailing dropped frame ensures the cursor advances on the dropped frame itself,
     // not merely because of a following valid message.
-    let m4 = QueuedMessage::new(&slot.mempool, 7,4, &big, true).unwrap();
+    let m4 = QueuedMessage::new(&slot.mempool, 7, 4, &big, true).unwrap();
     {
         let mut st = slot.state.lock().unwrap();
-        slot.queue_locked(&mut st,QueuedFrame::Message(m1));
-        slot.queue_locked(&mut st,QueuedFrame::Message(m2));
-        slot.queue_locked(&mut st,QueuedFrame::Message(m3));
-        slot.queue_locked(&mut st,QueuedFrame::Message(m4));
+        slot.queue_locked(&mut st, QueuedFrame::Message(m1));
+        slot.queue_locked(&mut st, QueuedFrame::Message(m2));
+        slot.queue_locked(&mut st, QueuedFrame::Message(m3));
+        slot.queue_locked(&mut st, QueuedFrame::Message(m4));
     }
 
     // Now lower max_message_size below decompressed length of m2.
@@ -3183,7 +3636,9 @@ fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
         message: *const i8,
         udata: *mut libc::c_void,
     ) {
-        let msg = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        let msg = unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
         let list = unsafe { &*(udata as *const Mutex<Vec<(i32, String)>>) };
         list.lock().unwrap().push((kind, msg));
     }
@@ -3199,7 +3654,8 @@ fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
     do_receive_cb(
         &peers,
         &mut peers.snapshot_with_gen(),
-        &listener_topic, &mut TopicCache::new(&listener_topic),
+        &listener_topic,
+        &mut TopicCache::new(&listener_topic),
         &internal_key,
         &is_close,
         None,
@@ -3212,23 +3668,39 @@ fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
         &mut Vec::new(),
     );
 
-    assert_eq!(*received.lock().unwrap(), vec!["ok1".to_string(), "ok3".to_string()]);
+    assert_eq!(
+        *received.lock().unwrap(),
+        vec!["ok1".to_string(), "ok3".to_string()]
+    );
     assert_eq!(slot.state.lock().unwrap().last_mess_num, 4);
     let st_list = statuses.lock().unwrap();
-    assert_eq!(st_list.len(), 2, "expected 2 dropped-frame statuses, got {:?}", *st_list);
+    assert_eq!(
+        st_list.len(),
+        2,
+        "expected 2 dropped-frame statuses, got {:?}",
+        *st_list
+    );
     assert_eq!(st_list[0].0, LNR_LISTENER_STORE_ERROR);
-    assert!(st_list[0].1.contains("#2"), "unexpected status msg: {}", st_list[0].1);
+    assert!(
+        st_list[0].1.contains("#2"),
+        "unexpected status msg: {}",
+        st_list[0].1
+    );
     assert_eq!(st_list[1].0, LNR_LISTENER_STORE_ERROR);
-    assert!(st_list[1].1.contains("#4"), "unexpected status msg: {}", st_list[1].1);
+    assert!(
+        st_list[1].1.contains("#4"),
+        "unexpected status msg: {}",
+        st_list[1].1
+    );
 }
 
 #[cfg(feature = "sqlite")]
 #[test]
 fn oversized_wire_frame_advances_cursor_emits_status_and_allows_subsequent_delivery() {
+    use crate::status::LNR_LISTENER_STORE_ERROR;
     use std::ffi::CStr;
     use std::io::Write;
     use std::net::TcpStream;
-    use crate::status::LNR_LISTENER_STORE_ERROR;
 
     struct MaxSizeGuard(usize);
     impl Drop for MaxSizeGuard {
@@ -3285,7 +3757,9 @@ fn oversized_wire_frame_advances_cursor_emits_status_and_allows_subsequent_deliv
         message: *const i8,
         udata: *mut libc::c_void,
     ) {
-        let msg = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        let msg = unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
         let list = unsafe { &*(udata as *const Mutex<Vec<(i32, String)>>) };
         list.lock().unwrap().push((kind, msg));
     }
@@ -3315,7 +3789,8 @@ fn oversized_wire_frame_advances_cursor_emits_status_and_allows_subsequent_deliv
         let oversized2 = raw_wire_frame(2, 42, 7, &vec![b'A'; 2048]);
         let ok3 = raw_wire_frame(3, 42, 7, b"same_tcp_after_first");
         let mut bad = TcpStream::connect(addr).unwrap();
-        bad.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        bad.set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
         bad.write_all(&oversized2).unwrap();
         bad.write_all(&ok3).unwrap();
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -3335,11 +3810,26 @@ fn oversized_wire_frame_advances_cursor_emits_status_and_allows_subsequent_deliv
                 break false;
             }
         };
-        assert!(closed, "a first frame that is not a hello must close the connection");
+        assert!(
+            closed,
+            "a first frame that is not a hello must close the connection"
+        );
     }
-    assert!(received.lock().unwrap().is_empty(), "nothing may be delivered");
-    assert!(statuses.lock().unwrap().is_empty(), "no status for a dropped handshake");
-    assert!(db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap_or(0) < 2);
+    assert!(
+        received.lock().unwrap().is_empty(),
+        "nothing may be delivered"
+    );
+    assert!(
+        statuses.lock().unwrap().is_empty(),
+        "no status for a dropped handshake"
+    );
+    assert!(
+        db.lock()
+            .unwrap()
+            .get_last_mess_number_for_listener(42)
+            .unwrap_or(0)
+            < 2
+    );
 
     // Bind a fresh connection with a valid #1: from now on an oversized frame belongs
     // to an established session. Case A': #2 exceeds max_message_size; listener drains
@@ -3375,10 +3865,12 @@ fn oversized_wire_frame_advances_cursor_emits_status_and_allows_subsequent_deliv
 
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
     while std::time::Instant::now() < deadline {
-        let saved = db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap_or(0);
-        if saved >= 6
-            && received.lock().unwrap().len() >= 2
-            && statuses.lock().unwrap().len() >= 3
+        let saved = db
+            .lock()
+            .unwrap()
+            .get_last_mess_number_for_listener(42)
+            .unwrap_or(0);
+        if saved >= 6 && received.lock().unwrap().len() >= 2 && statuses.lock().unwrap().len() >= 3
         {
             break;
         }
@@ -3392,10 +3884,21 @@ fn oversized_wire_frame_advances_cursor_emits_status_and_allows_subsequent_deliv
             "same_tcp_after_mid".to_string()
         ]
     );
-    assert_eq!(db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap(), 6);
+    assert_eq!(
+        db.lock()
+            .unwrap()
+            .get_last_mess_number_for_listener(42)
+            .unwrap(),
+        6
+    );
     {
         let st = statuses.lock().unwrap();
-        assert_eq!(st.len(), 3, "expected 3 dropped-frame statuses, got {:?}", *st);
+        assert_eq!(
+            st.len(),
+            3,
+            "expected 3 dropped-frame statuses, got {:?}",
+            *st
+        );
         assert_eq!(st[1].0, LNR_LISTENER_STORE_ERROR);
         assert!(st[1].1.contains("#4"), "unexpected status msg: {}", st[1].1);
         assert_eq!(st[2].0, LNR_LISTENER_STORE_ERROR);
@@ -3425,7 +3928,8 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
         udata: *mut libc::c_void,
     ) {
         let ctx = unsafe { &*(udata as *const StopCtx) };
-        let s = String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(data, size) }).into_owned();
+        let s =
+            String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(data, size) }).into_owned();
         ctx.received.lock().unwrap().push(s);
         let n = ctx.calls.fetch_add(1, Ordering::SeqCst) + 1;
         if n == 1 {
@@ -3453,23 +3957,27 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
     // Batch: valid #1, #2, #3 followed by oversized #4 in FIFO order.
     let initial_epoch = {
         let mut st = slot.state.lock().unwrap();
-        slot.queue_locked(&mut st,QueuedFrame::Message(
-            QueuedMessage::new(&slot.mempool, 7,1, b"m1", true).unwrap(),
-        ));
-        slot.queue_locked(&mut st,QueuedFrame::Message(
-            QueuedMessage::new(&slot.mempool, 7,2, b"m2", true).unwrap(),
-        ));
-        slot.queue_locked(&mut st,QueuedFrame::Message(
-            QueuedMessage::new(&slot.mempool, 7,3, b"m3", true).unwrap(),
-        ));
-        slot.queue_locked(&mut st,QueuedFrame::DroppedOversized { number_mess: 4 });
+        slot.queue_locked(
+            &mut st,
+            QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7, 1, b"m1", true).unwrap()),
+        );
+        slot.queue_locked(
+            &mut st,
+            QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7, 2, b"m2", true).unwrap()),
+        );
+        slot.queue_locked(
+            &mut st,
+            QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7, 3, b"m3", true).unwrap()),
+        );
+        slot.queue_locked(&mut st, QueuedFrame::DroppedOversized { number_mess: 4 });
         st.epoch
     };
 
     do_receive_cb(
         &peers,
         &mut peers.snapshot_with_gen(),
-        &listener_topic, &mut TopicCache::new(&listener_topic),
+        &listener_topic,
+        &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
         Some(&db),
@@ -3485,8 +3993,14 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
     assert_eq!(*ctx.received.lock().unwrap(), vec!["m1".to_string()]);
     {
         let st = slot.state.lock().unwrap();
-        assert_eq!(st.last_mess_num, 1, "cursor must not jump to #4 on mid-batch stop");
-        assert!(st.messages.is_empty(), "remaining queued frames must be drained");
+        assert_eq!(
+            st.last_mess_num, 1,
+            "cursor must not jump to #4 on mid-batch stop"
+        );
+        assert!(
+            st.messages.is_empty(),
+            "remaining queued frames must be drained"
+        );
     }
     let saved_after_stop = db
         .lock()
@@ -3503,19 +4017,22 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
     is_close.store(false, Ordering::Release);
     {
         let mut st = slot.state.lock().unwrap();
-        slot.queue_locked(&mut st,QueuedFrame::Message(
-            QueuedMessage::new(&slot.mempool, 7,2, b"m2", true).unwrap(),
-        ));
-        slot.queue_locked(&mut st,QueuedFrame::Message(
-            QueuedMessage::new(&slot.mempool, 7,3, b"m3", true).unwrap(),
-        ));
-        slot.queue_locked(&mut st,QueuedFrame::DroppedOversized { number_mess: 4 });
+        slot.queue_locked(
+            &mut st,
+            QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7, 2, b"m2", true).unwrap()),
+        );
+        slot.queue_locked(
+            &mut st,
+            QueuedFrame::Message(QueuedMessage::new(&slot.mempool, 7, 3, b"m3", true).unwrap()),
+        );
+        slot.queue_locked(&mut st, QueuedFrame::DroppedOversized { number_mess: 4 });
     }
 
     do_receive_cb(
         &peers,
         &mut peers.snapshot_with_gen(),
-        &listener_topic, &mut TopicCache::new(&listener_topic),
+        &listener_topic,
+        &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
         Some(&db),
@@ -3705,7 +4222,10 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
             d_during, d_total,
             "{step}: every status raised in log_cb is delivered at once, inside it"
         );
-        assert!(d_total >= 1, "{step}: status raised in log_cb was never delivered");
+        assert!(
+            d_total >= 1,
+            "{step}: status raised in log_cb was never delivered"
+        );
     };
 
     // 1. update_last_mess_number
@@ -3726,7 +4246,13 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
         state.status_total.load(Ordering::SeqCst),
         state.status_during_log.load(Ordering::SeqCst),
     );
-    update_last_mess_number(&peers, &mut peers.snapshot_with_gen(), &db, &read_ctx.status_emitter, &open);
+    update_last_mess_number(
+        &peers,
+        &mut peers.snapshot_with_gen(),
+        &db,
+        &read_ctx.status_emitter,
+        &open,
+    );
     check_step("update_last_mess_number", pl, pt, pd);
 
     // 2. start_session
@@ -3845,7 +4371,10 @@ fn do_receive_cb_routes_internal_handler_without_user_cb_guard() {
     );
 
     assert!(!crate::status::in_user_callback());
-    assert_eq!(*ctx.internal_payloads.lock().unwrap(), vec![b"int_ev".to_vec()]);
+    assert_eq!(
+        *ctx.internal_payloads.lock().unwrap(),
+        vec![b"int_ev".to_vec()]
+    );
     assert_eq!(*ctx.internal_in_user_cb.lock().unwrap(), vec![false]);
     assert_eq!(
         *ctx.user_payloads.lock().unwrap(),
@@ -3948,8 +4477,14 @@ fn flush_received_messages_skips_lock_when_awake_and_wakes_when_sleeping() {
     flush_received_messages(&slot, &mut flush, &wake, &peers);
 
     let (started, timed_out, elapsed) = waiter.join().unwrap();
-    assert!(started && !timed_out, "waiter was not woken (elapsed={elapsed:?})");
-    assert!(elapsed < Duration::from_millis(250), "wake took {elapsed:?}");
+    assert!(
+        started && !timed_out,
+        "waiter was not woken (elapsed={elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "wake took {elapsed:?}"
+    );
 
     // Free queued frame.
     let mut state = slot.state.lock().unwrap();
@@ -4020,10 +4555,15 @@ fn do_receive_cb_batched_handles_mixed_split_close_and_internal_frames() {
         udata: *mut libc::c_void,
     ) {
         let ctx = unsafe { &*(udata as *const Capture) };
-        let topic = unsafe { std::ffi::CStr::from_ptr(to) }.to_string_lossy().into_owned();
+        let topic = unsafe { std::ffi::CStr::from_ptr(to) }
+            .to_string_lossy()
+            .into_owned();
         let bytes = unsafe { std::slice::from_raw_parts(data, dsize) }.to_vec();
         let in_cb = crate::status::in_user_callback();
-        ctx.events.lock().unwrap().push((false, topic, in_cb, bytes));
+        ctx.events
+            .lock()
+            .unwrap()
+            .push((false, topic, in_cb, bytes));
         ctx.calls.fetch_add(1, Ordering::SeqCst);
         if let Some(flag) = &ctx.is_close {
             flag.store(true, Ordering::Release);
@@ -4117,10 +4657,23 @@ fn do_receive_cb_batched_handles_mixed_split_close_and_internal_frames() {
             (g.debug_free_len(), g.debug_free_count())
         };
         assert_eq!(after_free, (262_144, 8));
-        let got: Vec<Vec<u8>> = cap.events.lock().unwrap().iter().map(|e| e.3.clone()).collect();
+        let got: Vec<Vec<u8>> = cap
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.3.clone())
+            .collect();
         assert_eq!(
             got,
-            vec![b"one".to_vec(), b"two".to_vec(), raw_comp, big, b"seven".to_vec(), b"eight".to_vec()]
+            vec![
+                b"one".to_vec(),
+                b"two".to_vec(),
+                raw_comp,
+                big,
+                b"seven".to_vec(),
+                b"eight".to_vec()
+            ]
         );
     }
 
@@ -4175,7 +4728,13 @@ fn do_receive_cb_batched_handles_mixed_split_close_and_internal_frames() {
             (g.debug_free_len(), g.debug_free_count())
         };
         assert_eq!(after_free, (262_144, 3));
-        let got: Vec<Vec<u8>> = cap.events.lock().unwrap().iter().map(|e| e.3.clone()).collect();
+        let got: Vec<Vec<u8>> = cap
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.3.clone())
+            .collect();
         assert_eq!(got, vec![p1, p2, p3]);
     }
 
@@ -4294,4 +4853,3 @@ fn do_receive_cb_batched_handles_mixed_split_close_and_internal_frames() {
         );
     }
 }
-

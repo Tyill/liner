@@ -1,21 +1,21 @@
-use crate::store::Store;
-use crate::{UCbackIntern, UData};
 use crate::error::ErrorCode;
 use crate::listener::Listener;
 use crate::message;
-use crate::sender::{EnqueueResult, Sender};
 use crate::print_error;
+use crate::sender::{EnqueueResult, Sender};
 use crate::settings::INTERNAL_CHANNEL_TOPIC;
 use crate::status::{
     StatusCbackIntern, StatusEmitter, StatusMsg, LNR_PEER_CONNECTED, LNR_PEER_DISCONNECTED,
     LNR_PEER_SUBSCRIBED, LNR_PEER_UNSUBSCRIBED, LNR_SENDER_BUSY,
 };
+use crate::store::Store;
+use crate::{UCbackIntern, UData};
 
-use std::net::{SocketAddr, ToSocketAddrs};
 use mio::net::TcpListener;
+use std::collections::{HashMap, HashSet};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::collections::{HashMap, HashSet};
 
 #[macro_use]
 mod macros;
@@ -304,7 +304,12 @@ pub struct ClientRepr {
     lifecycle_cvar: Condvar,
     /// Lock-independent liveness snapshot updated only at `run()` / `stop()` boundaries
     /// (never held across store I/O or worker join), so `is_running()` never blocks on slow store calls.
-    liveness: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>)>>,
+    liveness: Mutex<
+        Option<(
+            Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicBool>,
+        )>,
+    >,
     status_emitter: StatusEmitter,
     /// FFI calls currently in flight on this handle; `lnr_delete_client` refuses while non-zero.
     active_calls: AtomicUsize,
@@ -433,8 +438,17 @@ fn set_fail(client_id: u64, code: ErrorCode, msg: &str) -> bool {
 
 impl Client {
     #[cfg(feature = "redis")]
-    pub fn new_redis(unique_name: &str, topic: &str, localhost: &str, redis_url: &str) -> Option<Client> {
-        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || redis_url.is_empty() {
+    pub fn new_redis(
+        unique_name: &str,
+        topic: &str,
+        localhost: &str,
+        redis_url: &str,
+    ) -> Option<Client> {
+        if unique_name.is_empty()
+            || topic.is_empty()
+            || localhost.is_empty()
+            || redis_url.is_empty()
+        {
             print_error!("Client::new_redis: empty argument");
             return None;
         }
@@ -462,7 +476,11 @@ impl Client {
         localhost: &str,
         sqlite_path: &str,
     ) -> Option<Client> {
-        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || sqlite_path.is_empty() {
+        if unique_name.is_empty()
+            || topic.is_empty()
+            || localhost.is_empty()
+            || sqlite_path.is_empty()
+        {
             print_error!("Client::new_sqlite: empty argument");
             return None;
         }
@@ -494,7 +512,11 @@ impl Client {
         localhost: &str,
         postgres_url: &str,
     ) -> Option<Client> {
-        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || postgres_url.is_empty() {
+        if unique_name.is_empty()
+            || topic.is_empty()
+            || localhost.is_empty()
+            || postgres_url.is_empty()
+        {
             print_error!("Client::new_postgres: empty argument");
             return None;
         }
@@ -516,7 +538,12 @@ impl Client {
     }
 
     #[cfg(feature = "redis")]
-    pub fn new(unique_name: &str, topic: &str, localhost: &str, redis_path: &str) -> Option<Client> {
+    pub fn new(
+        unique_name: &str,
+        topic: &str,
+        localhost: &str,
+        redis_path: &str,
+    ) -> Option<Client> {
         Client::new_redis(unique_name, topic, localhost, redis_path)
     }
 }
@@ -702,7 +729,6 @@ thread_local! {
 fn test_force_internal_subscribe_error_load() -> bool {
     FORCE_INTERNAL_SUBSCRIBE_ERR.with(|flag| flag.get())
 }
-
 
 #[cfg(test)]
 mod tests;

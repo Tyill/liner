@@ -7,7 +7,11 @@ impl Slots {
     ///
     /// `None` when the store fails: a key that cannot be registered is not trusted, and a store
     /// failing here fails again in `start_session` right after.
-    pub(super) fn attach(&mut self, hello: &Hello, ctx: &ReadCtx) -> Option<(Arc<PeerSlot>, SessionStart)> {
+    pub(super) fn attach(
+        &mut self,
+        hello: &Hello,
+        ctx: &ReadCtx,
+    ) -> Option<(Arc<PeerSlot>, SessionStart)> {
         // The store error is reported once the store lock is released: the log callback may
         // call back into the store, and so may the `status_cb` raised by the log callback.
         // The status deferral ends here for the same reason: it is not held while `log_cb` runs.
@@ -21,19 +25,23 @@ impl Slots {
         let connection_key = match registered {
             Ok(key) => key,
             Err(err) => {
-                    print_error!(&format!("couldn't register sender {}: {}", hello.name(), err));
-                    if ctx.status_emitter.is_enabled() {
-                        let err_s = err.to_string();
-                        ctx.status_emitter.emit_msg(
-                            LNR_LISTENER_STORE_ERROR,
-                            hello.topic(),
-                            "",
-                            StatusMsg::RegisterSenderHello,
-                            &[hello.name(), &err_s],
-                        );
-                    }
-                    return None;
+                print_error!(&format!(
+                    "couldn't register sender {}: {}",
+                    hello.name(),
+                    err
+                ));
+                if ctx.status_emitter.is_enabled() {
+                    let err_s = err.to_string();
+                    ctx.status_emitter.emit_msg(
+                        LNR_LISTENER_STORE_ERROR,
+                        hello.topic(),
+                        "",
+                        StatusMsg::RegisterSenderHello,
+                        &[hello.name(), &err_s],
+                    );
                 }
+                return None;
+            }
         };
         if let Some(slot) = self.entries.get(&connection_key) {
             return Some((slot.clone(), start_session(slot, ctx)));
@@ -68,12 +76,14 @@ enum PoolPause {
 /// `scratch` and `mess_buff`
 /// are the stream thread's buffers (`Conns`), reused event to event: `scratch` is the read buffer
 /// of `LISTENER_READ_BUFFER_SIZE`, `mess_buff` the queue of frames, empty on entry and on exit.
-pub(super) fn read_conn(tcp: &mut TcpStream,
-             slot: &PeerSlot,
-             frame: &mut FrameReadState,
-             scratch: &mut [u8],
-             mess_buff: &mut Vec<QueuedFrame>,
-             ctx: &ReadCtx) -> bool {
+pub(super) fn read_conn(
+    tcp: &mut TcpStream,
+    slot: &PeerSlot,
+    frame: &mut FrameReadState,
+    scratch: &mut [u8],
+    mess_buff: &mut Vec<QueuedFrame>,
+    ctx: &ReadCtx,
+) -> bool {
     let receive_thread_cvar = &ctx.shared.receive_thread_cvar;
     let mempool = &slot.mempool;
     // Read once for the frames of this call, not once per frame: a change of the internal
@@ -137,7 +147,11 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                         // The header came with the frame, read under the take of the pool that
                         // wrote its last bytes. A frame that is no message (`Shutdown`) is
                         // freed and reported by the frame reader already.
-                        FeedOutcome::Frame { mem_pos, mem_len, header } => {
+                        FeedOutcome::Frame {
+                            mem_pos,
+                            mem_len,
+                            header,
+                        } => {
                             // Every frame of a connection carries the `connection_key` of its
                             // hello-ack. One with another key is not this sender's: it is not
                             // delivered and does not move the ack cursor, and the connection is
@@ -151,7 +165,8 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                                     slot.connection_key
                                 )));
                             }
-                            let internal = is_internal_message(header.listener_topic_key, internal_topic_key);
+                            let internal =
+                                is_internal_message(header.listener_topic_key, internal_topic_key);
                             // Replay filter is for application payloads. Internal subscribe/unsubscribe
                             // events must still run after a peer restarts (message numbers reset to 1)
                             // or the same peer reconnects with a new TCP session.
@@ -159,8 +174,11 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                                 mp.free(mem_pos, mem_len);
                                 continue;
                             }
-                            if advances_ack_cursor(header.listener_topic_key, internal_topic_key, header.flags & AT_LEAST_ONCE_DELIVERY > 0)
-                                && header.number_mess > seen
+                            if advances_ack_cursor(
+                                header.listener_topic_key,
+                                internal_topic_key,
+                                header.flags & AT_LEAST_ONCE_DELIVERY > 0,
+                            ) && header.number_mess > seen
                             {
                                 seen = header.number_mess;
                             }
@@ -192,7 +210,12 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                     if let Some(line) = log {
                         print_error!(&line);
                     }
-                    flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.shared.peers);
+                    flush_received_messages(
+                        slot,
+                        mess_buff,
+                        receive_thread_cvar,
+                        &ctx.shared.peers,
+                    );
                 }
                 PoolPause::Close(log) => {
                     if let Some(line) = log {
@@ -266,20 +289,22 @@ pub(super) fn start_session(slot: &PeerSlot, ctx: &ReadCtx) -> SessionStart {
     }
 }
 
-pub(super) fn timeout_update_last_mess_number(ctime: u64, prev_time: &mut u64)->bool{
-    if ctime - *prev_time > settings::UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS{
+pub(super) fn timeout_update_last_mess_number(ctime: u64, prev_time: &mut u64) -> bool {
+    if ctime - *prev_time > settings::UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS {
         *prev_time = ctime;
         true
-    }else{
+    } else {
         false
     }
 }
 
-pub(super) fn update_last_mess_number(peers: &PeerSlots,
-                           peer_cache: &mut (Vec<Arc<PeerSlot>>, u64),
-                           db: &Mutex<dyn Store>,
-                           status_emitter: &StatusEmitter,
-                           is_close: &AtomicBool){
+pub(super) fn update_last_mess_number(
+    peers: &PeerSlots,
+    peer_cache: &mut (Vec<Arc<PeerSlot>>, u64),
+    db: &Mutex<dyn Store>,
+    status_emitter: &StatusEmitter,
+    is_close: &AtomicBool,
+) {
     let snapshot = peers.snapshot_if_stale(peer_cache);
     // (slot, ack saved, ack to save, epoch)
     let mut updates: Vec<(&PeerSlot, u64, u64, u64)> = Vec::new();
@@ -348,12 +373,13 @@ pub(super) fn update_last_mess_number(peers: &PeerSlots,
 /// Stored ack of `slot`, `None` on a store error (reported).
 fn get_last_mess_number(db: &mut dyn Store, slot: &PeerSlot, ctx: &ReadCtx) -> Option<u64> {
     let sender_topic = &slot.sender_topic;
-    match db.get_last_mess_number_for_listener(slot.connection_key){
-        Ok(num)=>{
-            Some(num)
-        },
-        Err(err)=>{
-            print_error!(&format!("couldn't get_last_mess_number_for_listener: {}", err));
+    match db.get_last_mess_number_for_listener(slot.connection_key) {
+        Ok(num) => Some(num),
+        Err(err) => {
+            print_error!(&format!(
+                "couldn't get_last_mess_number_for_listener: {}",
+                err
+            ));
             if ctx.status_emitter.is_enabled() {
                 let err_s = err.to_string();
                 ctx.status_emitter.emit_msg(
@@ -368,4 +394,3 @@ fn get_last_mess_number(db: &mut dyn Store, slot: &PeerSlot, ctx: &ReadCtx) -> O
         }
     }
 }
-

@@ -32,21 +32,26 @@ impl ClientRepr {
             return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
         }
         if !state.is_running() {
-            return client_fail!(state, 
+            return client_fail!(
+                state,
                 ErrorCode::NotRunning,
                 "you can't send_to because client not is running",
             );
         }
         if topic == self.source_topic {
-            return client_fail!(state, ErrorCode::SelfTopic, "you can't send on your own topic");
-        }
-        if data.is_empty() {
-            return client_fail!(state, ErrorCode::InvalidArg,
-                "payload empty",
+            return client_fail!(
+                state,
+                ErrorCode::SelfTopic,
+                "you can't send on your own topic"
             );
         }
+        if data.is_empty() {
+            return client_fail!(state, ErrorCode::InvalidArg, "payload empty",);
+        }
         if message::payload_exceeds_max_message_size_with(data.len(), max_msg_size) {
-            return client_fail!(state, ErrorCode::InvalidArg,
+            return client_fail!(
+                state,
+                ErrorCode::InvalidArg,
                 &format!(
                     "payload too large for max_message_size (payload {}, framed body {}, max {})",
                     data.len(),
@@ -58,17 +63,38 @@ impl ClientRepr {
         // Addresses whose connect just failed leave the cache first; then one lookup of it on
         // a warm send. On a miss the topic is greeted on demand (a peer added by address may
         // have come up since the previous call) and resolved from the store.
-        let ClientState { address_topic, related_topics, sender, lost_routes, .. } = state;
+        let ClientState {
+            address_topic,
+            related_topics,
+            sender,
+            lost_routes,
+            ..
+        } = state;
         apply_failed_routes(address_topic, lost_routes, sender.as_mut());
-        let route = match address_topic.get_mut(topic).filter(|route| !route.addrs.is_empty()) {
+        let route = match address_topic
+            .get_mut(topic)
+            .filter(|route| !route.addrs.is_empty())
+        {
             Some(route) => route,
-            None => match resolve_send_route(self, address_topic, sender, topic, at_least_once_delivery) {
-                Ok(()) => match address_topic.get_mut(topic).filter(|route| !route.addrs.is_empty()) {
-                    Some(route) => route,
-                    None => return client_fail!(state, ErrorCode::NoAddr, &format!("not found addr for topic {}", topic)),
-                },
-                Err((code, msg)) => return client_fail!(state, code, &msg),
-            },
+            None => {
+                match resolve_send_route(self, address_topic, sender, topic, at_least_once_delivery)
+                {
+                    Ok(()) => match address_topic
+                        .get_mut(topic)
+                        .filter(|route| !route.addrs.is_empty())
+                    {
+                        Some(route) => route,
+                        None => {
+                            return client_fail!(
+                                state,
+                                ErrorCode::NoAddr,
+                                &format!("not found addr for topic {}", topic)
+                            )
+                        }
+                    },
+                    Err((code, msg)) => return client_fail!(state, code, &msg),
+                }
+            }
         };
         if !route.related {
             mark_related_topic(related_topics, topic);
@@ -154,7 +180,10 @@ impl ClientRepr {
             };
             tried.insert(addr.clone());
             let sender = state.sender.as_mut().unwrap();
-            let check = if sender.prepare_route(&addr, topic).is_none_or(|route| !route.listed) {
+            let check = if sender
+                .prepare_route(&addr, topic)
+                .is_none_or(|route| !route.listed)
+            {
                 ensure_peer_route(sender, &self.db, &mut state.address_topic, topic, &addr)
             } else {
                 crate::sender::RouteCheck::Ready
@@ -192,7 +221,11 @@ impl ClientRepr {
             );
         }
         let Some(addr) = picked else {
-            if state.address_topic.get(topic).is_some_and(|route| !route.addrs.is_empty()) {
+            if state
+                .address_topic
+                .get(topic)
+                .is_some_and(|route| !route.addrs.is_empty())
+            {
                 return client_fail!(state, ErrorCode::Store, "ensure_send_route failed");
             }
             state.address_topic.remove(topic);
@@ -200,7 +233,10 @@ impl ClientRepr {
                 Some(peer) => client_fail!(
                     state,
                     ErrorCode::NoAddr,
-                    &format!("not found addr for topic {}: peer {} does not accept it", topic, peer),
+                    &format!(
+                        "not found addr for topic {}: peer {} does not accept it",
+                        topic, peer
+                    ),
                 ),
                 None => client_fail!(
                     state,
@@ -211,7 +247,16 @@ impl ClientRepr {
         };
         let addr = addr.as_str();
         let sender = state.sender.as_mut().unwrap();
-        dispatch_prepared!(addr, sender.send_to_compressed(addr, topic, data, compressed.as_deref(), at_least_once_delivery))
+        dispatch_prepared!(
+            addr,
+            sender.send_to_compressed(
+                addr,
+                topic,
+                data,
+                compressed.as_deref(),
+                at_least_once_delivery
+            )
+        )
     }
 
     pub fn send_all(&self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
@@ -224,21 +269,26 @@ impl ClientRepr {
             return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
         }
         if !state.is_running() {
-            return client_fail!(state, 
+            return client_fail!(
+                state,
                 ErrorCode::NotRunning,
                 "you can't send_all because client not is running",
             );
         }
         if topic == self.source_topic {
-            return client_fail!(state, ErrorCode::SelfTopic, "you can't send on your own topic");
-        }
-        if data.is_empty() {
-            return client_fail!(state, ErrorCode::InvalidArg,
-                "payload empty",
+            return client_fail!(
+                state,
+                ErrorCode::SelfTopic,
+                "you can't send on your own topic"
             );
         }
+        if data.is_empty() {
+            return client_fail!(state, ErrorCode::InvalidArg, "payload empty",);
+        }
         if message::payload_exceeds_max_message_size_with(data.len(), max_msg_size) {
-            return client_fail!(state, ErrorCode::InvalidArg,
+            return client_fail!(
+                state,
+                ErrorCode::InvalidArg,
                 &format!(
                     "payload too large for max_message_size (payload {}, framed body {}, max {})",
                     data.len(),
@@ -247,17 +297,38 @@ impl ClientRepr {
                 ),
             );
         }
-        let ClientState { address_topic, related_topics, sender, lost_routes, .. } = state;
+        let ClientState {
+            address_topic,
+            related_topics,
+            sender,
+            lost_routes,
+            ..
+        } = state;
         apply_failed_routes(address_topic, lost_routes, sender.as_mut());
-        let route = match address_topic.get_mut(topic).filter(|route| !route.addrs.is_empty()) {
+        let route = match address_topic
+            .get_mut(topic)
+            .filter(|route| !route.addrs.is_empty())
+        {
             Some(route) => route,
-            None => match resolve_send_route(self, address_topic, sender, topic, at_least_once_delivery) {
-                Ok(()) => match address_topic.get_mut(topic).filter(|route| !route.addrs.is_empty()) {
-                    Some(route) => route,
-                    None => return client_fail!(state, ErrorCode::NoAddr, &format!("not found addr for topic {}", topic)),
-                },
-                Err((code, msg)) => return client_fail!(state, code, &msg),
-            },
+            None => {
+                match resolve_send_route(self, address_topic, sender, topic, at_least_once_delivery)
+                {
+                    Ok(()) => match address_topic
+                        .get_mut(topic)
+                        .filter(|route| !route.addrs.is_empty())
+                    {
+                        Some(route) => route,
+                        None => {
+                            return client_fail!(
+                                state,
+                                ErrorCode::NoAddr,
+                                &format!("not found addr for topic {}", topic)
+                            )
+                        }
+                    },
+                    Err((code, msg)) => return client_fail!(state, code, &msg),
+                }
+            }
         };
         if !route.related {
             mark_related_topic(related_topics, topic);
@@ -266,12 +337,14 @@ impl ClientRepr {
         // Warm path: no lost route (an empty map or list is none) and every address is a
         // route ready for enqueue. Cached in `TopicRoute` by `(route_gen, listed_gen)`:
         // zero per-peer hash lookups or linear `listed` scans on warm sends.
-        let mut warm = lost_routes.is_empty() || lost_routes.get(topic).is_none_or(|lost| lost.is_empty());
+        let mut warm =
+            lost_routes.is_empty() || lost_routes.get(topic).is_none_or(|lost| lost.is_empty());
         if warm {
             let sender = sender.as_mut().unwrap();
             let (route_gen, listed_gen) = sender.route_and_listed_gens();
             if !route.has_valid_routes(route_gen, listed_gen) {
-                let ok = sender.prepare_routes_synced(&route.addrs, topic, &mut route.cached_routes);
+                let ok =
+                    sender.prepare_routes_synced(&route.addrs, topic, &mut route.cached_routes);
                 route.finish_routes_fill(ok, route_gen, listed_gen);
             }
             warm = route.all_listed;
@@ -296,7 +369,11 @@ impl ClientRepr {
             return res;
         }
         // Own list: addresses that refuse the topic or left the catalog are dropped from the cache.
-        let mut addrs: Vec<String> = address_topic.get(topic).map(|route| route.addrs.as_slice()).unwrap_or(&[]).to_vec();
+        let mut addrs: Vec<String> = address_topic
+            .get(topic)
+            .map(|route| route.addrs.as_slice())
+            .unwrap_or(&[])
+            .to_vec();
         // Listeners dropped from the cache by a failed connect are listeners of the topic still:
         // their copy goes to the sender slot under its own `connection_key` and waits there for
         // the reconnect (the peer's next hello-ack decides whether it takes the topic). Only a
@@ -329,11 +406,14 @@ impl ClientRepr {
                 .iter()
                 .map(|addr| {
                     if lost_kept.contains(addr)
-                        || sender.prepare_route(addr, topic).is_some_and(|route| route.listed)
+                        || sender
+                            .prepare_route(addr, topic)
+                            .is_some_and(|route| route.listed)
                     {
                         return None;
                     }
-                    let check = ensure_peer_route(sender, &self.db, &mut *address_topic, topic, addr);
+                    let check =
+                        ensure_peer_route(sender, &self.db, &mut *address_topic, topic, addr);
                     if matches!(
                         check,
                         crate::sender::RouteCheck::Refused | crate::sender::RouteCheck::UnknownAddr
@@ -353,7 +433,9 @@ impl ClientRepr {
             match checks[i] {
                 None | Some(crate::sender::RouteCheck::Ready) => {}
                 // The peer does not accept the topic (any more): not a delivery to it.
-                Some(crate::sender::RouteCheck::Refused | crate::sender::RouteCheck::UnknownAddr) => continue,
+                Some(
+                    crate::sender::RouteCheck::Refused | crate::sender::RouteCheck::UnknownAddr,
+                ) => continue,
                 Some(crate::sender::RouteCheck::Unreachable) => {
                     outcome.unreachable(addr);
                     continue;
@@ -363,8 +445,17 @@ impl ClientRepr {
                     continue;
                 }
             }
-            outcome.record(addr, sender.as_mut().unwrap().send_to_compressed(
-                addr, topic, data, compressed.as_deref(), at_least_once_delivery), track_busy);
+            outcome.record(
+                addr,
+                sender.as_mut().unwrap().send_to_compressed(
+                    addr,
+                    topic,
+                    data,
+                    compressed.as_deref(),
+                    at_least_once_delivery,
+                ),
+                track_busy,
+            );
         }
         let res = send_all_result(state, topic, &outcome);
         drop(compressed);
@@ -395,12 +486,11 @@ impl ClientRepr {
             );
         }
     }
-
 }
 
 /// What `send_all` got from its peers; feeds its result and its status lines. Starts as
 /// "nothing went wrong": a Default of `ok == false` would fail every send.
-struct SendOutcome{
+struct SendOutcome {
     ok: bool,
     saw_busy: bool,
     busy_addrs: Vec<String>,
@@ -410,13 +500,21 @@ struct SendOutcome{
     unreachable_addrs: Vec<String>,
 }
 
-impl Default for SendOutcome{
+impl Default for SendOutcome {
     fn default() -> Self {
-        SendOutcome{ ok: true, saw_busy: false, busy_addrs: Vec::new(), saw_too_large: false, enqueued: 0, unreachable: 0, unreachable_addrs: Vec::new() }
+        SendOutcome {
+            ok: true,
+            saw_busy: false,
+            busy_addrs: Vec::new(),
+            saw_too_large: false,
+            enqueued: 0,
+            unreachable: 0,
+            unreachable_addrs: Vec::new(),
+        }
     }
 }
 
-impl SendOutcome{
+impl SendOutcome {
     /// The message went to the queue of `addr` (or did not, see `res`).
     fn record(&mut self, addr: &str, res: EnqueueResult, track_busy: bool) {
         self.enqueued += 1;
@@ -449,7 +547,14 @@ impl SendOutcome{
 
 /// The result of `send_all` for what its peers answered.
 fn send_all_result(state: &ClientState, topic: &str, outcome: &SendOutcome) -> bool {
-    let SendOutcome { ok, saw_busy, saw_too_large, enqueued, unreachable, .. } = outcome;
+    let SendOutcome {
+        ok,
+        saw_busy,
+        saw_too_large,
+        enqueued,
+        unreachable,
+        ..
+    } = outcome;
     if *ok && *enqueued == 0 {
         client_fail!(
             state,
@@ -474,7 +579,11 @@ fn send_all_result(state: &ClientState, topic: &str, outcome: &SendOutcome) -> b
             "encoded payload exceeds max_message_size"
         )
     } else {
-        client_fail!(state, ErrorCode::Store, "send_all failed for one or more peers")
+        client_fail!(
+            state,
+            ErrorCode::Store,
+            "send_all failed for one or more peers"
+        )
     }
 }
 
@@ -524,7 +633,10 @@ fn resolve_send_route(
     };
     match resolved {
         ResolveAddrs::Ok => Ok(()),
-        ResolveAddrs::NoAddr => Err((ErrorCode::NoAddr, format!("not found addr for topic {}", topic))),
+        ResolveAddrs::NoAddr => Err((
+            ErrorCode::NoAddr,
+            format!("not found addr for topic {}", topic),
+        )),
         ResolveAddrs::Store(err) => Err((ErrorCode::Store, err)),
     }
 }
@@ -569,7 +681,10 @@ fn apply_failed_routes(
         }
     }
     for topic in topics_to_refresh {
-        if address_topic.get(&topic).is_some_and(|route| route.addrs.is_empty()) {
+        if address_topic
+            .get(&topic)
+            .is_some_and(|route| route.addrs.is_empty())
+        {
             address_topic.remove(&topic);
         }
     }
@@ -603,7 +718,11 @@ pub(super) fn ensure_peer_route(
     topic: &str,
     addr: &str,
 ) -> crate::sender::RouteCheck {
-    let check = sender.ensure_send_route(&mut *db.lock().unwrap_or_else(|e| e.into_inner()), addr, topic);
+    let check = sender.ensure_send_route(
+        &mut *db.lock().unwrap_or_else(|e| e.into_inner()),
+        addr,
+        topic,
+    );
     if check != crate::sender::RouteCheck::UnknownAddr {
         return check;
     }
@@ -615,11 +734,18 @@ pub(super) fn ensure_peer_route(
         RefreshResult::Ok => {}
         RefreshResult::NoAddr => return crate::sender::RouteCheck::UnknownAddr,
         RefreshResult::Store(err) => {
-            print_error!(&format!("couldn't read the addresses of topic {}: {}", topic, err));
+            print_error!(&format!(
+                "couldn't read the addresses of topic {}: {}",
+                topic, err
+            ));
             return crate::sender::RouteCheck::Error;
         }
     }
-    sender.ensure_send_route(&mut *db.lock().unwrap_or_else(|e| e.into_inner()), addr, topic)
+    sender.ensure_send_route(
+        &mut *db.lock().unwrap_or_else(|e| e.into_inner()),
+        addr,
+        topic,
+    )
 }
 
 /// Outcome of [`resolve_send_addresses`]: the route cache has the addresses of the topic (it
@@ -643,7 +769,10 @@ pub(super) fn resolve_send_addresses(
 ) -> ResolveAddrs {
     // The cache hit is answered without borrowing the record: a borrow tied to the result
     // would close the map for the miss below.
-    if address_topic.get(topic).is_some_and(|route| !route.addrs.is_empty()) {
+    if address_topic
+        .get(topic)
+        .is_some_and(|route| !route.addrs.is_empty())
+    {
         return ResolveAddrs::Ok;
     }
     address_topic.remove(topic);
@@ -671,6 +800,8 @@ pub(super) fn resolve_send_addresses(
         }
         Err(err) => return ResolveAddrs::Store(err),
     };
-    address_topic.entry(topic.to_string()).or_insert_with(|| TopicRoute::new(addrs));
+    address_topic
+        .entry(topic.to_string())
+        .or_insert_with(|| TopicRoute::new(addrs));
     ResolveAddrs::Ok
 }

@@ -52,9 +52,7 @@ fn status_msg_template(msg: StatusMsg) -> &'static str {
     match msg {
         StatusMsg::GetLastMessNumber => "get_last_mess_number_for_sender: {}",
         StatusMsg::LoadMessagesForSender => "load_messages_for_sender {}: {}",
-        StatusMsg::LoadLastMessageForSender => {
-            "load_last_message_for_sender connection_key {}: {}"
-        }
+        StatusMsg::LoadLastMessageForSender => "load_last_message_for_sender connection_key {}: {}",
         StatusMsg::TcpConnectFailed => "tcp connect failed: {} {}",
         StatusMsg::TopicNotListedByPeer => {
             "message #{} dropped: its topic is not in the peer's hello-ack"
@@ -62,12 +60,8 @@ fn status_msg_template(msg: StatusMsg) -> &'static str {
         StatusMsg::WriteFailed => "write failed: {}",
         StatusMsg::FlushFailed => "flush failed: {} {} {}",
         StatusMsg::StreamClosed => "stream closed: {}",
-        StatusMsg::GetLastMessNumberConnKey => {
-            "get_last_mess_number_for_sender connection_key {}"
-        }
-        StatusMsg::SaveMessagesFromSender => {
-            "save_messages_from_sender connection_key {}: {}"
-        }
+        StatusMsg::GetLastMessNumberConnKey => "get_last_mess_number_for_sender connection_key {}",
+        StatusMsg::SaveMessagesFromSender => "save_messages_from_sender connection_key {}: {}",
         StatusMsg::SetLastMessNumberFromListener => {
             "set_last_mess_number_from_listener connection_key {}: {}"
         }
@@ -75,9 +69,7 @@ fn status_msg_template(msg: StatusMsg) -> &'static str {
         StatusMsg::RegisterSenderHello => "register sender hello {}: {}",
         StatusMsg::SetSenderTopicByConnectionKey => "set_sender_topic conn_key {}: {}",
         StatusMsg::SendQueueFull => "send queue full",
-        StatusMsg::ListenerFrameDropped => {
-            "dropped invalid frame #{} (connection_key {}): {}"
-        }
+        StatusMsg::ListenerFrameDropped => "dropped invalid frame #{} (connection_key {}): {}",
     }
 }
 
@@ -279,7 +271,11 @@ impl StatusEmitter {
         let mut flag = flag;
         loop {
             let batch = std::mem::take(
-                &mut *self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()),
+                &mut *self
+                    .shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()),
             );
             if !batch.is_empty() {
                 self.shared.queued.fetch_sub(batch.len(), Ordering::Relaxed);
@@ -378,12 +374,7 @@ impl StatusEmitter {
             let (slot_key, depth) = slot.get();
             slot_key == key && depth != 0
         }) || (DEFER_LEN.with(|len| len.get() != 0)
-            && DEFER_DEPTH.with(|depth| {
-                depth
-                    .borrow()
-                    .iter()
-                    .any(|(k, n)| *k == key && *n != 0)
-            }))
+            && DEFER_DEPTH.with(|depth| depth.borrow().iter().any(|(k, n)| *k == key && *n != 0)))
     }
 
     /// Whether a status may be waiting in the queue. Only errs towards `true`: the end of a
@@ -392,7 +383,6 @@ impl StatusEmitter {
         self.shared.queued.load(Ordering::Relaxed) != 0
     }
 }
-
 
 /// Ends the deferral of this emitter on this thread. The outermost guard delivers the queued
 /// statuses; the lock that required the deferral is released by then (the guard is dropped
@@ -740,7 +730,10 @@ mod tests {
         // The callback runs on the worker until `release` is dropped.
         assert!(!emitter.set_callback(None, UData::null()));
         assert!(!emitter.set_callback(Some(gated_cb), UData::null()));
-        assert!(emitter.is_enabled(), "a refused clear leaves the callback in place");
+        assert!(
+            emitter.is_enabled(),
+            "a refused clear leaves the callback in place"
+        );
 
         drop(release);
         drop(worker);
@@ -784,7 +777,10 @@ mod tests {
         let inner = enter_user_callback();
         assert!(in_user_callback());
         drop(inner);
-        assert!(in_user_callback(), "inner guard dropped, outer still running");
+        assert!(
+            in_user_callback(),
+            "inner guard dropped, outer still running"
+        );
         drop(outer);
         assert!(!in_user_callback());
     }
@@ -824,9 +820,15 @@ mod tests {
         CALLS.fetch_add(1, Ordering::SeqCst);
         // SAFETY: `udata` is a `*const StatusEmitter` to a live local of the test.
         let emitter = unsafe { &*(udata as *const StatusEmitter) };
-        let topic = unsafe { CStr::from_ptr(topic) }.to_string_lossy().into_owned();
-        let peer = unsafe { CStr::from_ptr(peer) }.to_string_lossy().into_owned();
-        let message = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        let topic = unsafe { CStr::from_ptr(topic) }
+            .to_string_lossy()
+            .into_owned();
+        let peer = unsafe { CStr::from_ptr(peer) }
+            .to_string_lossy()
+            .into_owned();
+        let message = unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
         emitter.emit(kind + 1, &topic, &peer, &message);
     }
 
@@ -840,11 +842,19 @@ mod tests {
         );
 
         emitter.emit(1, "topic", "peer", "message");
-        assert_eq!(CALLS.load(Ordering::SeqCst), 1, "nested emit must not re-enter status_cb");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            1,
+            "nested emit must not re-enter status_cb"
+        );
         assert!(!in_user_callback());
 
         emitter.emit(1, "topic", "peer", "message");
-        assert_eq!(CALLS.load(Ordering::SeqCst), 2, "guard is released after the callback returns");
+        assert_eq!(
+            CALLS.load(Ordering::SeqCst),
+            2,
+            "guard is released after the callback returns"
+        );
     }
 
     /// Kinds delivered to `noting_cb`, in delivery order. One per test, passed as the `UData`
@@ -922,7 +932,11 @@ mod tests {
         drop(ga);
         let gb2 = b.defer();
         drop(gb2);
-        assert_eq!(noted_kinds(&noted), Vec::<i32>::new(), "`gb1` is still held");
+        assert_eq!(
+            noted_kinds(&noted),
+            Vec::<i32>::new(),
+            "`gb1` is still held"
+        );
         drop(gb1);
         assert_eq!(noted_kinds(&noted), vec![2]);
         assert!(!in_user_callback());
@@ -996,7 +1010,11 @@ mod tests {
             delivered_kinds()
         );
         other.emit(9, "topic", "peer", "message");
-        assert_eq!(delivered_kinds(), vec![9], "another client's callback runs as usual");
+        assert_eq!(
+            delivered_kinds(),
+            vec![9],
+            "another client's callback runs as usual"
+        );
 
         go_tx.send(()).expect("worker is waiting for the answer");
         worker.join().expect("status_cb must not unwind");
@@ -1008,7 +1026,11 @@ mod tests {
 
         // The callback returned and the queue is empty: the flag is released.
         emitter.emit(4, "topic", "peer", "message");
-        assert_eq!(delivered_kinds(), vec![9, 1, 2, 3, 4], "statuses are delivered as usual");
+        assert_eq!(
+            delivered_kinds(),
+            vec![9, 1, 2, 3, 4],
+            "statuses are delivered as usual"
+        );
     }
 
     use super::junction_hooks::{self, Junction};
@@ -1201,7 +1223,11 @@ mod tests {
             "status_cb ran on two threads at once"
         );
         for (thread, counter) in PER_KIND.iter().enumerate() {
-            assert_eq!(counter.load(Ordering::SeqCst), PER_THREAD, "thread {thread}: a status was lost");
+            assert_eq!(
+                counter.load(Ordering::SeqCst),
+                PER_THREAD,
+                "thread {thread}: a status was lost"
+            );
         }
     }
 

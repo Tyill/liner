@@ -1,5 +1,5 @@
-use std::ffi::CStr;
 use super::*;
+use std::ffi::CStr;
 
 /// Whether a frame's topic is the listener's internal one. `internal_topic_key` is the key of
 /// that topic as read once for a pass or a read (`< 0`: there is none).
@@ -13,7 +13,11 @@ pub(super) fn is_internal_message(listener_topic_key: i32, internal_topic_key: i
 /// `subscribed`/`unsubscribed`) must advance it so the sender can ack and
 /// evict them from `unacked` / persistent store.
 #[inline]
-pub(super) fn advances_ack_cursor(listener_topic_key: i32, internal_topic_key: i32, at_least_once: bool) -> bool {
+pub(super) fn advances_ack_cursor(
+    listener_topic_key: i32,
+    internal_topic_key: i32,
+    at_least_once: bool,
+) -> bool {
     !is_internal_message(listener_topic_key, internal_topic_key) || at_least_once
 }
 
@@ -76,20 +80,22 @@ fn report_dropped_frame(
 
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn do_receive_cb(peers: &PeerSlots,
-                 peer_cache: &mut (Vec<Arc<PeerSlot>>, u64),
-                 listener_topic: &super::TopicTable,
-                 topic_cache: &mut super::TopicCache,
-                 internal_topic_key: &AtomicI32,
-                 is_close: &AtomicBool,
-                 db: Option<&Mutex<dyn Store>>,
-                 status_emitter: Option<&StatusEmitter>,
-                 receive_cb: UCbackIntern,
-                 buff_data: &mut Vec<u8>,
-                 decomp_scratch: &mut Vec<u8>,
-                 udata: &UData,
-                 internal_handler: Option<(InternalReceiveCb, *mut libc::c_void)>,
-                 batch: &mut Vec<QueuedFrame>) {
+pub(super) fn do_receive_cb(
+    peers: &PeerSlots,
+    peer_cache: &mut (Vec<Arc<PeerSlot>>, u64),
+    listener_topic: &super::TopicTable,
+    topic_cache: &mut super::TopicCache,
+    internal_topic_key: &AtomicI32,
+    is_close: &AtomicBool,
+    db: Option<&Mutex<dyn Store>>,
+    status_emitter: Option<&StatusEmitter>,
+    receive_cb: UCbackIntern,
+    buff_data: &mut Vec<u8>,
+    decomp_scratch: &mut Vec<u8>,
+    udata: &UData,
+    internal_handler: Option<(InternalReceiveCb, *mut libc::c_void)>,
+    batch: &mut Vec<QueuedFrame>,
+) {
     let mut ready = Vec::new();
     do_receive_cb_batched(
         peers,
@@ -111,21 +117,23 @@ pub(super) fn do_receive_cb(peers: &PeerSlots,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn do_receive_cb_batched(peers: &PeerSlots,
-                 peer_cache: &mut (Vec<Arc<PeerSlot>>, u64),
-                 listener_topic: &super::TopicTable,
-                 topic_cache: &mut super::TopicCache,
-                 internal_topic_key: &AtomicI32,
-                 is_close: &AtomicBool,
-                 db: Option<&Mutex<dyn Store>>,
-                 status_emitter: Option<&StatusEmitter>,
-                 receive_cb: UCbackIntern,
-                 buff_data: &mut Vec<u8>,
-                 decomp_scratch: &mut Vec<u8>,
-                 udata: &UData,
-                 internal_handler: Option<(InternalReceiveCb, *mut libc::c_void)>,
-                 batch: &mut Vec<QueuedFrame>,
-                 ready: &mut Vec<ReadyFrame>){
+pub(super) fn do_receive_cb_batched(
+    peers: &PeerSlots,
+    peer_cache: &mut (Vec<Arc<PeerSlot>>, u64),
+    listener_topic: &super::TopicTable,
+    topic_cache: &mut super::TopicCache,
+    internal_topic_key: &AtomicI32,
+    is_close: &AtomicBool,
+    db: Option<&Mutex<dyn Store>>,
+    status_emitter: Option<&StatusEmitter>,
+    receive_cb: UCbackIntern,
+    buff_data: &mut Vec<u8>,
+    decomp_scratch: &mut Vec<u8>,
+    udata: &UData,
+    internal_handler: Option<(InternalReceiveCb, *mut libc::c_void)>,
+    batch: &mut Vec<QueuedFrame>,
+    ready: &mut Vec<ReadyFrame>,
+) {
     if is_close.load(Ordering::Acquire) {
         return;
     }
@@ -283,7 +291,8 @@ pub(super) fn do_receive_cb_batched(peers: &PeerSlots,
                     // No table lock is held while callbacks run: the topic comes from the
                     // receive thread's copy of the table. The callback can be slow, and
                     // subscribe/unsubscribe must not wait for it.
-                    if let Some(topic_to) = topic_cache.topic(listener_topic, m.listener_topic_key) {
+                    if let Some(topic_to) = topic_cache.topic(listener_topic, m.listener_topic_key)
+                    {
                         let decoded = m.take_data_result(&slot.mempool, buff_data, decomp_scratch);
                         match decoded {
                             Ok(mlen) => {
@@ -321,9 +330,7 @@ pub(super) fn do_receive_cb_batched(peers: &PeerSlots,
                         // still moves past it.
                         print_error!(&format!(
                             "frame #{} (connection_key {}) dropped: topic_key {} is not subscribed",
-                            m_num,
-                            slot.connection_key,
-                            m.listener_topic_key
+                            m_num, slot.connection_key, m.listener_topic_key
                         ));
                         // Important: always free the message, even if it won't be delivered.
                         m.free(&slot.mempool);
@@ -445,4 +452,3 @@ pub(super) fn drop_oversized_frame(
         }
     }
 }
-

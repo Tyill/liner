@@ -113,9 +113,7 @@ fn save_mess_to_db_reports_store_errors_without_the_store_lock() {
     let mempool = Arc::new(Mutex::new(Mempool::new()));
     let mempools: Arc<Mutex<MempoolList>> = Arc::new(Mutex::new(vec![mempool.clone()]));
     let emitter = StatusEmitter::new();
-    let db_ptr = || {
-        crate::UData((&db as *const Arc<Mutex<dyn Store>>) as *mut libc::c_void)
-    };
+    let db_ptr = || crate::UData((&db as *const Arc<Mutex<dyn Store>>) as *mut libc::c_void);
     emitter.set_callback(Some(lock_store_from_status_cb), db_ptr());
     crate::log::set_log_cb(Some(lock_store_from_log_cb), db_ptr());
     let save = || {
@@ -129,7 +127,11 @@ fn save_mess_to_db_reports_store_errors_without_the_store_lock() {
         .execute("DROP TABLE conn_mess_number", [])
         .unwrap();
     save();
-    assert_eq!(STATUSES.load(Ordering::SeqCst), 1, "the unreadable ack is not reported");
+    assert_eq!(
+        STATUSES.load(Ordering::SeqCst),
+        1,
+        "the unreadable ack is not reported"
+    );
     assert!(
         LOG_LINES.load(Ordering::SeqCst) >= 1,
         "the unreadable ack is not logged"
@@ -145,8 +147,15 @@ fn save_mess_to_db_reports_store_errors_without_the_store_lock() {
         .execute_batch("DROP TABLE conn_messages")
         .unwrap();
     save();
-    assert_eq!(STATUSES.load(Ordering::SeqCst), 3, "the failed save is not reported");
-    assert!(LOG_LINES.load(Ordering::SeqCst) >= 3, "the failed save is not logged");
+    assert_eq!(
+        STATUSES.load(Ordering::SeqCst),
+        3,
+        "the failed save is not reported"
+    );
+    assert!(
+        LOG_LINES.load(Ordering::SeqCst) >= 3,
+        "the failed save is not logged"
+    );
     assert!(
         STORE_FREE.load(Ordering::SeqCst),
         "a callback ran while the thread reporting the store error held the store lock"
@@ -246,12 +255,13 @@ fn replaced_live_connection_is_armed_for_writing_again() {
     let mut poll = mio::Poll::new().unwrap();
     {
         let s = &mut streams[0];
-        poll.registry().register(
-            s.stream.as_mut().unwrap(),
-            mio::Token(0),
-            mio::Interest::READABLE | mio::Interest::WRITABLE,
-        )
-        .unwrap();
+        poll.registry()
+            .register(
+                s.stream.as_mut().unwrap(),
+                mio::Token(0),
+                mio::Interest::READABLE | mio::Interest::WRITABLE,
+            )
+            .unwrap();
     }
     *ctx.addrs_new.lock().unwrap() = vec![Address {
         ix: 0,
@@ -271,7 +281,10 @@ fn replaced_live_connection_is_armed_for_writing_again() {
             write_interest: vec![true],
         };
         super::write::drive_connects(&mut io, &mut streams, &ctx, Duration::from_secs(5));
-        assert!(ctx.failed_addrs.lock().unwrap().is_empty(), "the connect failed");
+        assert!(
+            ctx.failed_addrs.lock().unwrap().is_empty(),
+            "the connect failed"
+        );
         {
             let s = &streams[0];
             let now = s.stream.as_ref().unwrap().peer_addr().unwrap().to_string();
@@ -282,7 +295,8 @@ fn replaced_live_connection_is_armed_for_writing_again() {
     }
 
     let mut events = mio::Events::with_capacity(64);
-    poll.poll(&mut events, Some(Duration::from_millis(300))).unwrap();
+    poll.poll(&mut events, Some(Duration::from_millis(300)))
+        .unwrap();
     drop(hold_tx);
     answer.join().unwrap();
     assert!(
@@ -299,10 +313,14 @@ fn write_stream_sends_message_and_clears_queue_for_at_most_once() {
     let addr = listener.local_addr().unwrap();
 
     let client = StdTcpStream::connect(addr).unwrap();
-    client.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
 
     let (server, _) = listener.accept().unwrap();
-    server.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+    server
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
 
     let mempool = Arc::new(Mutex::new(Mempool::new()));
     let messages = Mutex::new(vec![VecDeque::new()]);
@@ -338,7 +356,13 @@ fn write_stream_sends_message_and_clears_queue_for_at_most_once() {
     };
     let mut stream = ws;
 
-    write_step(&mut stream, &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+    write_step(
+        &mut stream,
+        &messages,
+        &mempools,
+        &StatusEmitter::new(),
+        &mut Vec::new(),
+    );
 
     assert!(
         wait_until(Duration::from_secs(1), || {
@@ -349,8 +373,12 @@ fn write_stream_sends_message_and_clears_queue_for_at_most_once() {
 
     let recv_mempool = Arc::new(Mutex::new(Mempool::new()));
     let mut shutdown = false;
-    let received = Message::from_stream(&recv_mempool, &mut client.try_clone().unwrap(), &mut shutdown)
-        .expect("expected one message");
+    let received = Message::from_stream(
+        &recv_mempool,
+        &mut client.try_clone().unwrap(),
+        &mut shutdown,
+    )
+    .expect("expected one message");
     assert!(!shutdown);
     assert_eq!(received.number_mess, 1);
     assert_eq!(received.listener_topic_key, 42);
@@ -358,7 +386,9 @@ fn write_stream_sends_message_and_clears_queue_for_at_most_once() {
 
     let mut out = Vec::new();
     let mut scratch = Vec::new();
-    let len = received.get_data(&recv_mempool, &mut out, &mut scratch).unwrap();
+    let len = received
+        .get_data(&recv_mempool, &mut out, &mut scratch)
+        .unwrap();
     assert_eq!(&out[..len], b"hello");
 
     // For "at most once" we should not requeue the message after successful send.
@@ -375,10 +405,14 @@ fn write_stream_keeps_message_in_queue_for_at_least_once_until_confirmed() {
     let addr = listener.local_addr().unwrap();
 
     let client = StdTcpStream::connect(addr).unwrap();
-    client.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
 
     let (server, _) = listener.accept().unwrap();
-    server.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+    server
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
 
     let mempool = Arc::new(Mutex::new(Mempool::new()));
     let messages = Mutex::new(vec![VecDeque::new()]);
@@ -415,7 +449,13 @@ fn write_stream_keeps_message_in_queue_for_at_least_once_until_confirmed() {
     };
     let mut stream = ws;
 
-    write_step(&mut stream, &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+    write_step(
+        &mut stream,
+        &messages,
+        &mempools,
+        &StatusEmitter::new(),
+        &mut Vec::new(),
+    );
 
     assert!(
         wait_until(Duration::from_secs(1), || {
@@ -427,14 +467,21 @@ fn write_stream_keeps_message_in_queue_for_at_least_once_until_confirmed() {
     // The data is actually sent over the wire.
     let recv_mempool = Arc::new(Mutex::new(Mempool::new()));
     let mut shutdown = false;
-    let received = Message::from_stream(&recv_mempool, &mut client.try_clone().unwrap(), &mut shutdown)
-        .expect("expected one message");
+    let received = Message::from_stream(
+        &recv_mempool,
+        &mut client.try_clone().unwrap(),
+        &mut shutdown,
+    )
+    .expect("expected one message");
     assert!(!shutdown);
     assert_eq!(received.number_mess, 1);
 
     // But for at-least-once delivery, the message is held as unacked until confirmed,
     // outside the send slot.
-    assert!(messages.lock().unwrap()[0].is_empty(), "send slot holds only unsent messages");
+    assert!(
+        messages.lock().unwrap()[0].is_empty(),
+        "send slot holds only unsent messages"
+    );
     assert_eq!(stream.unacked.len(), 1, "expected message held until ACK");
     received.free(&recv_mempool);
     free_write_stream(&mut stream, &mempool);
@@ -447,7 +494,9 @@ fn max_send_queue_counts_unacked_messages() {
     let addr = listener.local_addr().unwrap();
     let _client = StdTcpStream::connect(addr).unwrap();
     let (server, _) = listener.accept().unwrap();
-    server.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+    server
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
 
     let mut raw_db = crate::store::sqlite::Sqlite::new("tx_unacked", ":memory:").unwrap();
     raw_db.set_source_topic("tx_unacked");
@@ -531,10 +580,14 @@ fn write_stream_clears_at_least_once_after_confirmed_last_mess_number() {
     let addr = listener.local_addr().unwrap();
 
     let client = StdTcpStream::connect(addr).unwrap();
-    client.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
 
     let (server, _) = listener.accept().unwrap();
-    server.set_write_timeout(Some(Duration::from_millis(500))).unwrap();
+    server
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
 
     let mempool = Arc::new(Mutex::new(Mempool::new()));
     let messages = Mutex::new(vec![VecDeque::new()]);
@@ -571,7 +624,13 @@ fn write_stream_clears_at_least_once_after_confirmed_last_mess_number() {
     let mut stream = ws;
 
     // First attempt sends the message but keeps it queued (at-least-once, not yet confirmed).
-    write_step(&mut stream, &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+    write_step(
+        &mut stream,
+        &messages,
+        &mempools,
+        &StatusEmitter::new(),
+        &mut Vec::new(),
+    );
     assert!(
         wait_until(Duration::from_secs(1), || {
             let s = &stream;
@@ -584,9 +643,12 @@ fn write_stream_clears_at_least_once_after_confirmed_last_mess_number() {
     // but keeps the TCP socket state clean).
     let recv_mempool = Arc::new(Mutex::new(Mempool::new()));
     let mut shutdown = false;
-    let received =
-        Message::from_stream(&recv_mempool, &mut client.try_clone().unwrap(), &mut shutdown)
-            .expect("expected one message");
+    let received = Message::from_stream(
+        &recv_mempool,
+        &mut client.try_clone().unwrap(),
+        &mut shutdown,
+    )
+    .expect("expected one message");
     assert!(!shutdown);
     assert_eq!(received.number_mess, 1);
     received.free(&recv_mempool);
@@ -594,7 +656,13 @@ fn write_stream_clears_at_least_once_after_confirmed_last_mess_number() {
     // Second message: the write must not rescan the unacked one.
     let mess = Message::new(&mempool, 999, 7, 2, b"ack-me-2", true).unwrap();
     messages.lock().unwrap()[0] = VecDeque::from(vec![mess]);
-    write_step(&mut stream, &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+    write_step(
+        &mut stream,
+        &messages,
+        &mempools,
+        &StatusEmitter::new(),
+        &mut Vec::new(),
+    );
     assert!(
         wait_until(Duration::from_secs(1), || {
             let s = &stream;
@@ -609,11 +677,17 @@ fn write_stream_clears_at_least_once_after_confirmed_last_mess_number() {
     // Simulate confirmation from receiver (store update) covering only the first message.
     let mut freed = Vec::new();
     stream.apply_ack(1, &mut freed);
-    assert_eq!(freed.iter().map(|m| m.number_mess).collect::<Vec<_>>(), vec![1]);
+    assert_eq!(
+        freed.iter().map(|m| m.number_mess).collect::<Vec<_>>(),
+        vec![1]
+    );
     Message::free_all(&mut freed, &mempool);
     let s = &stream;
     assert_eq!(s.last_mess_number, 1);
-    assert_eq!(s.unacked.iter().map(|m| m.number_mess).collect::<Vec<_>>(), vec![2]);
+    assert_eq!(
+        s.unacked.iter().map(|m| m.number_mess).collect::<Vec<_>>(),
+        vec![2]
+    );
     free_write_stream(&mut stream, &mempool);
 }
 
@@ -655,15 +729,24 @@ fn write_failure_returns_unacked_to_send_slot_in_order() {
         mempool: None,
         unacked_count: Arc::new(SlotCount::default()),
     };
-    ws.unacked.push_back(Message::new(&mempool, 5, 7, 1, b"sent", true).unwrap());
+    ws.unacked
+        .push_back(Message::new(&mempool, 5, 7, 1, b"sent", true).unwrap());
     let mut stream = ws;
     messages.lock().unwrap()[0] =
-        VecDeque::from(vec![Message::new(&mempool, 5, 7, 2, b"queued", true).unwrap()]);
+        VecDeque::from(vec![
+            Message::new(&mempool, 5, 7, 2, b"queued", true).unwrap()
+        ]);
 
     // The peer's close is seen by a read, or by the write after it: both end in a close.
     assert!(
         wait_until(Duration::from_secs(2), || {
-            write_step(&mut stream, &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+            write_step(
+                &mut stream,
+                &messages,
+                &mempools,
+                &StatusEmitter::new(),
+                &mut Vec::new(),
+            );
             let s = &stream;
             !s.is_active && s.has_close_request
         }),
@@ -674,7 +757,11 @@ fn write_failure_returns_unacked_to_send_slot_in_order() {
         .iter()
         .map(|m| m.number_mess)
         .collect();
-    assert_eq!(slot, vec![1, 2], "unacked go back ahead of unsent for check_streams_close");
+    assert_eq!(
+        slot,
+        vec![1, 2],
+        "unacked go back ahead of unsent for check_streams_close"
+    );
     free_slot_messages(&messages, &mempools);
 }
 
@@ -918,8 +1005,7 @@ fn pong_of_a_stream_with_unacked_is_read_by_the_poll_not_by_the_update() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn update_last_mess_number_keeps_the_ping_wait_while_the_socket_is_silent() {
-    let (silent_peer, mut streams, db, messages, mempools) =
-        unacked_stream_waiting_for_a_pong();
+    let (silent_peer, mut streams, db, messages, mempools) = unacked_stream_waiting_for_a_pong();
     let since = streams[0]
         .pong_wait_since
         .expect("the stream waits for a pong");
@@ -1096,8 +1182,17 @@ fn write_task_renews_the_silence_timer_and_leaves_the_pong_to_the_poll() {
     // `free` is the caller's, one for the thread: the step itself returns to the pool what it
     // is through with (here the at-most-once message).
     let mut free = Vec::new();
-    write_step(&mut streams[0], &messages, &mempools, &StatusEmitter::new(), &mut free);
-    assert!(free.is_empty(), "the step leaves nothing in the caller's `free`");
+    write_step(
+        &mut streams[0],
+        &messages,
+        &mempools,
+        &StatusEmitter::new(),
+        &mut free,
+    );
+    assert!(
+        free.is_empty(),
+        "the step leaves nothing in the caller's `free`"
+    );
     assert!(
         wait_until(Duration::from_secs(1), || {
             let stream = &streams[0];
@@ -1140,7 +1235,10 @@ fn peer_closed_sees_a_reset_connection() {
     let client = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (server, _) = listener.accept().unwrap();
     let mut server = registered(server);
-    let linger = libc::linger { l_onoff: 1, l_linger: 0 };
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
     let rc = unsafe {
         libc::setsockopt(
             client.as_raw_fd(),
@@ -1171,7 +1269,9 @@ fn closed_peer_is_reported_by_the_poll_for_every_stream_and_not_by_the_update() 
         let (server, _) = listener.accept().unwrap();
         drop(client);
         let mut server = registered(server);
-        assert!(wait_until(Duration::from_secs(2), || read_pongs(&mut server)
+        assert!(wait_until(Duration::from_secs(2), || read_pongs(
+            &mut server
+        )
             == SocketRead::Closed));
         server
     };
@@ -1191,7 +1291,8 @@ fn closed_peer_is_reported_by_the_poll_for_every_stream_and_not_by_the_update() 
         ws.is_closed = false;
         ws.has_close_request = false;
         if unacked {
-            ws.unacked.push_back(Message::new(&mempool, key, 1, 5, b"sent", true).unwrap());
+            ws.unacked
+                .push_back(Message::new(&mempool, key, 1, 5, b"sent", true).unwrap());
             ws.sync_unacked_count();
         }
         ws
@@ -1255,7 +1356,9 @@ fn peer_readable_requests_close_of_an_idle_stream_whose_peer_closed() {
     ws_closed.stream = Some(closed_server);
     ws_closed.is_closed = false;
     ws_closed.has_close_request = false;
-    ws_closed.unacked.push_back(Message::new(&mempool, 11, 1, 5, b"sent", true).unwrap());
+    ws_closed
+        .unacked
+        .push_back(Message::new(&mempool, 11, 1, 5, b"sent", true).unwrap());
     ws_closed.sync_unacked_count();
     let mut ws_live = WriteStream::new();
     ws_live.ix = 1;
@@ -1263,7 +1366,9 @@ fn peer_readable_requests_close_of_an_idle_stream_whose_peer_closed() {
     ws_live.stream = Some(registered(live_server));
     ws_live.is_closed = false;
     ws_live.has_close_request = false;
-    ws_live.unacked.push_back(Message::new(&mempool, 22, 1, 5, b"sent", true).unwrap());
+    ws_live
+        .unacked
+        .push_back(Message::new(&mempool, 22, 1, 5, b"sent", true).unwrap());
     ws_live.sync_unacked_count();
     let mut streams: WriteStreamList = vec![ws_closed, ws_live];
     let messages = Mutex::new((0..2).map(|_| VecDeque::new()).collect::<Vec<_>>());
@@ -1339,12 +1444,21 @@ fn peer_readable_closes_an_idle_stream_whose_peer_closed_before_writing() {
         mempool: None,
         unacked_count: Arc::new(SlotCount::default()),
     };
-    ws.unacked.push_back(Message::new(&mempool, 5, 7, 1, b"sent", true).unwrap());
+    ws.unacked
+        .push_back(Message::new(&mempool, 5, 7, 1, b"sent", true).unwrap());
     let ws = ws;
     messages.lock().unwrap()[0] =
-        VecDeque::from(vec![Message::new(&mempool, 5, 7, 2, b"queued", true).unwrap()]);
+        VecDeque::from(vec![
+            Message::new(&mempool, 5, 7, 2, b"queued", true).unwrap()
+        ]);
     let mut streams: WriteStreamList = vec![ws];
-    write_step(&mut streams[0], &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+    write_step(
+        &mut streams[0],
+        &messages,
+        &mempools,
+        &StatusEmitter::new(),
+        &mut Vec::new(),
+    );
     assert!(
         !streams[0].has_close_request,
         "the write step does not see the peer's close: it takes no socket"
@@ -1389,7 +1503,8 @@ fn close_streams_saves_the_frame_a_blocked_write_left_and_the_rest() {
     let messages = Mutex::new(vec![VecDeque::new()]);
     let mempools = Mutex::new(vec![mempool.clone()]);
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
-        crate::store::sqlite::Sqlite::new("sender_close_test", ":memory:").unwrap()));
+        crate::store::sqlite::Sqlite::new("sender_close_test", ":memory:").unwrap(),
+    ));
 
     let mut ws = WriteStream::new();
     ws.connection_key = 5;
@@ -1410,30 +1525,49 @@ fn close_streams_saves_the_frame_a_blocked_write_left_and_the_rest() {
     // Steps go on until the buffers of both ends are full: then a frame waits for room.
     assert!(
         wait_until(Duration::from_secs(5), || {
-            write_step(&mut streams[0], &ctx.messages, &ctx.mempools, &StatusEmitter::new(), &mut Vec::new());
+            write_step(
+                &mut streams[0],
+                &ctx.messages,
+                &ctx.mempools,
+                &StatusEmitter::new(),
+                &mut Vec::new(),
+            );
             streams[0].is_active || ctx.messages.lock().unwrap()[0].is_empty()
         }),
         "write_step ran out of time"
     );
     {
         let s = &streams[0];
-        assert!(s.is_active, "a frame the socket took in part waits with the connection");
+        assert!(
+            s.is_active,
+            "a frame the socket took in part waits with the connection"
+        );
         assert!(!s.write_buf.is_empty());
     }
     let slot: Vec<u64> = ctx.messages.lock().unwrap()[0]
         .iter()
         .map(|m| m.number_mess)
         .collect();
-    assert!(!slot.is_empty(), "the messages the step did not reach are back in the slot");
+    assert!(
+        !slot.is_empty(),
+        "the messages the step did not reach are back in the slot"
+    );
 
     ctx.slot_connection_keys = Mutex::new(vec![5]);
     close_streams(&mut streams, &ctx);
 
     let s = &streams[0];
     assert!(!s.is_active, "nothing is left in flight");
-    assert!(s.write_buf.is_empty(), "the frame in part is void with the connection");
+    assert!(
+        s.write_buf.is_empty(),
+        "the frame in part is void with the connection"
+    );
     let _ = s;
-    let mut saved = db.lock().unwrap().load_messages_for_sender(&mempool, 5).unwrap();
+    let mut saved = db
+        .lock()
+        .unwrap()
+        .load_messages_for_sender(&mempool, 5)
+        .unwrap();
     let nums: Vec<u64> = saved.iter().map(|m| m.number_mess).collect();
     assert_eq!(
         nums,
@@ -1459,7 +1593,8 @@ fn abort_pending_gives_the_frame_back_and_publishes_the_slot_count() {
     let messages = Mutex::new(vec![VecDeque::new()]);
     let mempools = Mutex::new(vec![mempool.clone()]);
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
-        crate::store::sqlite::Sqlite::new("sender_abort_test", ":memory:").unwrap()));
+        crate::store::sqlite::Sqlite::new("sender_abort_test", ":memory:").unwrap(),
+    ));
 
     let mut ws = WriteStream::new();
     ws.connection_key = 5;
@@ -1477,7 +1612,13 @@ fn abort_pending_gives_the_frame_back_and_publishes_the_slot_count() {
     let ctx = test_ctx(db, messages, mempools, StatusEmitter::new());
     assert!(
         wait_until(Duration::from_secs(5), || {
-            write_step(&mut streams[0], &ctx.messages, &ctx.mempools, &StatusEmitter::new(), &mut Vec::new());
+            write_step(
+                &mut streams[0],
+                &ctx.messages,
+                &ctx.mempools,
+                &StatusEmitter::new(),
+                &mut Vec::new(),
+            );
             streams[0].is_active
         }),
         "the socket buffers did not fill in time"
@@ -1497,7 +1638,10 @@ fn abort_pending_gives_the_frame_back_and_publishes_the_slot_count() {
         .iter()
         .filter_map(|(_, mess)| mess.as_ref().map(|m| m.number_mess))
         .collect();
-    assert!(!in_flight.is_empty(), "messages wait for room with the connection");
+    assert!(
+        !in_flight.is_empty(),
+        "messages wait for room with the connection"
+    );
     assert_eq!(slot_count_queued(&streams[0].unacked_count), 0);
 
     streams[0].abort_pending(&ctx);
@@ -1528,7 +1672,8 @@ fn panicked_step_gives_its_batch_back_and_publishes_the_slot_count() {
     let messages = Mutex::new(vec![VecDeque::new()]);
     let mempools = Mutex::new(vec![mempool.clone()]);
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
-        crate::store::sqlite::Sqlite::new("sender_panic_count_test", ":memory:").unwrap()));
+        crate::store::sqlite::Sqlite::new("sender_panic_count_test", ":memory:").unwrap(),
+    ));
     let mut streams = idle_streams(socket);
     messages.lock().unwrap()[0] = VecDeque::from(
         (1..=3u64)
@@ -1566,7 +1711,8 @@ fn written_step_leaves_the_slot_empty_and_its_count_at_zero() {
     let messages = Mutex::new(vec![VecDeque::new()]);
     let mempools = Mutex::new(vec![mempool.clone()]);
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
-        crate::store::sqlite::Sqlite::new("sender_written_count_test", ":memory:").unwrap()));
+        crate::store::sqlite::Sqlite::new("sender_written_count_test", ":memory:").unwrap(),
+    ));
     let mut streams = idle_streams(socket);
     messages.lock().unwrap()[0] = VecDeque::from(
         (1..=3u64)
@@ -1592,11 +1738,11 @@ fn written_step_leaves_the_slot_empty_and_its_count_at_zero() {
 #[test]
 fn idle_turn_shrinks_the_queue_of_an_empty_slot_and_the_scratch() {
     let mempool = Arc::new(Mutex::new(Mempool::new()));
-    let messages =
-        Mutex::new(vec![VecDeque::new(), VecDeque::new(), VecDeque::new()]);
+    let messages = Mutex::new(vec![VecDeque::new(), VecDeque::new(), VecDeque::new()]);
     let mempools = Mutex::new(vec![mempool.clone()]);
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
-        crate::store::sqlite::Sqlite::new("sender_shrink_test", ":memory:").unwrap()));
+        crate::store::sqlite::Sqlite::new("sender_shrink_test", ":memory:").unwrap(),
+    ));
     let ctx = test_ctx(db, messages, mempools, StatusEmitter::new());
     let streams: WriteStreamList = vec![WriteStream::new(), WriteStream::new()];
     let burst = |mempool: &Arc<Mutex<Mempool>>| {
@@ -1642,13 +1788,20 @@ fn idle_turn_shrinks_the_queue_of_an_empty_slot_and_the_scratch() {
     // Given back, but not to nothing: the next message of the queue finds room there.
     let room = |cap: usize| (64..128).contains(&cap);
     let ml = ctx.messages.lock().unwrap();
-    assert!(room(ml[0].capacity()), "an empty slot gives its room back: {}", ml[0].capacity());
+    assert!(
+        room(ml[0].capacity()),
+        "an empty slot gives its room back: {}",
+        ml[0].capacity()
+    );
     assert!(
         room(ml[2].capacity()),
         "an empty slot without a stream is shrunk as well: {}",
         ml[2].capacity()
     );
-    assert!(ml[1].capacity() > 64, "a slot that still waits keeps its room");
+    assert!(
+        ml[1].capacity() > 64,
+        "a slot that still waits keeps its room"
+    );
     assert_eq!(ml[1].len(), 10);
     drop(ml);
     assert!(room(scratch.free.capacity()));
@@ -1670,7 +1823,8 @@ fn close_streams_frees_unacked_covered_by_a_late_ack() {
     let messages = Mutex::new(vec![VecDeque::new()]);
     let mempools = Mutex::new(vec![mempool.clone()]);
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
-        crate::store::sqlite::Sqlite::new("sender_late_ack", ":memory:").unwrap()));
+        crate::store::sqlite::Sqlite::new("sender_late_ack", ":memory:").unwrap(),
+    ));
     let mut ctx = test_ctx(db.clone(), messages, mempools, StatusEmitter::new());
     ctx.slot_connection_keys = Mutex::new(vec![5]);
 
@@ -1678,17 +1832,26 @@ fn close_streams_frees_unacked_covered_by_a_late_ack() {
     ws.connection_key = 5;
     ws.is_closed = false;
     ws.has_close_request = true;
-    ws.unacked.push_back(Message::new(&mempool, 5, 7, 1, b"sent", true).unwrap());
+    ws.unacked
+        .push_back(Message::new(&mempool, 5, 7, 1, b"sent", true).unwrap());
     let mut streams: WriteStreamList = vec![ws];
 
     // The connection drops: the message in flight is in the store, its ack is not written yet.
     check_streams_close(&mut streams, &ctx);
     // The listener's ack, written when the listener goes down.
-    assert!(db.lock().unwrap().set_last_mess_number_from_listener(5, 0, 1).unwrap());
+    assert!(db
+        .lock()
+        .unwrap()
+        .set_last_mess_number_from_listener(5, 0, 1)
+        .unwrap());
 
     close_streams(&mut streams, &ctx);
 
-    let saved = db.lock().unwrap().load_messages_for_sender(&mempool, 5).unwrap();
+    let saved = db
+        .lock()
+        .unwrap()
+        .load_messages_for_sender(&mempool, 5)
+        .unwrap();
     assert!(
         saved.iter().all(|m| m.number_mess > 1),
         "the message the late ack covers is out of the store: {:?}",
@@ -1698,7 +1861,6 @@ fn close_streams_frees_unacked_covered_by_a_late_ack() {
 
 #[test]
 fn check_writable_messages_does_not_panic_on_empty_message_vec() {
-
     let ws = WriteStream {
         backoff: ReconnectBackoff::default(),
         opened_at: Instant::now() - Duration::from_secs(1),
@@ -1782,7 +1944,10 @@ fn check_streams_close_drops_tcp_stream() {
 
     let s = &streams[0];
     assert!(s.is_closed);
-    assert!(s.stream.is_none(), "closed WriteStream must release TcpStream FD");
+    assert!(
+        s.stream.is_none(),
+        "closed WriteStream must release TcpStream FD"
+    );
     let _ = s;
     assert!(
         ctx.is_new_addr.load(Ordering::Relaxed),
@@ -1790,7 +1955,10 @@ fn check_streams_close_drops_tcp_stream() {
     );
     let queued = ctx.addrs_new.lock().unwrap();
     assert_eq!(queued.len(), 1, "the address is back in the connect queue");
-    assert_eq!((queued[0].ix, queued[0].address.as_str()), (0, addr.to_string().as_str()));
+    assert_eq!(
+        (queued[0].ix, queued[0].address.as_str()),
+        (0, addr.to_string().as_str())
+    );
 }
 
 /// The pause after a failed attempt grows 100, 200, 400 ms, ... up to the periodic round;
@@ -1808,14 +1976,21 @@ fn reconnect_backoff_grows_up_to_the_periodic_round() {
     expected.push(cap);
 
     let mut backoff = ReconnectBackoff::default();
-    assert_eq!(backoff.retry_at, None, "a new address connects without a pause");
+    assert_eq!(
+        backoff.retry_at, None,
+        "a new address connects without a pause"
+    );
     let mut pauses = Vec::new();
     for _ in 0..(expected.len() + 3) {
         backoff = backoff.failed(now);
         pauses.push(backoff.retry_at.expect("a failed attempt waits") - now);
         assert_eq!(backoff.failures as usize, pauses.len());
     }
-    assert_eq!(&pauses[..expected.len()], expected.as_slice(), "100, 200, 400 ms, ... then the cap");
+    assert_eq!(
+        &pauses[..expected.len()],
+        expected.as_slice(),
+        "100, 200, 400 ms, ... then the cap"
+    );
     assert!(
         pauses[expected.len()..].iter().all(|p| *p == cap),
         "the pause stays at the periodic round: {:?}",
@@ -1823,8 +1998,14 @@ fn reconnect_backoff_grows_up_to_the_periodic_round() {
     );
 
     let connected = backoff.connected();
-    assert_eq!(connected.retry_at, None, "a connection that opened is not paused");
-    assert_eq!(connected.failures, backoff.failures, "its failures stay counted until it lasts");
+    assert_eq!(
+        connected.retry_at, None,
+        "a connection that opened is not paused"
+    );
+    assert_eq!(
+        connected.failures, backoff.failures,
+        "its failures stay counted until it lasts"
+    );
 }
 
 /// A connection that lasted reconnects on the next turn of the loop. One that closed earlier
@@ -1860,23 +2041,56 @@ fn check_streams_close_backs_off_short_lived_connections() {
     let first = Duration::from_millis(settings::SENDER_RECONNECT_BACKOFF_MS);
 
     let cap = Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS);
-    let lasted = close_after(cap, ReconnectBackoff { failures: 3, retry_at: None });
-    assert_eq!(lasted, ReconnectBackoff::default(), "a connection that lasted starts over");
+    let lasted = close_after(
+        cap,
+        ReconnectBackoff {
+            failures: 3,
+            retry_at: None,
+        },
+    );
+    assert_eq!(
+        lasted,
+        ReconnectBackoff::default(),
+        "a connection that lasted starts over"
+    );
 
-    let outlived_first = close_after(first * 4, ReconnectBackoff { failures: 3, retry_at: None });
-    assert_eq!(outlived_first.failures, 4, "a connection that outlived the first pause only is a failed attempt");
+    let outlived_first = close_after(
+        first * 4,
+        ReconnectBackoff {
+            failures: 3,
+            retry_at: None,
+        },
+    );
+    assert_eq!(
+        outlived_first.failures, 4,
+        "a connection that outlived the first pause only is a failed attempt"
+    );
     assert!(
-        outlived_first.retry_at.is_some_and(|at| at > Instant::now() + first * 7),
+        outlived_first
+            .retry_at
+            .is_some_and(|at| at > Instant::now() + first * 7),
         "paused for the next pause of the schedule: {:?}",
         outlived_first
     );
 
     let dropped = close_after(Duration::from_millis(1), ReconnectBackoff::default());
-    assert_eq!(dropped.failures, 1, "a connection dropped at once is a failed attempt");
-    assert!(dropped.retry_at.is_some_and(|at| at > Instant::now() + first / 2), "paused: {:?}", dropped);
+    assert_eq!(
+        dropped.failures, 1,
+        "a connection dropped at once is a failed attempt"
+    );
+    assert!(
+        dropped
+            .retry_at
+            .is_some_and(|at| at > Instant::now() + first / 2),
+        "paused: {:?}",
+        dropped
+    );
 
     let dropped_again = close_after(Duration::from_millis(1), dropped);
-    assert_eq!(dropped_again.failures, 2, "a peer that keeps dropping the socket backs off further");
+    assert_eq!(
+        dropped_again.failures, 2,
+        "a peer that keeps dropping the socket backs off further"
+    );
 }
 
 /// The sender thread retries a timed-out hello after its pause, not after the next
@@ -1998,27 +2212,39 @@ fn append_streams_waits_out_the_backoff_before_the_next_attempt() {
 
     let mut streams: WriteStreamList = Vec::new();
     let started = Instant::now();
-    let retry_at = run(&mut streams,ReconnectBackoff::default())
-        .expect("the failed address is in backoff");
+    let retry_at =
+        run(&mut streams, ReconnectBackoff::default()).expect("the failed address is in backoff");
     assert!(streams.is_empty(), "nothing listens there");
-    assert_eq!(ctx.failed_addrs.lock().unwrap().len(), 1, "the failure is reported once");
+    assert_eq!(
+        ctx.failed_addrs.lock().unwrap().len(),
+        1,
+        "the failure is reported once"
+    );
     assert!(
         retry_at >= started + first && retry_at <= Instant::now() + first,
         "the next attempt comes after the first pause: {:?}",
         retry_at
     );
     let after_first = ctx.addrs_new.lock().unwrap()[0].backoff;
-    assert_eq!((after_first.failures, after_first.retry_at), (1, Some(retry_at)));
+    assert_eq!(
+        (after_first.failures, after_first.retry_at),
+        (1, Some(retry_at))
+    );
 
     // Not due yet: no attempt (still one failure), the same time is kept.
-    assert_eq!(run(&mut streams,after_first), Some(retry_at));
+    assert_eq!(run(&mut streams, after_first), Some(retry_at));
     assert_eq!(ctx.addrs_new.lock().unwrap()[0].backoff, after_first);
     assert_eq!(ctx.failed_addrs.lock().unwrap().len(), 1);
 
-    std::thread::sleep(retry_at.saturating_duration_since(Instant::now()) + Duration::from_millis(20));
-    let second = run(&mut streams,after_first).expect("still in backoff");
+    std::thread::sleep(
+        retry_at.saturating_duration_since(Instant::now()) + Duration::from_millis(20),
+    );
+    let second = run(&mut streams, after_first).expect("still in backoff");
     let after_second = ctx.addrs_new.lock().unwrap()[0].backoff;
-    assert_eq!(after_second.failures, 2, "the attempt after the pause failed and counts");
+    assert_eq!(
+        after_second.failures, 2,
+        "the attempt after the pause failed and counts"
+    );
     assert!(
         second > retry_at && second <= Instant::now() + first * 2,
         "the pause doubled: {:?}",
@@ -2062,13 +2288,23 @@ fn hello_ack_of_another_session_leaves_the_live_connection_alone() {
     answer.join().unwrap();
 
     assert_eq!(check, RouteCheck::Unreachable);
-    let live = sender.ctx.peers.wire_of(0).expect("the connection stays until the peer closes it");
+    let live = sender
+        .ctx
+        .peers
+        .wire_of(0)
+        .expect("the connection stays until the peer closes it");
     let live = live.lock().unwrap();
-    assert_eq!(live.connection_key, 7, "the wire keys are not replaced by another session's");
+    assert_eq!(
+        live.connection_key, 7,
+        "the wire keys are not replaced by another session's"
+    );
     assert!(!live.has_topic("new"));
     assert!(live.has_topic("old"));
     assert!(
-        !sender.ctx.peers.is_refused(0, "new", &sender.ctx.peers.wire_of(0).unwrap()),
+        !sender
+            .ctx
+            .peers
+            .is_refused(0, "new", &sender.ctx.peers.wire_of(0).unwrap()),
         "not a refusal: the next ask meets the peer's new session"
     );
 }
@@ -2079,7 +2315,10 @@ fn prepare_routes_refuses_the_list_with_an_address_without_a_route() {
     let (mut sender, addrs) = sender_with_listed_peers("tx_prepare_routes", 2);
     let mut routes = Vec::new();
     assert!(sender.prepare_routes(&addrs, "t_peer", &mut routes));
-    assert_eq!(routes.iter().map(|route| route.ix).collect::<Vec<_>>(), vec![0, 1]);
+    assert_eq!(
+        routes.iter().map(|route| route.ix).collect::<Vec<_>>(),
+        vec![0, 1]
+    );
     assert!(routes.iter().all(|route| route.listed));
 
     let with_stranger = [addrs[0].clone(), "127.0.0.1:9".to_string()];
@@ -2139,16 +2378,19 @@ fn send_prepared_each_queues_to_every_peer_and_wakes_once() {
     sender.ctx.wake_pending.store(false, Ordering::SeqCst);
     let mut routes = Vec::new();
     let mut results: Vec<(String, EnqueueResult)> = Vec::new();
-    let mut send = |sender: &mut Sender, addrs: &[String], results: &mut Vec<(String, EnqueueResult)>| {
-        assert!(sender.prepare_routes(addrs, "t_peer", &mut routes));
-        sender.send_prepared_each(addrs, &routes, b"payload", None, false, |addr, res| {
-            results.push((addr.to_owned(), res))
-        });
-    };
+    let mut send =
+        |sender: &mut Sender, addrs: &[String], results: &mut Vec<(String, EnqueueResult)>| {
+            assert!(sender.prepare_routes(addrs, "t_peer", &mut routes));
+            sender.send_prepared_each(addrs, &routes, b"payload", None, false, |addr, res| {
+                results.push((addr.to_owned(), res))
+            });
+        };
 
     send(&mut sender, &addrs, &mut results);
-    let expected: Vec<(String, EnqueueResult)> =
-        addrs.iter().map(|addr| (addr.clone(), EnqueueResult::Ok)).collect();
+    let expected: Vec<(String, EnqueueResult)> = addrs
+        .iter()
+        .map(|addr| (addr.clone(), EnqueueResult::Ok))
+        .collect();
     assert_eq!(results, expected);
     assert!(
         sender.ctx.wake_pending.load(Ordering::SeqCst),
@@ -2221,9 +2463,10 @@ fn sender_with_listed_peers(name: &str, peers: usize) -> (Sender, Vec<String>) {
         sender.addrs_for.insert(addr.clone(), ix);
         sender.connection_key.push(11);
         sender.last_mess_number.push(0);
-        sender.unacked_counts
-            .push(Arc::new(SlotCount::default()));
-        sender.peer_mempools.push(Arc::new(Mutex::new(Mempool::new())));
+        sender.unacked_counts.push(Arc::new(SlotCount::default()));
+        sender
+            .peer_mempools
+            .push(Arc::new(Mutex::new(Mempool::new())));
         sender.ctx.messages.lock().unwrap().push(VecDeque::new());
         sender.add_topic_key("t_peer", 70);
         let wire = Arc::new(Mutex::new(PeerWire::new(&ack)));
@@ -2260,7 +2503,9 @@ fn a_dropped_route_is_logged_without_the_refused_lock() {
         if OWN_THREAD.with(|t| t.get()) != Some(std::thread::current().id()) {
             return;
         }
-        let line = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy().into_owned();
+        let line = unsafe { std::ffi::CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned();
         if !line.contains("route dropped") {
             return;
         }
@@ -2276,17 +2521,28 @@ fn a_dropped_route_is_logged_without_the_refused_lock() {
     OWN_THREAD.with(|t| t.set(Some(std::thread::current().id())));
     let ctx = idle_ctx("sender_route_dropped_outside_lock");
     let addr = "127.0.0.1:1000";
-    ctx.peers.unverified.lock().unwrap().insert((0, "t_gone".to_owned()));
+    ctx.peers
+        .unverified
+        .lock()
+        .unwrap()
+        .insert((0, "t_gone".to_owned()));
     // The peer lists `t_peer`, not `t_gone`.
     let mut ack = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
     assert!(ack.push_topic(70, "t_peer"));
     let wire = Arc::new(Mutex::new(PeerWire::new(&ack)));
-    crate::log::set_log_cb(Some(on_log), UData(std::ptr::from_ref(&ctx) as *mut libc::c_void));
+    crate::log::set_log_cb(
+        Some(on_log),
+        UData(std::ptr::from_ref(&ctx) as *mut libc::c_void),
+    );
     let _restore = RestoreLogCb;
 
     ctx.peers.connected(0, addr, &ack, &wire);
 
-    assert_eq!(DROPPED_LINES.load(Ordering::SeqCst), 1, "the dropped route is logged once");
+    assert_eq!(
+        DROPPED_LINES.load(Ordering::SeqCst),
+        1,
+        "the dropped route is logged once"
+    );
     assert!(
         !UNDER_LOCK.load(Ordering::SeqCst),
         "the line was logged with the lock of the refused routes taken"
@@ -2300,9 +2556,13 @@ fn a_dropped_route_is_logged_without_the_refused_lock() {
 #[test]
 fn listed_cache_follows_a_new_connection_of_the_slot() {
     let (mut sender, addrs) = sender_with_listed_peers("sender_listed_cache", 2);
-    let warm = sender.prepare_route(&addrs[1], "t_peer").expect("the route is prepared");
+    let warm = sender
+        .prepare_route(&addrs[1], "t_peer")
+        .expect("the route is prepared");
     assert!(warm.listed);
-    let before = sender.prepare_route(&addrs[0], "t_peer").expect("the route is prepared");
+    let before = sender
+        .prepare_route(&addrs[0], "t_peer")
+        .expect("the route is prepared");
     assert!(before.listed);
 
     // The peer of slot 0 comes back as another session: it lists `other`, not `t_peer`.
@@ -2312,11 +2572,20 @@ fn listed_cache_follows_a_new_connection_of_the_slot() {
     let wire = Arc::new(Mutex::new(PeerWire::new(&ack)));
     sender.ctx.peers.connected(0, &addrs[0], &ack, &wire);
 
-    let again = sender.prepare_route(&addrs[0], "t_peer").expect("the route is prepared");
-    assert!(!again.listed, "the answer of the connection that left is not served");
-    let other = sender.prepare_route(&addrs[0], "other").expect("the route is prepared");
+    let again = sender
+        .prepare_route(&addrs[0], "t_peer")
+        .expect("the route is prepared");
+    assert!(
+        !again.listed,
+        "the answer of the connection that left is not served"
+    );
+    let other = sender
+        .prepare_route(&addrs[0], "other")
+        .expect("the route is prepared");
     assert!(other.listed);
-    let kept = sender.prepare_route(&addrs[1], "t_peer").expect("the route is prepared");
+    let kept = sender
+        .prepare_route(&addrs[1], "t_peer")
+        .expect("the route is prepared");
     assert!(kept.listed, "the connection of slot 1 did not change");
 }
 
@@ -2324,14 +2593,20 @@ fn listed_cache_follows_a_new_connection_of_the_slot() {
 #[test]
 fn sync_listed_preserves_slot_vec_capacity() {
     let (mut sender, addrs) = sender_with_listed_peers("sender_sync_listed_cap", 2);
-    let warm = sender.prepare_route(&addrs[0], "t_peer").expect("route prepared");
+    let warm = sender
+        .prepare_route(&addrs[0], "t_peer")
+        .expect("route prepared");
     assert!(warm.listed);
     let cap_before = sender.listed[0].capacity();
     assert!(cap_before > 0);
     assert!(!sender.listed[0].is_empty());
 
     // Bump peers.gen and force sync_listed: inner Vec is cleared without freeing its buffer.
-    sender.ctx.peers.gen.fetch_add(1, std::sync::atomic::Ordering::Release);
+    sender
+        .ctx
+        .peers
+        .gen
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
     sender.sync_listed();
     assert!(sender.listed[0].is_empty());
     assert_eq!(sender.listed[0].capacity(), cap_before);
@@ -2357,7 +2632,8 @@ fn peer_keys_are_taken_again_for_a_topic_key_added_after_the_first_batch() {
     sender.ctx.peers.connected(0, addr, &ack, &wire);
 
     let events = Box::new(Mutex::new(Vec::<(i32, String, String, String)>::new()));
-    let events_ptr = &*events as *const Mutex<Vec<(i32, String, String, String)>> as *mut libc::c_void;
+    let events_ptr =
+        &*events as *const Mutex<Vec<(i32, String, String, String)>> as *mut libc::c_void;
     extern "C" fn status_collect(
         kind: i32,
         topic: *const i8,
@@ -2365,13 +2641,22 @@ fn peer_keys_are_taken_again_for_a_topic_key_added_after_the_first_batch() {
         message: *const i8,
         udata: *mut libc::c_void,
     ) {
-        let t = unsafe { CStr::from_ptr(topic) }.to_string_lossy().into_owned();
-        let p = unsafe { CStr::from_ptr(peer) }.to_string_lossy().into_owned();
-        let m = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        let t = unsafe { CStr::from_ptr(topic) }
+            .to_string_lossy()
+            .into_owned();
+        let p = unsafe { CStr::from_ptr(peer) }
+            .to_string_lossy()
+            .into_owned();
+        let m = unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
         let list = unsafe { &*(udata as *const Mutex<Vec<(i32, String, String, String)>>) };
         list.lock().unwrap().push((kind, t, p, m));
     }
-    sender.ctx.status_emitter.set_callback(Some(status_collect), UData(events_ptr));
+    sender
+        .ctx
+        .status_emitter
+        .set_callback(Some(status_collect), UData(events_ptr));
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let _peer = StdTcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -2390,7 +2675,9 @@ fn peer_keys_are_taken_again_for_a_topic_key_added_after_the_first_batch() {
     let mut scratch = WriteScratch::default();
 
     // The first batch: its key map is taken while the sender knows `t_peer` only.
-    let route = sender.prepare_route(addr, "t_peer").expect("the route is prepared");
+    let route = sender
+        .prepare_route(addr, "t_peer")
+        .expect("the route is prepared");
     assert!(route.listed);
     assert_eq!(
         sender.send_prepared(addr, route, b"first", None, false),
@@ -2399,11 +2686,17 @@ fn peer_keys_are_taken_again_for_a_topic_key_added_after_the_first_batch() {
     write_slot(&mut stream, &sender.ctx, &mut scratch);
     assert_eq!(stream.last_send_mess_number, 1, "the first batch went out");
     let kept = stream.peer_keys.as_ref().map(|(_, map)| map.built_for);
-    assert_eq!(kept, Some(1), "the key map of the first batch knows `t_peer` only");
+    assert_eq!(
+        kept,
+        Some(1),
+        "the key map of the first batch knows `t_peer` only"
+    );
 
     // The sender learns `other`; the wire did not change.
     sender.add_topic_key("other", 80);
-    let route = sender.prepare_route(addr, "other").expect("the route is prepared");
+    let route = sender
+        .prepare_route(addr, "other")
+        .expect("the route is prepared");
     assert!(route.listed, "the peer listed it in its hello-ack");
     assert_eq!(
         sender.send_prepared(addr, route, b"second", None, false),
@@ -2412,7 +2705,11 @@ fn peer_keys_are_taken_again_for_a_topic_key_added_after_the_first_batch() {
     write_slot(&mut stream, &sender.ctx, &mut scratch);
 
     let ev = events.lock().unwrap();
-    assert!(ev.is_empty(), "the message to the new topic went out, got {:?}", *ev);
+    assert!(
+        ev.is_empty(),
+        "the message to the new topic went out, got {:?}",
+        *ev
+    );
     drop(ev);
     assert_eq!(stream.last_send_mess_number, 2, "the second batch went out");
 }
@@ -2423,7 +2720,8 @@ fn peer_keys_are_taken_again_for_a_topic_key_added_after_the_first_batch() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn listed_cache_follows_a_hello_ack_that_replaces_the_wire_of_the_slot() {
-    let mut raw_db = crate::store::sqlite::Sqlite::new("tx_listed_after_verify", ":memory:").unwrap();
+    let mut raw_db =
+        crate::store::sqlite::Sqlite::new("tx_listed_after_verify", ":memory:").unwrap();
     raw_db.set_source_topic("tx_listed_after_verify");
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(raw_db));
     let mut sender = Sender::new(db, "tx_listed_after_verify", StatusEmitter::new());
@@ -2450,19 +2748,35 @@ fn listed_cache_follows_a_hello_ack_that_replaces_the_wire_of_the_slot() {
     sender.add_topic_key("old", 70);
     sender.add_topic_key("new", 80);
 
-    assert!(sender.prepare_route(&addr, "old").expect("the route is prepared").listed);
-    assert!(!sender.prepare_route(&addr, "new").expect("the route is prepared").listed);
+    assert!(
+        sender
+            .prepare_route(&addr, "old")
+            .expect("the route is prepared")
+            .listed
+    );
+    assert!(
+        !sender
+            .prepare_route(&addr, "new")
+            .expect("the route is prepared")
+            .listed
+    );
 
     let check = sender.verify_topic(&addr, 0, "new");
     answer.join().unwrap();
 
     assert_eq!(check, RouteCheck::Ready);
     assert!(
-        sender.prepare_route(&addr, "new").expect("the route is prepared").listed,
+        sender
+            .prepare_route(&addr, "new")
+            .expect("the route is prepared")
+            .listed,
         "the topic of the fresh hello-ack is served from the cache"
     );
     assert!(
-        !sender.prepare_route(&addr, "old").expect("the route is prepared").listed,
+        !sender
+            .prepare_route(&addr, "old")
+            .expect("the route is prepared")
+            .listed,
         "the answer of the hello-ack that was replaced is not served"
     );
 }
@@ -2473,7 +2787,11 @@ fn update_last_mess_number_applies_the_ack_of_a_slot_to_its_own_slot_only() {
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
         crate::store::sqlite::Sqlite::new("sender_poison_ix_test", ":memory:").unwrap(),
     ));
-    assert!(db.lock().unwrap().set_last_mess_number_from_listener(22, 0, 10).unwrap());
+    assert!(db
+        .lock()
+        .unwrap()
+        .set_last_mess_number_from_listener(22, 0, 10)
+        .unwrap());
 
     let mp0 = Arc::new(Mutex::new(Mempool::new()));
     let mp1 = Arc::new(Mutex::new(Mempool::new()));
@@ -2531,11 +2849,14 @@ fn update_last_mess_number_spares_an_empty_slot_the_store_read() {
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
         crate::store::sqlite::Sqlite::new("sender_empty_slot_test", ":memory:").unwrap(),
     ));
-    assert!(db.lock().unwrap().set_last_mess_number_from_listener(22, 0, 10).unwrap());
+    assert!(db
+        .lock()
+        .unwrap()
+        .set_last_mess_number_from_listener(22, 0, 10)
+        .unwrap());
 
     let messages: Mutex<MessList> = Mutex::new(vec![VecDeque::new()]);
-    let mempools: Mutex<MempoolList> =
-        Mutex::new(vec![Arc::new(Mutex::new(Mempool::new()))]);
+    let mempools: Mutex<MempoolList> = Mutex::new(vec![Arc::new(Mutex::new(Mempool::new()))]);
     let mut ws = WriteStream::new();
     ws.ix = 0;
     ws.connection_key = 22;
@@ -2604,10 +2925,18 @@ fn poisoned_mempools_recovers_in_write_stream_and_ack() {
     ws.stream = Some(registered(client_tcp));
     let mut stream = ws;
 
-    write_step(&mut stream, &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+    write_step(
+        &mut stream,
+        &messages,
+        &mempools,
+        &StatusEmitter::new(),
+        &mut Vec::new(),
+    );
 
     let mut buf = [0u8; 64];
-    let n = server_tcp.read(&mut buf).expect("write_stream must send despite poisoned mempools");
+    let n = server_tcp
+        .read(&mut buf)
+        .expect("write_stream must send despite poisoned mempools");
     assert!(n > 0);
 
     let deadline = std::time::Instant::now() + Duration::from_secs(3);
@@ -2752,9 +3081,9 @@ fn poisoned_mempools_and_cvar_recover_in_sender_helpers() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn append_new_state_refuses_peer_when_key_registration_fails() {
-    use std::ffi::CStr;
-    use crate::UData;
     use crate::store::sqlite::Sqlite;
+    use crate::UData;
+    use std::ffi::CStr;
 
     let dir = std::env::temp_dir().join(format!("liner_sender_reg_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -2778,7 +3107,8 @@ fn append_new_state_refuses_peer_when_key_registration_fails() {
     }
 
     let events = Box::new(Mutex::new(Vec::<(i32, String, String, String)>::new()));
-    let events_ptr = &*events as *const Mutex<Vec<(i32, String, String, String)>> as *mut libc::c_void;
+    let events_ptr =
+        &*events as *const Mutex<Vec<(i32, String, String, String)>> as *mut libc::c_void;
 
     extern "C" fn status_collect(
         kind: i32,
@@ -2787,9 +3117,15 @@ fn append_new_state_refuses_peer_when_key_registration_fails() {
         message: *const i8,
         udata: *mut libc::c_void,
     ) {
-        let t = unsafe { CStr::from_ptr(topic) }.to_string_lossy().into_owned();
-        let p = unsafe { CStr::from_ptr(peer) }.to_string_lossy().into_owned();
-        let m = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        let t = unsafe { CStr::from_ptr(topic) }
+            .to_string_lossy()
+            .into_owned();
+        let p = unsafe { CStr::from_ptr(peer) }
+            .to_string_lossy()
+            .into_owned();
+        let m = unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
         let list = unsafe { &*(udata as *const Mutex<Vec<(i32, String, String, String)>>) };
         list.lock().unwrap().push((kind, t, p, m));
     }
@@ -2803,11 +3139,19 @@ fn append_new_state_refuses_peer_when_key_registration_fails() {
         let mut db_guard = db.lock().unwrap();
         assert!(!sender.append_new_state(&mut *db_guard, "127.0.0.1:19997", "rx_reg"));
     }
-    assert!(sender.connection_key.is_empty(), "a peer without a registered key must not be added");
+    assert!(
+        sender.connection_key.is_empty(),
+        "a peer without a registered key must not be added"
+    );
 
     {
         let ev = events.lock().unwrap();
-        assert_eq!(ev.len(), 1, "expected one LNR_SENDER_STORE_ERROR event, got {:?}", *ev);
+        assert_eq!(
+            ev.len(),
+            1,
+            "expected one LNR_SENDER_STORE_ERROR event, got {:?}",
+            *ev
+        );
         assert_eq!(ev[0].0, LNR_SENDER_STORE_ERROR);
         assert_eq!(ev[0].1, "rx_reg");
         assert_eq!(ev[0].2, "127.0.0.1:19997");
@@ -2824,8 +3168,8 @@ fn append_new_state_refuses_peer_when_key_registration_fails() {
 #[cfg(feature = "sqlite")]
 #[test]
 fn append_new_state_emits_store_error_on_corrupt_last_message() {
-    use std::ffi::CStr;
     use crate::UData;
+    use std::ffi::CStr;
 
     let dir = std::env::temp_dir().join(format!(
         "liner_sender_r13_{}_{}",
@@ -2860,7 +3204,8 @@ fn append_new_state_emits_store_error_on_corrupt_last_message() {
     }
 
     let events = Box::new(Mutex::new(Vec::<(i32, String, String, String)>::new()));
-    let events_ptr = &*events as *const Mutex<Vec<(i32, String, String, String)>> as *mut libc::c_void;
+    let events_ptr =
+        &*events as *const Mutex<Vec<(i32, String, String, String)>> as *mut libc::c_void;
 
     extern "C" fn status_collect(
         kind: i32,
@@ -2869,9 +3214,15 @@ fn append_new_state_emits_store_error_on_corrupt_last_message() {
         message: *const i8,
         udata: *mut libc::c_void,
     ) {
-        let t = unsafe { CStr::from_ptr(topic) }.to_string_lossy().into_owned();
-        let p = unsafe { CStr::from_ptr(peer) }.to_string_lossy().into_owned();
-        let m = unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned();
+        let t = unsafe { CStr::from_ptr(topic) }
+            .to_string_lossy()
+            .into_owned();
+        let p = unsafe { CStr::from_ptr(peer) }
+            .to_string_lossy()
+            .into_owned();
+        let m = unsafe { CStr::from_ptr(message) }
+            .to_string_lossy()
+            .into_owned();
         let list = unsafe { &*(udata as *const Mutex<Vec<(i32, String, String, String)>>) };
         list.lock().unwrap().push((kind, t, p, m));
     }
@@ -2888,7 +3239,12 @@ fn append_new_state_emits_store_error_on_corrupt_last_message() {
 
     {
         let ev = events.lock().unwrap();
-        assert_eq!(ev.len(), 1, "expected LNR_SENDER_STORE_ERROR event, got {:?}", *ev);
+        assert_eq!(
+            ev.len(),
+            1,
+            "expected LNR_SENDER_STORE_ERROR event, got {:?}",
+            *ev
+        );
         assert_eq!(ev[0].0, LNR_SENDER_STORE_ERROR);
         assert_eq!(ev[0].1, "rx_r13");
         assert_eq!(ev[0].2, "127.0.0.1:19999");
@@ -2950,10 +3306,19 @@ fn write_buffer_coalesces_small_frames_and_resumes_after_would_block() {
     }
     messages.lock().unwrap()[0] = msgs.into();
 
-    write_step(&mut stream, &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+    write_step(
+        &mut stream,
+        &messages,
+        &mempools,
+        &StatusEmitter::new(),
+        &mut Vec::new(),
+    );
     {
         let s = &stream;
-        assert!(s.is_active, "blocked WriteBuffer must leave the stream active");
+        assert!(
+            s.is_active,
+            "blocked WriteBuffer must leave the stream active"
+        );
         assert!(
             s.write_buf.message_count() > 1,
             "multiple small frames must coalesce into WriteBuffer (got {})",
@@ -2972,7 +3337,9 @@ fn write_buffer_coalesces_small_frames_and_resumes_after_would_block() {
 
     let expected_len = expected.len();
     let reader = std::thread::spawn(move || {
-        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
         let skipped = std::io::copy(
             &mut (&mut client).take(prefix_len as u64),
             &mut std::io::sink(),
@@ -2986,7 +3353,13 @@ fn write_buffer_coalesces_small_frames_and_resumes_after_would_block() {
 
     assert!(
         wait_until(Duration::from_secs(10), || {
-            write_step(&mut stream, &messages, &mempools, &StatusEmitter::new(), &mut Vec::new());
+            write_step(
+                &mut stream,
+                &messages,
+                &mempools,
+                &StatusEmitter::new(),
+                &mut Vec::new(),
+            );
             let s = &stream;
             !s.is_active && messages.lock().unwrap()[0].is_empty()
         }),
@@ -2995,7 +3368,10 @@ fn write_buffer_coalesces_small_frames_and_resumes_after_would_block() {
 
     let received = reader.join().expect("reader thread");
     assert_eq!(received.len(), expected.len());
-    assert!(received == expected, "wire byte stream mismatch after WouldBlock resume");
+    assert!(
+        received == expected,
+        "wire byte stream mismatch after WouldBlock resume"
+    );
     let s = &stream;
     assert!(s.write_buf.is_empty());
     assert_eq!(s.unacked.len(), count);
@@ -3051,7 +3427,13 @@ fn write_buffer_abort_requeues_multiple_buffered_frames_in_order() {
     );
 
     let mut ctx = test_ctx(db.clone(), messages, mempools, StatusEmitter::new());
-    write_step(&mut streams[0], &ctx.messages, &ctx.mempools, &StatusEmitter::new(), &mut Vec::new());
+    write_step(
+        &mut streams[0],
+        &ctx.messages,
+        &ctx.mempools,
+        &StatusEmitter::new(),
+        &mut Vec::new(),
+    );
     {
         let s = &streams[0];
         assert!(s.is_active);
@@ -3077,7 +3459,11 @@ fn write_buffer_abort_requeues_multiple_buffered_frames_in_order() {
     assert_eq!(slot_count_written(&s.unacked_count), 0);
     let _ = s;
 
-    let mut saved = db.lock().unwrap().load_messages_for_sender(&mempool, 5).unwrap();
+    let mut saved = db
+        .lock()
+        .unwrap()
+        .load_messages_for_sender(&mempool, 5)
+        .unwrap();
     let nums: Vec<u64> = saved.iter().map(|m| m.number_mess).collect();
     assert_eq!(
         nums,
@@ -3105,7 +3491,9 @@ fn write_buffer_counts_its_message_frames_through_a_write_and_a_ping() {
 
     let mut completed = VecDeque::new();
     let mut pong_wait_since = None;
-    assert!(write_buf.flush(&mut socket, &mut completed, &mut pong_wait_since).unwrap());
+    assert!(write_buf
+        .flush(&mut socket, &mut completed, &mut pong_wait_since)
+        .unwrap());
     let nums: Vec<u64> = completed.iter().map(|m| m.number_mess).collect();
     assert_eq!(nums, vec![1, 2, 3], "the frames come out in write order");
     assert!(
@@ -3165,7 +3553,9 @@ fn write_buffer_shrinks_once_the_connection_is_idle() {
     write_buf.buf.extend_from_slice(&[0u8; 1024]);
     let mut completed = VecDeque::new();
     let mut pong_wait_since = None;
-    assert!(write_buf.flush(&mut socket, &mut completed, &mut pong_wait_since).unwrap());
+    assert!(write_buf
+        .flush(&mut socket, &mut completed, &mut pong_wait_since)
+        .unwrap());
     assert!(write_buf.is_empty());
     assert!(
         write_buf.buf.capacity() > settings::WRITE_BUFFER_CAPACITY * 4,
@@ -3215,7 +3605,10 @@ fn peer_wire_maps_local_topic_keys_to_the_peer_keys() {
     let mut wire = PeerWire {
         connection_key: 3,
         topics,
-        topic_map: TopicMap { built_for: 0, map: Arc::from(Vec::new()) },
+        topic_map: TopicMap {
+            built_for: 0,
+            map: Arc::from(Vec::new()),
+        },
     };
 
     let map = wire.topic_map(&topic_keys);
@@ -3226,7 +3619,11 @@ fn peer_wire_maps_local_topic_keys_to_the_peer_keys() {
             "t{step}"
         );
     }
-    assert_eq!(map.get(4099), None, "a key that is not a topic of this store");
+    assert_eq!(
+        map.get(4099),
+        None,
+        "a key that is not a topic of this store"
+    );
     // Nothing was added to the store: the same snapshot, the table is not built again.
     assert!(Arc::ptr_eq(&map.map, &wire.topic_map(&topic_keys).map));
     topic_keys.get_or_insert("later", 4099);
@@ -3326,7 +3723,17 @@ fn write_batch_guard_drop_preserves_order_and_frees_deleted_slot() {
         let count = SlotCount::default();
         let mut buff = VecDeque::new();
         let mut batch = VecDeque::from([mk(1), mk(2), mk(3)]);
-        test_drop_write_batch_guard(0, &messages, &count, &mempool, Vec::new(), &mut buff, &mut batch, VecDeque::new(), None);
+        test_drop_write_batch_guard(
+            0,
+            &messages,
+            &count,
+            &mempool,
+            Vec::new(),
+            &mut buff,
+            &mut batch,
+            VecDeque::new(),
+            None,
+        );
         assert!(batch.is_empty());
         assert_eq!(slot_count_queued(&count), 3);
         assert_eq!(drain_nums(&messages, &mempool), vec![1, 2, 3]);
@@ -3338,7 +3745,17 @@ fn write_batch_guard_drop_preserves_order_and_frees_deleted_slot() {
         let count = SlotCount::default();
         let mut buff = VecDeque::new();
         let mut batch = VecDeque::from([mk(1), mk(2), mk(3)]);
-        test_drop_write_batch_guard(0, &messages, &count, &mempool, Vec::new(), &mut buff, &mut batch, VecDeque::new(), None);
+        test_drop_write_batch_guard(
+            0,
+            &messages,
+            &count,
+            &mempool,
+            Vec::new(),
+            &mut buff,
+            &mut batch,
+            VecDeque::new(),
+            None,
+        );
         assert!(batch.is_empty());
         assert_eq!(slot_count_queued(&count), 5);
         assert_eq!(drain_nums(&messages, &mempool), vec![1, 2, 3, 4, 5]);
@@ -3350,7 +3767,17 @@ fn write_batch_guard_drop_preserves_order_and_frees_deleted_slot() {
         let count = SlotCount::default();
         let mut buff = VecDeque::new();
         let mut batch = VecDeque::from([mk(1), mk(2)]);
-        test_drop_write_batch_guard(0, &messages, &count, &mempool, Vec::new(), &mut buff, &mut batch, VecDeque::new(), None);
+        test_drop_write_batch_guard(
+            0,
+            &messages,
+            &count,
+            &mempool,
+            Vec::new(),
+            &mut buff,
+            &mut batch,
+            VecDeque::new(),
+            None,
+        );
         assert!(batch.is_empty());
         assert_eq!(slot_count_queued(&count), 5);
         assert_eq!(drain_nums(&messages, &mempool), vec![1, 2, 3, 4, 5]);
@@ -3365,11 +3792,16 @@ fn write_batch_guard_drop_preserves_order_and_frees_deleted_slot() {
         let frames = VecDeque::from([(10, Some(mk(4))), (20, None), (30, Some(mk(5)))]);
         let current = Some(mk(6));
         let mut batch = VecDeque::from([mk(7), mk(8)]);
-        test_drop_write_batch_guard(0, &messages, &count, &mempool, to_requeue, &mut buff, &mut batch, frames, current);
+        test_drop_write_batch_guard(
+            0, &messages, &count, &mempool, to_requeue, &mut buff, &mut batch, frames, current,
+        );
         assert!(buff.is_empty());
         assert!(batch.is_empty());
         assert_eq!(slot_count_queued(&count), 10);
-        assert_eq!(drain_nums(&messages, &mempool), (1..=10).collect::<Vec<_>>());
+        assert_eq!(
+            drain_nums(&messages, &mempool),
+            (1..=10).collect::<Vec<_>>()
+        );
     }
 
     // (e) Deleted slot (ix out of bounds): frees all 5 containers directly into mempool and clears them.
@@ -3384,7 +3816,9 @@ fn write_batch_guard_drop_preserves_order_and_frees_deleted_slot() {
 
         let messages = Mutex::new(Vec::new());
         let count = SlotCount::default();
-        test_drop_write_batch_guard(99, &messages, &count, &mp, to_requeue, &mut buff, &mut batch, frames, current);
+        test_drop_write_batch_guard(
+            99, &messages, &count, &mp, to_requeue, &mut buff, &mut batch, frames, current,
+        );
         assert!(buff.is_empty());
         assert!(batch.is_empty());
         let after_free = {
@@ -3421,7 +3855,10 @@ fn async_resolve_does_not_block_ip_attempt_and_times_out() {
     ctx.hello_frame = frame;
 
     let mut poll = mio::Poll::new().unwrap();
-    let mut io = Io { poll: &mut poll, write_interest: Vec::new() };
+    let mut io = Io {
+        poll: &mut poll,
+        write_interest: Vec::new(),
+    };
     let mut streams: WriteStreamList = Vec::new();
     let mut connects = Connects::default();
 
@@ -3435,11 +3872,21 @@ fn async_resolve_does_not_block_ip_attempt_and_times_out() {
         unacked_count: Arc::new(SlotCount::default()),
         backoff,
     };
-    *ctx.addrs_new.lock().unwrap() = vec![mk_addr(0, 77, listener_addr.to_string(), ReconnectBackoff::default())];
+    *ctx.addrs_new.lock().unwrap() = vec![mk_addr(
+        0,
+        77,
+        listener_addr.to_string(),
+        ReconnectBackoff::default(),
+    )];
     let now = Instant::now();
     connects.start(&mut io, &mut streams, &ctx, now);
-    assert!(!connects.has_resolver(), "numeric IP must not spawn liner-dns");
-    assert!(wait_until(Duration::from_secs(1), || listener.accept().is_ok()));
+    assert!(
+        !connects.has_resolver(),
+        "numeric IP must not spawn liner-dns"
+    );
+    assert!(wait_until(Duration::from_secs(1), || listener
+        .accept()
+        .is_ok()));
 
     // Now test blocked hostname alongside a second numeric IP attempt.
     let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3465,14 +3912,32 @@ fn async_resolve_does_not_block_ip_attempt_and_times_out() {
     });
 
     *ctx.addrs_new.lock().unwrap() = vec![
-        mk_addr(0, 78, "slow.test:1234".to_owned(), ReconnectBackoff::default()),
-        mk_addr(1, 79, listener2_addr.to_string(), ReconnectBackoff::default()),
+        mk_addr(
+            0,
+            78,
+            "slow.test:1234".to_owned(),
+            ReconnectBackoff::default(),
+        ),
+        mk_addr(
+            1,
+            79,
+            listener2_addr.to_string(),
+            ReconnectBackoff::default(),
+        ),
     ];
     let started = Instant::now();
     connects.start(&mut io, &mut streams, &ctx, started);
-    assert!(started.elapsed() < Duration::from_millis(200), "start() must not wait for DNS");
-    assert!(wait_until(Duration::from_secs(1), || listener2.accept().is_ok()));
-    assert_eq!(connects.in_flight_resolves(), vec!["slow.test:1234".to_owned()]);
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "start() must not wait for DNS"
+    );
+    assert!(wait_until(Duration::from_secs(1), || listener2
+        .accept()
+        .is_ok()));
+    assert_eq!(
+        connects.in_flight_resolves(),
+        vec!["slow.test:1234".to_owned()]
+    );
     assert!(
         wait_until(Duration::from_secs(1), || calls.load(Ordering::SeqCst) == 1),
         "resolver worker did not start lookup in time"
@@ -3485,7 +3950,11 @@ fn async_resolve_does_not_block_ip_attempt_and_times_out() {
         .expect("expired resolve must set retry backoff");
     // Retry while lookup is still blocked must not enqueue a duplicate request.
     connects.start(&mut io, &mut streams, &ctx, retry_at);
-    assert_eq!(calls.load(Ordering::SeqCst), 1, "in-flight host must not be queued twice");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "in-flight host must not be queued twice"
+    );
 
     // Unblock resolver: late result for expired token is discarded and clears in_flight.
     {
@@ -3528,16 +3997,24 @@ fn async_resolve_localhost_wakes_and_connects() {
     let mempools = Mutex::new(vec![Arc::new(Mutex::new(Mempool::new()))]);
     let mut ctx = test_ctx(db, messages, mempools, StatusEmitter::new());
     let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
-    Hello::new("sender_async_localhost", "rx_local", &format!("localhost:{port}"), 80)
-        .unwrap()
-        .encode(&mut frame);
+    Hello::new(
+        "sender_async_localhost",
+        "rx_local",
+        &format!("localhost:{port}"),
+        80,
+    )
+    .unwrap()
+    .encode(&mut frame);
     ctx.hello_frame = frame;
 
     let mut poll = mio::Poll::new().unwrap();
     ctx.waker = Some(Waker::new(poll.registry(), super::write::WAKE_TOKEN).unwrap());
     let ctx = Arc::new(ctx);
 
-    let mut io = Io { poll: &mut poll, write_interest: Vec::new() };
+    let mut io = Io {
+        poll: &mut poll,
+        write_interest: Vec::new(),
+    };
     let mut streams: WriteStreamList = Vec::new();
     let mut connects = Connects::with_wake(Arc::downgrade(&ctx));
     *ctx.addrs_new.lock().unwrap() = vec![Address {
@@ -3607,7 +4084,9 @@ fn sender_thread_resolves_localhost_and_handshakes() {
         let mut hello_bytes = vec![0u8; hello::HELLO_FRAME_LEN];
         tcp.read_exact(&mut hello_bytes).unwrap();
         let mut ack = Vec::with_capacity(hello::ack_frame_len(0));
-        crate::hello::HelloAck::ok(81, "peer", "").unwrap().encode(&mut ack);
+        crate::hello::HelloAck::ok(81, "peer", "")
+            .unwrap()
+            .encode(&mut ack);
         tcp.write_all(&ack).unwrap();
         handshaked_bg.store(true, Ordering::Release);
         while !stop_bg.load(Ordering::Acquire) {
@@ -3638,11 +4117,16 @@ fn sender_thread_resolves_localhost_and_handshakes() {
     sender.ctx.is_new_addr.store(true, Ordering::Release);
     sender.ctx.wake();
 
-    let ok = wait_until(Duration::from_secs(2), || handshaked.load(Ordering::Acquire));
+    let ok = wait_until(Duration::from_secs(2), || {
+        handshaked.load(Ordering::Acquire)
+    });
     stop.store(true, Ordering::Release);
     peer.join().unwrap();
     assert!(sender.stop().expect("sender thread").is_ok());
-    assert!(ok, "sender_thread must resolve localhost and complete hello handshake");
+    assert!(
+        ok,
+        "sender_thread must resolve localhost and complete hello handshake"
+    );
     assert!(sender.ctx.failed_addrs.lock().unwrap().is_empty());
 }
 
@@ -3674,7 +4158,9 @@ fn drive_connects_resolves_localhost_without_full_timeout() {
         let mut hello_bytes = vec![0u8; hello::HELLO_FRAME_LEN];
         tcp.read_exact(&mut hello_bytes).unwrap();
         let mut ack = Vec::with_capacity(hello::ack_frame_len(0));
-        crate::hello::HelloAck::ok(82, "peer", "").unwrap().encode(&mut ack);
+        crate::hello::HelloAck::ok(82, "peer", "")
+            .unwrap()
+            .encode(&mut ack);
         tcp.write_all(&ack).unwrap();
         while !stop_bg.load(Ordering::Acquire) {
             thread::sleep(Duration::from_millis(5));
@@ -3688,9 +4174,14 @@ fn drive_connects_resolves_localhost_without_full_timeout() {
     let mempools = Mutex::new(vec![Arc::new(Mutex::new(Mempool::new()))]);
     let mut ctx = test_ctx(db, messages, mempools, StatusEmitter::new());
     let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
-    Hello::new("drive_connects_localhost", "rx_local_drive", &format!("localhost:{port}"), 82)
-        .unwrap()
-        .encode(&mut frame);
+    Hello::new(
+        "drive_connects_localhost",
+        "rx_local_drive",
+        &format!("localhost:{port}"),
+        82,
+    )
+    .unwrap()
+    .encode(&mut frame);
     ctx.hello_frame = frame;
     *ctx.addrs_new.lock().unwrap() = vec![Address {
         ix: 0,
@@ -3703,7 +4194,10 @@ fn drive_connects_resolves_localhost_without_full_timeout() {
     }];
 
     let mut poll = mio::Poll::new().unwrap();
-    let mut io = Io { poll: &mut poll, write_interest: Vec::new() };
+    let mut io = Io {
+        poll: &mut poll,
+        write_interest: Vec::new(),
+    };
     let mut streams: WriteStreamList = Vec::new();
     let started = Instant::now();
     super::write::drive_connects(&mut io, &mut streams, &ctx, Duration::from_millis(500));
@@ -3711,7 +4205,11 @@ fn drive_connects_resolves_localhost_without_full_timeout() {
     stop.store(true, Ordering::Release);
     peer.join().unwrap();
 
-    assert_eq!(streams.len(), 1, "drive_connects must connect via localhost within 500 ms");
+    assert_eq!(
+        streams.len(),
+        1,
+        "drive_connects must connect via localhost within 500 ms"
+    );
     assert!(
         elapsed < Duration::from_millis(400),
         "drive_connects waited too long for localhost DNS: {elapsed:?}"

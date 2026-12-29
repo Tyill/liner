@@ -1,6 +1,6 @@
 use super::*;
 
-pub struct Liner{
+pub struct Liner {
     pub(super) hclient: *mut Client,
     pub(super) callbacks: Box<LinerCallbacks>,
 }
@@ -28,12 +28,7 @@ impl Liner {
     /// Peers on other database files are added with [`Liner::add_peer_addr`] before `run`
     /// (peers sharing the file come from the store).
     #[cfg(feature = "sqlite")]
-    pub fn new_sqlite(
-        unique_name: &str,
-        topic: &str,
-        localhost: &str,
-        sqlite_path: &str,
-    ) -> Liner {
+    pub fn new_sqlite(unique_name: &str, topic: &str, localhost: &str, sqlite_path: &str) -> Liner {
         unsafe {
             let unique = cstring_or_empty(unique_name);
             let path = cstring_or_empty(sqlite_path);
@@ -91,7 +86,10 @@ impl Liner {
     /// Passing `None`, calling again after a successful call, calling during or after the first
     /// `run` (including after `stop`), or calling from inside a callback returns `false` with
     /// `LNR_ERR_INVALID_ARG` and leaves the current callback unchanged.
-    pub fn set_status_callback(&mut self, cb: Option<Box<dyn FnMut(i32, &str, &str, &str) + Send>>) -> bool {
+    pub fn set_status_callback(
+        &mut self,
+        cb: Option<Box<dyn FnMut(i32, &str, &str, &str) + Send>>,
+    ) -> bool {
         // FFI first: inside a callback or after the first `run` it is refused there, and
         // `status_cb_` reads the `UnsafeCell` without a lock (serialized by `in_status_cb`).
         let installed = unsafe {
@@ -127,10 +125,11 @@ impl Liner {
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn set_log_callback(cb: Option<extern "C" fn(*const i8, *mut libc::c_void)>, udata: *mut libc::c_void) -> bool {
-        unsafe {
-            lnr_set_log_cb(cb, udata)
-        }
+    pub fn set_log_callback(
+        cb: Option<extern "C" fn(*const i8, *mut libc::c_void)>,
+        udata: *mut libc::c_void,
+    ) -> bool {
+        unsafe { lnr_set_log_cb(cb, udata) }
     }
 
     pub fn set_max_message_size(bytes: usize) -> bool {
@@ -229,8 +228,8 @@ impl Liner {
     /// Calling `run` again while the client is started or stopping does not replace the
     /// receive callback (when `state.is_run` is `true`, it returns `true` and keeps the
     /// existing callback unchanged).
-    pub fn run(&mut self, ucback: UCback)->bool{
-        unsafe{
+    pub fn run(&mut self, ucback: UCback) -> bool {
+        unsafe {
             let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
             // Check under `state` lock rather than `is_running()`: if `sender_thread` or
             // `stream_thread` dies, `is_running()` turns `false` while `receive_thread` is
@@ -291,33 +290,29 @@ impl Liner {
             })
         }
     }
-    pub fn subscribe(&mut self, topic: &str)->bool{
-        unsafe{
+    pub fn subscribe(&mut self, topic: &str) -> bool {
+        unsafe {
             let topic = cstring_or_empty(topic);
             lnr_subscribe(self.hclient, topic.as_ptr())
         }
     }
-    pub fn unsubscribe(&mut self, topic: &str)->bool{
-        unsafe{
+    pub fn unsubscribe(&mut self, topic: &str) -> bool {
+        unsafe {
             let topic = cstring_or_empty(topic);
             lnr_unsubscribe(self.hclient, topic.as_ptr())
         }
     }
-    pub fn refresh_address_topic(&mut self, topic: &str)->bool{
-        unsafe{
+    pub fn refresh_address_topic(&mut self, topic: &str) -> bool {
+        unsafe {
             let topic = cstring_or_empty(topic);
             lnr_refresh_address_topic(self.hclient, topic.as_ptr())
         }
     }
-    pub fn clear_stored_messages(&mut self)->bool{
-        unsafe{
-            lnr_clear_stored_messages(self.hclient)
-        }
+    pub fn clear_stored_messages(&mut self) -> bool {
+        unsafe { lnr_clear_stored_messages(self.hclient) }
     }
-    pub fn clear_addresses_of_topic(&mut self)->bool{
-        unsafe{
-            lnr_clear_addresses_of_topic(self.hclient)
-        }
+    pub fn clear_addresses_of_topic(&mut self) -> bool {
+        unsafe { lnr_clear_addresses_of_topic(self.hclient) }
     }
 
     /// After a successful [`Liner::run`], the resolved bind address (e.g. when `localhost` used port `0`).

@@ -1,23 +1,23 @@
+use crate::hello::{self, Hello, HelloAck, HelloResult};
 use crate::mempool::Mempool;
 use crate::message::Message;
-use crate::store::Store;
-use crate::{print_error, print_debug};
 use crate::settings;
-use crate::hello::{self, Hello, HelloAck, HelloResult};
 use crate::status::{
     StatusEmitter, StatusMsg, LNR_SENDER_ROUTE_LOST, LNR_SENDER_SEND_ERROR, LNR_SENDER_STORE_ERROR,
 };
+use crate::store::Store;
+use crate::{print_debug, print_error};
 
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::thread;
-use std::io::{Read, Write};
-use std::net::SocketAddr;
 use mio::net::TcpStream;
 use mio::{Interest, Token, Waker};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 mod enqueue;
 mod peers;
@@ -43,7 +43,7 @@ fn route_label(topic: &RouteTopic) -> String {
 /// A topic the peer did not list has no wire key ([`PeerWire::topic_map`] has no entry for
 /// its local key): such a message is never written, under a local key it would reach the peer
 /// as another topic.
-struct PeerWire{
+struct PeerWire {
     connection_key: i32,
     topics: HashMap<String, i32>, // topic -> key in the listener's store
     /// sender's key -> listener's key, rebuilt when `topic_keys` grows. Kept behind the
@@ -54,18 +54,18 @@ struct PeerWire{
 /// Topic keys of the sender's store: topic -> key. The length is published without the lock,
 /// so the writer sees a new topic with one atomic load.
 #[derive(Default)]
-struct TopicKeys{
+struct TopicKeys {
     map: Mutex<HashMap<String, i32>>,
     len: std::sync::atomic::AtomicUsize,
 }
 
-impl TopicKeys{
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, i32>>{
+impl TopicKeys {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, i32>> {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The key of `topic`: the known one, else `key`. The new length is published.
-    fn get_or_insert(&self, topic: &str, key: i32){
+    fn get_or_insert(&self, topic: &str, key: i32) {
         let mut map = self.lock();
         map.entry(topic.to_owned()).or_insert(key);
         self.len.store(map.len(), Ordering::Release);
@@ -83,7 +83,7 @@ impl TopicKeys{
 
 /// The key map of [`PeerWire`] at one point in time: handed out per batch, read without a lock.
 #[derive(Clone)]
-struct TopicMap{
+struct TopicMap {
     /// Length of `topic_keys` the map was built for.
     built_for: usize,
     /// `(sender's key, peer's key)`, ascending by the sender's key. By position, not in a
@@ -92,10 +92,10 @@ struct TopicMap{
     map: Arc<[(i32, i32)]>,
 }
 
-impl TopicMap{
+impl TopicMap {
     /// The peer's key of the topic stored locally under `local_key`; `None` for a topic the
     /// peer did not list.
-    fn get(&self, local_key: i32) -> Option<i32>{
+    fn get(&self, local_key: i32) -> Option<i32> {
         self.map
             .binary_search_by_key(&local_key, |(local, _)| *local)
             .ok()
@@ -103,17 +103,24 @@ impl TopicMap{
     }
 }
 
-impl PeerWire{
-    fn new(ack: &HelloAck) -> PeerWire{
-        PeerWire{
+impl PeerWire {
+    fn new(ack: &HelloAck) -> PeerWire {
+        PeerWire {
             connection_key: ack.key,
-            topics: ack.topics.iter().map(|(key, topic)| (topic.clone(), *key)).collect(),
-            topic_map: TopicMap{ built_for: 0, map: Arc::from(Vec::new()) },
+            topics: ack
+                .topics
+                .iter()
+                .map(|(key, topic)| (topic.clone(), *key))
+                .collect(),
+            topic_map: TopicMap {
+                built_for: 0,
+                map: Arc::from(Vec::new()),
+            },
         }
     }
 
     /// Whether the peer listed `topic` in the hello-ack this wire comes from.
-    fn has_topic(&self, topic: &str) -> bool{
+    fn has_topic(&self, topic: &str) -> bool {
         self.topics.contains_key(topic)
     }
 
@@ -121,9 +128,9 @@ impl PeerWire{
     /// peer did not list. Sender's key -> the peer's key, for the topics the peer listed.
     /// Rebuilt when a topic was added to `topic_keys` since the previous take. A snapshot:
     /// the caller holds the wire only to take it, and reads it for the whole batch.
-    fn topic_map(&mut self, topic_keys: &TopicKeys) -> TopicMap{
+    fn topic_map(&mut self, topic_keys: &TopicKeys) -> TopicMap {
         let keys_len = topic_keys.len.load(Ordering::Acquire);
-        if self.topic_map.built_for != keys_len{
+        if self.topic_map.built_for != keys_len {
             let local = topic_keys.lock();
             let mut map: Vec<(i32, i32)> = local
                 .iter()
@@ -142,7 +149,7 @@ impl PeerWire{
 /// Hello-acks of the connected peers, shared between the API thread ([`Sender::ensure_send_route`])
 /// and the writer thread ([`write::Connects::start`]): a route is used only for a topic the peer listed.
 #[derive(Default)]
-struct PeerTables{
+struct PeerTables {
     /// By peer slot: the wire keys of its current connection.
     wires: Mutex<Vec<Option<Arc<Mutex<PeerWire>>>>>,
     /// `(slot, topic)`: the peer's hello-ack did not list the topic, with the wire that refused it
@@ -155,13 +162,14 @@ struct PeerTables{
     gen: std::sync::atomic::AtomicU64,
 }
 
-impl PeerTables{
+impl PeerTables {
     /// The connection of slot `ix` answered its hello with `ack` and writes through `wire`.
-    fn connected(&self, ix: usize, addr: &str, ack: &HelloAck, wire: &Arc<Mutex<PeerWire>>){
-        if ack.truncated{
+    fn connected(&self, ix: usize, addr: &str, ack: &HelloAck, wire: &Arc<Mutex<PeerWire>>) {
+        if ack.truncated {
             print_error!(&format!(
                 "peer {} lists {} topics and cuts its table: topics beyond that are not reachable",
-                addr, ack.len()
+                addr,
+                ack.len()
             ));
         }
         let pending: Vec<String> = self
@@ -172,15 +180,21 @@ impl PeerTables{
             .filter(|(slot, _)| *slot == ix)
             .map(|(_, topic)| topic.clone())
             .collect();
-        self.unverified.lock().unwrap_or_else(|e| e.into_inner()).retain(|(slot, _)| *slot != ix);
+        self.unverified
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(slot, _)| *slot != ix);
         let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
         refused.retain(|(slot, _), _| *slot != ix);
         // The lines are logged after the lock: `log_cb` may call back into the library and
         // take `refused` itself.
         let mut dropped = Vec::new();
-        for topic in pending{
-            if !ack.topics.iter().any(|(_, t)| t == &topic){
-                dropped.push(format!("peer {} does not accept topic {}, route dropped", addr, topic));
+        for topic in pending {
+            if !ack.topics.iter().any(|(_, t)| t == &topic) {
+                dropped.push(format!(
+                    "peer {} does not accept topic {}, route dropped",
+                    addr, topic
+                ));
                 refused.insert((ix, topic), wire.clone());
             }
         }
@@ -190,7 +204,7 @@ impl PeerTables{
         }
         {
             let mut wires = self.wires.lock().unwrap_or_else(|e| e.into_inner());
-            if wires.len() <= ix{
+            if wires.len() <= ix {
                 wires.resize_with(ix + 1, || None);
             }
             wires[ix] = Some(wire.clone());
@@ -207,18 +221,26 @@ impl PeerTables{
         self.gen.fetch_add(1, Ordering::Release);
     }
 
-    fn wire_of(&self, ix: usize) -> Option<Arc<Mutex<PeerWire>>>{
-        self.wires.lock().unwrap_or_else(|e| e.into_inner()).get(ix).cloned().flatten()
+    fn wire_of(&self, ix: usize) -> Option<Arc<Mutex<PeerWire>>> {
+        self.wires
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ix)
+            .cloned()
+            .flatten()
     }
 
     /// Whether the connection of slot `ix` listed `topic` in its hello-ack.
     fn listed(&self, ix: usize, topic: &str) -> bool {
-        self.wire_of(ix)
-            .is_some_and(|wire| wire.lock().unwrap_or_else(|e| e.into_inner()).has_topic(topic))
+        self.wire_of(ix).is_some_and(|wire| {
+            wire.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .has_topic(topic)
+        })
     }
 
     /// Whether `wire` refused `topic` for slot `ix`.
-    fn is_refused(&self, ix: usize, topic: &str, wire: &Arc<Mutex<PeerWire>>) -> bool{
+    fn is_refused(&self, ix: usize, topic: &str, wire: &Arc<Mutex<PeerWire>>) -> bool {
         self.refused
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -227,12 +249,15 @@ impl PeerTables{
     }
 
     /// The peer subscribed to `topic` again: an earlier refusal is void.
-    fn topic_subscribed(&self, topic: &str){
-        self.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|(_, t), _| t != topic);
+    fn topic_subscribed(&self, topic: &str) {
+        self.refused
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(_, t), _| t != topic);
     }
 }
 
-struct WriteStream{
+struct WriteStream {
     ix: usize,
     connection_key: i32,
     address: String,
@@ -284,7 +309,7 @@ struct WriteStream{
 }
 impl WriteStream {
     pub fn new() -> WriteStream {
-        Self{
+        Self {
             ix: 0,
             connection_key: 0,
             address: "".to_string(),
@@ -317,7 +342,9 @@ impl WriteStream {
     /// Record the listener ACK; appends covered unacked messages to `out` (caller frees them).
     fn apply_ack(&mut self, last_mess_number: u64, out: &mut Vec<Message>) {
         self.last_mess_number = last_mess_number;
-        let acked = self.unacked.partition_point(|m| m.number_mess <= last_mess_number);
+        let acked = self
+            .unacked
+            .partition_point(|m| m.number_mess <= last_mess_number);
         out.extend(self.unacked.drain(..acked));
         self.sync_unacked_count();
     }
@@ -377,7 +404,11 @@ impl WriteBuffer {
         completed: &mut VecDeque<Message>,
         pong_wait_since: &mut Option<Instant>,
     ) {
-        while self.frames.front().is_some_and(|(end, _)| *end <= self.sent) {
+        while self
+            .frames
+            .front()
+            .is_some_and(|(end, _)| *end <= self.sent)
+        {
             if let Some((_, mess)) = self.frames.pop_front() {
                 match mess {
                     Some(m) => {
@@ -462,7 +493,7 @@ impl WriteBuffer {
 
 /// Reconnect schedule of one address of the connect queue.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ReconnectBackoff{
+struct ReconnectBackoff {
     /// Attempts in a row that did not give a lasting connection.
     failures: u32,
     /// Earliest time of the next attempt. `None`: connect on the next turn of the sender loop
@@ -470,28 +501,35 @@ struct ReconnectBackoff{
     retry_at: Option<Instant>,
 }
 
-impl ReconnectBackoff{
+impl ReconnectBackoff {
     /// Pause after `failures` attempts in a row: 100, 200, 400 ms, ... up to the periodic round.
-    fn pause(failures: u32) -> Duration{
+    fn pause(failures: u32) -> Duration {
         let step = 1u64 << failures.saturating_sub(1).min(16);
-        Duration::from_millis(settings::SENDER_RECONNECT_BACKOFF_MS.saturating_mul(step))
-            .min(Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS))
+        Duration::from_millis(settings::SENDER_RECONNECT_BACKOFF_MS.saturating_mul(step)).min(
+            Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS),
+        )
     }
 
     /// The attempt did not give a lasting connection: one more failure, the next pause.
-    fn failed(self, now: Instant) -> Self{
+    fn failed(self, now: Instant) -> Self {
         let failures = self.failures.saturating_add(1);
-        Self{ failures, retry_at: Some(now + Self::pause(failures)) }
+        Self {
+            failures,
+            retry_at: Some(now + Self::pause(failures)),
+        }
     }
 
     /// The same failures with no pause: for a connection that opened after them.
-    fn connected(self) -> Self{
-        Self{ failures: self.failures, retry_at: None }
+    fn connected(self) -> Self {
+        Self {
+            failures: self.failures,
+            retry_at: None,
+        }
     }
 }
 
 #[derive(Clone)]
-struct Address{
+struct Address {
     ix: usize,
     connection_key: i32,
     address: String,
@@ -549,7 +587,7 @@ fn slot_count_queued(count: &SlotCount) -> usize {
 /// After the slot changed, under the queue lock.
 fn slot_count_set_queued(count: &SlotCount, queued: usize) {
     count.queued.store(queued, Ordering::Release);
-} 
+}
 /// The sender thread's own: nothing outside it holds a stream, so the entries are not locked.
 type WriteStreamList = Vec<WriteStream>;
 
@@ -589,7 +627,11 @@ struct WriteCtx {
 }
 
 impl WriteCtx {
-    fn new(db: Arc<Mutex<dyn Store>>, hello_frame: Vec<u8>, status_emitter: StatusEmitter) -> WriteCtx {
+    fn new(
+        db: Arc<Mutex<dyn Store>>,
+        hello_frame: Vec<u8>,
+        status_emitter: StatusEmitter,
+    ) -> WriteCtx {
         #[cfg(test)]
         let test_name = db
             .lock()
@@ -637,11 +679,11 @@ impl WriteCtx {
     }
 }
 
-pub struct Sender{
+pub struct Sender {
     addrs_for: HashMap<String, usize>, // key addr, value addr_index
     slot_addrs: Vec<String>,           // by addr_index
     slot_listener_names: Vec<String>,  // by addr_index
-    route_topics: Vec<RouteTopic>, // by addr_index
+    route_topics: Vec<RouteTopic>,     // by addr_index
     saved_routes: HashSet<(String, String)>, // (addr, listener_topic) in sender_listener
     last_mess_number: Vec<u64>,
     connection_key: Vec<i32>,
@@ -675,7 +717,7 @@ pub struct Sender{
 /// of the topic and whether the peer listed the topic in its hello-ack (a verified route).
 /// Good for [`Sender::send_prepared`] on the same `Sender` until it is changed.
 #[derive(Clone, Copy, Debug)]
-pub struct PreparedRoute{
+pub struct PreparedRoute {
     ix: usize,
     listener_topic_key: i32,
     pub listed: bool,
@@ -684,7 +726,11 @@ pub struct PreparedRoute{
 #[cfg(test)]
 impl PreparedRoute {
     pub(crate) fn new(ix: usize, listener_topic_key: i32, listed: bool) -> Self {
-        Self { ix, listener_topic_key, listed }
+        Self {
+            ix,
+            listener_topic_key,
+            listed,
+        }
     }
 
     pub(crate) fn ix(self) -> usize {
@@ -728,7 +774,11 @@ pub enum EnqueueResult {
 }
 
 impl Sender {
-    pub fn new(db: Arc<Mutex<dyn Store>>, source_topic: &str, status_emitter: StatusEmitter)->Sender{
+    pub fn new(
+        db: Arc<Mutex<dyn Store>>,
+        source_topic: &str,
+        status_emitter: StatusEmitter,
+    ) -> Sender {
         // Every connection opens with this hello; the listener answers with the wire keys.
         let (hello_frame, hello_err): (Vec<u8>, Option<String>) = {
             let db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
@@ -751,7 +801,9 @@ impl Sender {
         if let Some(msg) = hello_err {
             print_error!(&msg);
         }
-        db.lock().unwrap_or_else(|e| e.into_inner()).set_source_topic(source_topic);
+        db.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_source_topic(source_topic);
         let mut ctx = WriteCtx::new(db, hello_frame, status_emitter.clone());
         // The thread polls its sockets and a waker the API thread signals. Without them there
         // is no thread, and `is_alive` refuses every send.
@@ -776,7 +828,7 @@ impl Sender {
                 Arc::new(ctx)
             }
         };
-        Sender{
+        Sender {
             addrs_for: HashMap::new(),
             slot_addrs: Vec::new(),
             slot_listener_names: Vec::new(),
@@ -804,7 +856,12 @@ impl Sender {
     pub(crate) fn stop(&mut self) -> Option<thread::Result<()>> {
         self.ctx.is_close.store(true, Ordering::Release);
         self.ctx.wake();
-        let handle = self.ctx.thread.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let handle = self
+            .ctx
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()?;
         // Skip self-join if called from within the sender thread itself.
         if handle.thread().id() == thread::current().id() {
             None
@@ -828,7 +885,6 @@ impl Sender {
         }
         ids
     }
-
 }
 
 #[cfg(test)]
@@ -911,6 +967,6 @@ mod tests;
 #[cfg(test)]
 #[cfg_attr(not(feature = "sqlite"), allow(unused_imports))]
 pub(crate) use tests::{
-    SenderPanicInjectGuard, test_inject_wdelay_panic, test_inject_write_lock_panic,
-    test_inject_write_messages_panic, test_inject_write_task_panic, test_pause_write_stream_addrs,
+    test_inject_wdelay_panic, test_inject_write_lock_panic, test_inject_write_messages_panic,
+    test_inject_write_task_panic, test_pause_write_stream_addrs, SenderPanicInjectGuard,
 };

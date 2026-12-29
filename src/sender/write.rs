@@ -9,7 +9,10 @@ const CONNECT_TOKEN: usize = usize::MAX / 2;
 const MAINTENANCE: Duration = Duration::from_millis(settings::SENDER_THREAD_WAIT_TIMEOUT_MS);
 
 pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
-    let mut io = Io { poll: &mut poll, write_interest: Vec::new() };
+    let mut io = Io {
+        poll: &mut poll,
+        write_interest: Vec::new(),
+    };
     let mut streams: WriteStreamList = Vec::new();
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut events = mio::Events::with_capacity(64);
@@ -42,7 +45,8 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
                 (None, None) => None,
             };
             let timeout = deadline.map_or(MAINTENANCE, |at| {
-                at.saturating_duration_since(Instant::now()).min(MAINTENANCE)
+                at.saturating_duration_since(Instant::now())
+                    .min(MAINTENANCE)
             });
             if let Err(err) = io.poll.poll(&mut events, Some(timeout)) {
                 if err.kind() != std::io::ErrorKind::Interrupted {
@@ -197,11 +201,21 @@ pub(super) struct Io<'a> {
 }
 
 impl Io<'_> {
-    fn register(&self, stream: &mut TcpStream, token: Token, interest: Interest) -> std::io::Result<()> {
+    fn register(
+        &self,
+        stream: &mut TcpStream,
+        token: Token,
+        interest: Interest,
+    ) -> std::io::Result<()> {
         self.poll.registry().register(stream, token, interest)
     }
 
-    fn reregister(&self, stream: &mut TcpStream, token: Token, interest: Interest) -> std::io::Result<()> {
+    fn reregister(
+        &self,
+        stream: &mut TcpStream,
+        token: Token,
+        interest: Interest,
+    ) -> std::io::Result<()> {
         self.poll.registry().reregister(stream, token, interest)
     }
 }
@@ -263,7 +277,10 @@ impl WriteStream {
             slot_count_set_queued(&self.unacked_count, slot.len());
         } else {
             drop(ml);
-            print_error!(&format!("abort_pending: messages index out of bounds {}", self.ix));
+            print_error!(&format!(
+                "abort_pending: messages index out of bounds {}",
+                self.ix
+            ));
             let mempool = ctx
                 .mempools
                 .lock()
@@ -272,7 +289,10 @@ impl WriteStream {
                 .cloned();
             match mempool {
                 Some(mempool) => Message::free_all(&mut pending_mess, &mempool),
-                None => print_error!(&format!("abort_pending: mempool index out of bounds {}", self.ix)),
+                None => print_error!(&format!(
+                    "abort_pending: mempool index out of bounds {}",
+                    self.ix
+                )),
             }
         }
     }
@@ -307,7 +327,11 @@ pub(super) fn sync_write_interest(io: &mut Io, streams: &mut WriteStreamList) ->
     all_synced
 }
 
-pub(super) fn check_available_stream(is_new_addr: &AtomicBool, now: Instant, prev_time: &mut Instant)->bool{
+pub(super) fn check_available_stream(
+    is_new_addr: &AtomicBool,
+    now: Instant,
+    prev_time: &mut Instant,
+) -> bool {
     if is_new_addr.load(Ordering::Relaxed)
         || now.saturating_duration_since(*prev_time)
             > Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS)
@@ -315,22 +339,21 @@ pub(super) fn check_available_stream(is_new_addr: &AtomicBool, now: Instant, pre
         is_new_addr.store(false, Ordering::Relaxed);
         *prev_time = now;
         true
-    }else{
+    } else {
         false
     }
 }
 
-pub(super) fn timeout_update_last_mess_number(now: Instant, prev_time: &mut Instant)->bool{
+pub(super) fn timeout_update_last_mess_number(now: Instant, prev_time: &mut Instant) -> bool {
     if now.saturating_duration_since(*prev_time)
         > Duration::from_millis(settings::UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS)
     {
         *prev_time = now;
         true
-    }else{
+    } else {
         false
     }
 }
-
 
 /// The listener's last acked number per connection, from the store: the messages it covers go
 /// back to their pool, the rest stays unacked, or in the slot for a later send. Runs on its
@@ -388,7 +411,7 @@ pub(super) fn update_last_mess_number(
                 slot_count_set_queued(&s.unacked_count, slot.len());
             }
         }
-        if !mess_for_free.is_empty(){
+        if !mess_for_free.is_empty() {
             // The pool of the slot is the one its stream keeps, or a copy from the list. A `match`
             // on `ctx.mempools.lock()..` keeps its guard until the end of the whole `match`, so
             // the copy is taken in a statement of its own: `ctx.mempools` is not held over the
@@ -419,7 +442,10 @@ pub(super) fn update_last_mess_number(
     drained
 }
 
-pub(super) fn connect_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<std::net::TcpStream> {
+pub(super) fn connect_with_timeout(
+    addr: &str,
+    timeout: Duration,
+) -> std::io::Result<std::net::TcpStream> {
     use std::io::{Error, ErrorKind};
     use std::net::ToSocketAddrs;
 
@@ -431,44 +457,64 @@ pub(super) fn connect_with_timeout(addr: &str, timeout: Duration) -> std::io::Re
     for sock_addr in addr.to_socket_addrs()? {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(last_err.unwrap_or_else(|| Error::new(ErrorKind::TimedOut, "connect timeout")));
+            return Err(
+                last_err.unwrap_or_else(|| Error::new(ErrorKind::TimedOut, "connect timeout"))
+            );
         }
         match std::net::TcpStream::connect_timeout(&sock_addr, remaining) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = Some(err),
         }
     }
-    Err(last_err.unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "could not resolve address")))
+    Err(last_err
+        .unwrap_or_else(|| Error::new(ErrorKind::InvalidInput, "could not resolve address")))
 }
 
 /// Write the hello on a connected stream and read the listener's hello-ack. `Ok` only for a
 /// successful ack; the stream stays blocking without a read timeout afterwards. The blocking
 /// form for the API thread (`probe_peer`); the sender thread runs the same exchange in
 /// [`Connects`].
-pub(super) fn hello_handshake(stream: &mut std::net::TcpStream, hello_frame: &[u8]) -> std::io::Result<HelloAck>{
+pub(super) fn hello_handshake(
+    stream: &mut std::net::TcpStream,
+    hello_frame: &[u8],
+) -> std::io::Result<HelloAck> {
     use std::io::{Error, ErrorKind};
-    if hello_frame.len() != hello::HELLO_FRAME_LEN{
-        return Err(Error::new(ErrorKind::InvalidData, "hello frame is not built"));
+    if hello_frame.len() != hello::HELLO_FRAME_LEN {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "hello frame is not built",
+        ));
     }
     // The ack carries the peer's topic table, so its length varies: the length prefix must be
     // one of a hello-ack (checked before anything is read or allocated for the rest).
     let mut prefix = [0u8; std::mem::size_of::<u32>()];
-    stream.set_read_timeout(Some(Duration::from_millis(settings::SENDER_HELLO_TIMEOUT_MS)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(
+        settings::SENDER_HELLO_TIMEOUT_MS,
+    )))?;
     stream.write_all(hello_frame)?;
     stream.read_exact(&mut prefix)?;
     let count = hello::ack_topics_count(u32::from_be_bytes(prefix) as usize).ok_or_else(|| {
-        Error::new(ErrorKind::InvalidData, format!("hello-ack: unexpected frame length {}", u32::from_be_bytes(prefix)))
+        Error::new(
+            ErrorKind::InvalidData,
+            format!(
+                "hello-ack: unexpected frame length {}",
+                u32::from_be_bytes(prefix)
+            ),
+        )
     })?;
     let mut frame: Vec<u8> = vec![0; hello::ack_frame_len(count)];
     frame[..std::mem::size_of::<u32>()].copy_from_slice(&prefix);
-    if let Err(err) = stream.read_exact(&mut frame[std::mem::size_of::<u32>()..]){
+    if let Err(err) = stream.read_exact(&mut frame[std::mem::size_of::<u32>()..]) {
         return Err(err);
     }
     let _ = stream.set_read_timeout(None);
     let ack = HelloAck::decode(&frame)
         .map_err(|err| Error::new(ErrorKind::InvalidData, format!("hello-ack: {:?}", err)))?;
-    if ack.result != HelloResult::Ok{
-        return Err(Error::new(ErrorKind::Other, format!("hello-ack: {:?}", ack.result)));
+    if ack.result != HelloResult::Ok {
+        return Err(Error::new(
+            ErrorKind::Other,
+            format!("hello-ack: {:?}", ack.result),
+        ));
     }
     Ok(ack)
 }
@@ -540,7 +586,11 @@ impl HostResolver {
                     }
                 }
             })?;
-        Ok(Self { tx: req_tx, rx: done_rx, in_flight: Vec::new() })
+        Ok(Self {
+            tx: req_tx,
+            rx: done_rx,
+            in_flight: Vec::new(),
+        })
     }
 }
 
@@ -564,7 +614,11 @@ enum Step {
     /// The hello is written in part.
     Hello { stream: TcpStream, sent: usize },
     /// The hello-ack is read in part: the 4-byte length prefix, then the frame.
-    Ack { stream: TcpStream, buf: Vec<u8>, got: usize },
+    Ack {
+        stream: TcpStream,
+        buf: Vec<u8>,
+        got: usize,
+    },
     /// The attempt is over; its stream was handed to the slot.
     Done,
 }
@@ -585,11 +639,16 @@ impl Connects {
 
     #[cfg(all(test, feature = "sqlite"))]
     pub(super) fn in_flight_resolves(&self) -> Vec<String> {
-        self.resolver.as_ref().map_or_else(Vec::new, |r| r.in_flight.clone())
+        self.resolver
+            .as_ref()
+            .map_or_else(Vec::new, |r| r.in_flight.clone())
     }
 
     pub(super) fn with_wake(wake_ctx: std::sync::Weak<WriteCtx>) -> Self {
-        Self { wake_ctx: Some(wake_ctx), ..Self::default() }
+        Self {
+            wake_ctx: Some(wake_ctx),
+            ..Self::default()
+        }
     }
 
     /// Only the test driver asks: the thread keeps its attempts till its poll times out.
@@ -605,10 +664,17 @@ impl Connects {
 
     /// Start the queued addresses that are not in backoff (those go back to the queue) and
     /// return the earliest retry among the addresses left in backoff: the loop wakes for it.
-    pub(super) fn start(&mut self, io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, now: Instant) -> Option<Instant> {
+    pub(super) fn start(
+        &mut self,
+        io: &mut Io,
+        streams: &mut WriteStreamList,
+        ctx: &WriteCtx,
+        now: Instant,
+    ) -> Option<Instant> {
         // Take the queue so we don't hold `addrs` across resolve/connect (ensure_send_route
         // also pushes here).
-        let pending: Vec<Address> = std::mem::take(&mut *ctx.addrs_new.lock().unwrap_or_else(|e| e.into_inner()));
+        let pending: Vec<Address> =
+            std::mem::take(&mut *ctx.addrs_new.lock().unwrap_or_else(|e| e.into_inner()));
         for addr in pending {
             // In backoff after a failed attempt: waits for its time, no connect.
             if addr.backoff.retry_at.is_some_and(|at| at > now) {
@@ -616,7 +682,10 @@ impl Connects {
                 continue;
             }
             if ctx.hello_frame.len() != hello::HELLO_FRAME_LEN {
-                let err = std::io::Error::new(std::io::ErrorKind::InvalidData, "hello frame is not built");
+                let err = std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "hello frame is not built",
+                );
                 let addr = connect_failed(addr, &err, streams, ctx);
                 self.requeue(ctx, addr);
                 continue;
@@ -641,7 +710,11 @@ impl Connects {
                     token,
                     addr,
                     deadline: now + Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS),
-                    step: Step::Connecting { stream, rest: VecDeque::new(), refused: None },
+                    step: Step::Connecting {
+                        stream,
+                        rest: VecDeque::new(),
+                        refused: None,
+                    },
                 };
                 self.by_token.insert(token, self.attempts.len());
                 self.attempts.push(attempt);
@@ -665,9 +738,17 @@ impl Connects {
                 continue;
             }
             let address = addr.address.clone();
-            if resolver.tx.send(ResolveReq { token, address: address.clone() }).is_err() {
+            if resolver
+                .tx
+                .send(ResolveReq {
+                    token,
+                    address: address.clone(),
+                })
+                .is_err()
+            {
                 self.resolver = None;
-                let err = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "resolver thread stopped");
+                let err =
+                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "resolver thread stopped");
                 let addr = connect_failed(addr, &err, streams, ctx);
                 self.requeue(ctx, addr);
                 continue;
@@ -692,7 +773,13 @@ impl Connects {
 
     /// Consume finished background DNS lookups and transition live attempts to `Step::Connecting`.
     /// Late results for expired attempts are discarded.
-    pub(super) fn poll_resolved(&mut self, io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, now: Instant) -> Option<Instant> {
+    pub(super) fn poll_resolved(
+        &mut self,
+        io: &mut Io,
+        streams: &mut WriteStreamList,
+        ctx: &WriteCtx,
+        now: Instant,
+    ) -> Option<Instant> {
         let mut ready: Vec<ResolveDone> = Vec::new();
         if let Some(resolver) = self.resolver.as_mut() {
             while let Ok(done) = resolver.rx.try_recv() {
@@ -710,11 +797,14 @@ impl Connects {
             if !matches!(self.attempts[ix].step, Step::Resolving) {
                 continue;
             }
-            let next_step = done.result.and_then(|sock_addrs| start_connecting(sock_addrs, done.token, io));
+            let next_step = done
+                .result
+                .and_then(|sock_addrs| start_connecting(sock_addrs, done.token, io));
             match next_step {
                 Ok(step) => {
                     let attempt = &mut self.attempts[ix];
-                    attempt.deadline = now + Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
+                    attempt.deadline =
+                        now + Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
                     attempt.step = step;
                 }
                 Err(err) => {
@@ -761,9 +851,21 @@ impl Connects {
 
     /// The socket of `token` made progress: as far as it goes without blocking. Returns the
     /// retry time of the address when the attempt failed.
-    pub(super) fn advance(&mut self, token: Token, io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, now: Instant) -> Option<Instant> {
+    pub(super) fn advance(
+        &mut self,
+        token: Token,
+        io: &mut Io,
+        streams: &mut WriteStreamList,
+        ctx: &WriteCtx,
+        now: Instant,
+    ) -> Option<Instant> {
         let ix = self.by_token.get(&token).copied()?;
-        let Attempt { step, deadline, addr, .. } = &mut self.attempts[ix];
+        let Attempt {
+            step,
+            deadline,
+            addr,
+            ..
+        } = &mut self.attempts[ix];
         let mut outcome: std::io::Result<Option<(TcpStream, HelloAck)>> = loop {
             match std::mem::replace(step, Step::Done) {
                 Step::Done => break Ok(None),
@@ -771,17 +873,26 @@ impl Connects {
                     *step = Step::Resolving;
                     break Ok(None);
                 }
-                Step::Connecting { stream, rest, refused } => {
+                Step::Connecting {
+                    stream,
+                    rest,
+                    refused,
+                } => {
                     match stream.take_error().ok().flatten() {
                         None => {
                             // Avoid Nagle + delayed-ACK ~40ms stalls on small end-of-batch writes.
                             let _ = stream.set_nodelay(true);
-                            *deadline = now + Duration::from_millis(settings::SENDER_HELLO_TIMEOUT_MS);
+                            *deadline =
+                                now + Duration::from_millis(settings::SENDER_HELLO_TIMEOUT_MS);
                             *step = Step::Hello { stream, sent: 0 };
                             // The hello goes out in this same turn.
                         }
                         Some(_) => {
-                            *step = Step::Connecting { stream, rest, refused };
+                            *step = Step::Connecting {
+                                stream,
+                                rest,
+                                refused,
+                            };
                             match next_socket(step, token, io) {
                                 Ok(()) => break Ok(None),
                                 Err(err) => break Err(err),
@@ -789,10 +900,19 @@ impl Connects {
                         }
                     }
                 }
-                Step::Hello { mut stream, mut sent } => {
+                Step::Hello {
+                    mut stream,
+                    mut sent,
+                } => {
                     let res = write_frame(&mut stream, &ctx.hello_frame, &mut sent);
                     match res {
-                        Ok(true) => *step = Step::Ack { stream, buf: vec![0; std::mem::size_of::<u32>()], got: 0 },
+                        Ok(true) => {
+                            *step = Step::Ack {
+                                stream,
+                                buf: vec![0; std::mem::size_of::<u32>()],
+                                got: 0,
+                            }
+                        }
                         Ok(false) => {
                             *step = Step::Hello { stream, sent };
                             break Ok(None);
@@ -800,7 +920,11 @@ impl Connects {
                         Err(err) => break Err(err),
                     }
                 }
-                Step::Ack { mut stream, mut buf, mut got } => {
+                Step::Ack {
+                    mut stream,
+                    mut buf,
+                    mut got,
+                } => {
                     let res = read_up(&mut stream, &mut buf, &mut got).and_then(|done| {
                         if !done {
                             return Ok(None);
@@ -829,7 +953,10 @@ impl Connects {
         // The handshake reads now: the socket waits for the peer, not for room.
         if let Step::Ack { stream, .. } = step {
             if let Err(err) = io.reregister(stream, token, Interest::READABLE) {
-                print_error!(&format!("connect reregister {} failed: {}", addr.address, err));
+                print_error!(&format!(
+                    "connect reregister {} failed: {}",
+                    addr.address, err
+                ));
                 outcome = Err(err);
             }
         }
@@ -857,7 +984,13 @@ impl Connects {
     }
 
     /// Attempts whose connect or hello ran out of time: a failed connect.
-    pub(super) fn expire(&mut self, _io: &mut Io,streams: &mut WriteStreamList, ctx: &WriteCtx, now: Instant) -> Option<Instant> {
+    pub(super) fn expire(
+        &mut self,
+        _io: &mut Io,
+        streams: &mut WriteStreamList,
+        ctx: &WriteCtx,
+        now: Instant,
+    ) -> Option<Instant> {
         let mut retry_at: Option<Instant> = None;
         while let Some(ix) = self.attempts.iter().position(|a| a.deadline <= now) {
             let attempt = self.remove(ix);
@@ -866,7 +999,8 @@ impl Connects {
                 Step::Connecting { .. } => "connect",
                 _ => "hello",
             };
-            let err = std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{} timeout", what));
+            let err =
+                std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{} timeout", what));
             let addr = connect_failed(attempt.addr, &err, streams, ctx);
             if let Some(at) = addr.backoff.retry_at {
                 retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
@@ -878,7 +1012,11 @@ impl Connects {
 }
 
 /// Open a non-blocking TCP connection to the first reachable resolved address and register it.
-fn start_connecting(mut sock_addrs: VecDeque<SocketAddr>, token: Token, io: &Io) -> std::io::Result<Step> {
+fn start_connecting(
+    mut sock_addrs: VecDeque<SocketAddr>,
+    token: Token,
+    io: &Io,
+) -> std::io::Result<Step> {
     let mut refused: Option<std::io::Error> = None;
     while let Some(sock_addr) = sock_addrs.pop_front() {
         let mut stream = match TcpStream::connect(sock_addr) {
@@ -892,16 +1030,28 @@ fn start_connecting(mut sock_addrs: VecDeque<SocketAddr>, token: Token, io: &Io)
             refused = Some(err);
             continue;
         }
-        return Ok(Step::Connecting { stream, rest: sock_addrs, refused });
+        return Ok(Step::Connecting {
+            stream,
+            rest: sock_addrs,
+            refused,
+        });
     }
     Err(refused.unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "could not resolve address")
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "could not resolve address",
+        )
     }))
 }
 
 /// The address refused or failed: the next one of the name, registered for the attempt.
 fn next_socket(step: &mut Step, token: Token, io: &Io) -> std::io::Result<()> {
-    let Step::Connecting { stream, rest, refused } = step else {
+    let Step::Connecting {
+        stream,
+        rest,
+        refused,
+    } = step
+    else {
         unreachable!("only a connecting attempt moves to the next address");
     };
     while let Some(sock_addr) = rest.pop_front() {
@@ -919,9 +1069,9 @@ fn next_socket(step: &mut Step, token: Token, io: &Io) -> std::io::Result<()> {
         *stream = next;
         return Ok(());
     }
-    Err(refused.take().unwrap_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")
-    }))
+    Err(refused
+        .take()
+        .unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timeout")))
 }
 
 /// The length prefix of a hello-ack is in: the rest of the frame is sized by it.
@@ -940,7 +1090,10 @@ fn open_ack(buf: &mut Vec<u8>, got: &mut usize) -> std::io::Result<()> {
 
 fn decode_ack(frame: &[u8]) -> std::io::Result<HelloAck> {
     let ack = HelloAck::decode(frame).map_err(|err| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("hello-ack: {:?}", err))
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("hello-ack: {:?}", err),
+        )
     })?;
     if ack.result != HelloResult::Ok {
         return Err(std::io::Error::new(
@@ -954,7 +1107,14 @@ fn decode_ack(frame: &[u8]) -> std::io::Result<HelloAck> {
 /// A connect and hello that succeeded: slot `ix` writes through the new connection, loaded with
 /// what the store kept for the peer. `Some(addr)`: the slot did not take the connection, the
 /// address goes back to the queue.
-fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx) -> Option<Address> {
+fn connect_ok(
+    addr: Address,
+    mut stream: TcpStream,
+    ack: HelloAck,
+    io: &mut Io,
+    streams: &mut WriteStreamList,
+    ctx: &WriteCtx,
+) -> Option<Address> {
     let ix = addr.ix;
     let _ = stream.set_nodelay(true);
     // Registered for the attempt under its connect token: the same socket only changes
@@ -962,7 +1122,12 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
     if let Err(err) = io.reregister(&mut stream, Token(ix), Interest::READABLE) {
         return Some(connect_failed(addr, &err, streams, ctx));
     }
-    let mempool = match ctx.mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix) {
+    let mempool = match ctx
+        .mempools
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(ix)
+    {
         Some(mp) => mp.clone(),
         None => {
             print_error!(&format!("connect: mempool index out of bounds {}", ix));
@@ -1008,8 +1173,8 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
                 Message::free_all(&mut prev_unacked, &mempool);
                 print_error!(&format!("connect: messages index out of bounds {}", ix));
             }
-        },
-        Err(err)=>{
+        }
+        Err(err) => {
             if !prev_unacked.is_empty() {
                 let mut mess_lock = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(slot) = mess_lock.get_mut(ix) {
@@ -1020,7 +1185,10 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
                     Message::free_all(&mut prev_unacked, &mempool);
                 }
             }
-            print_error!(&format!("db.load_messages_for_sender, {} {}", addr.address, err));
+            print_error!(&format!(
+                "db.load_messages_for_sender, {} {}",
+                addr.address, err
+            ));
             if ctx.status_emitter.is_enabled() {
                 let err_s = err.to_string();
                 ctx.status_emitter.emit_msg(
@@ -1041,8 +1209,11 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
         .get_last_mess_number_for_sender(connection_key);
     if let Ok(num) = last_number {
         last_ack_mess_number = num;
-    }else{
-        print_error!(format!("couldn't db.get_last_mess_number_for_sender {}", addr.address));
+    } else {
+        print_error!(format!(
+            "couldn't db.get_last_mess_number_for_sender {}",
+            addr.address
+        ));
     }
     // Drop already-ACKed messages loaded from the store so reconnect cannot
     // re-inflate the mempool with persisted at-least-once payloads.
@@ -1098,7 +1269,12 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
 }
 
 /// A connect or hello that failed: the address comes back with its backoff set, for the queue.
-fn connect_failed(mut addr: Address, err: &std::io::Error, _streams: &mut WriteStreamList, ctx: &WriteCtx) -> Address {
+fn connect_failed(
+    mut addr: Address,
+    err: &std::io::Error,
+    _streams: &mut WriteStreamList,
+    ctx: &WriteCtx,
+) -> Address {
     // Fallback if `client_connected` was missed: check if the peer registered a new
     // address in the store catalog under the same listener_name.
     let mut rebound_to: Option<String> = None;
@@ -1151,17 +1327,26 @@ fn connect_failed(mut addr: Address, err: &std::io::Error, _streams: &mut WriteS
             drop(mess_lock);
             // An empty slot is not saved: the store would be asked for its last number for nothing.
             if !mess.is_empty() {
-                save_mess_to_db(mess, &ctx.db, addr.ix, addr.connection_key, &ctx.mempools, &ctx.status_emitter);
+                save_mess_to_db(
+                    mess,
+                    &ctx.db,
+                    addr.ix,
+                    addr.connection_key,
+                    &ctx.mempools,
+                    &ctx.status_emitter,
+                );
             }
         } else {
-            print_error!(&format!("connect: messages index out of bounds on connect fail {}", addr.ix));
+            print_error!(&format!(
+                "connect: messages index out of bounds on connect fail {}",
+                addr.ix
+            ));
         }
     }
     // Next attempt after a growing pause, not on the next turn and not in 10 s.
     addr.backoff = addr.backoff.failed(Instant::now());
     addr
 }
-
 
 /// Scratch of the sender thread for its write steps, one for the whole run of the thread:
 /// nothing is allocated for a step once the first ones have set the capacities.
@@ -1284,7 +1469,10 @@ impl Drop for WriteBatchGuard<'_> {
             slot_count_set_queued(self.count, slot.len());
         } else {
             drop(ml);
-            print_error!(&format!("write_stream: messages index out of bounds {}", self.ix));
+            print_error!(&format!(
+                "write_stream: messages index out of bounds {}",
+                self.ix
+            ));
             if let Ok(mut mp) = self.mempool.lock() {
                 for m in self.to_requeue.iter() {
                     m.free_locked(&mut mp);
@@ -1316,11 +1504,7 @@ impl Drop for WriteBatchGuard<'_> {
 /// One non-blocking step of writing through the data socket of a slot ([`step`]) on the
 /// scratch of the thread, with the thread's errors reported.
 #[cfg(test)]
-pub(super) fn write_slot(
-    s: &mut WriteStream,
-    ctx: &WriteCtx,
-    scratch: &mut WriteScratch,
-) {
+pub(super) fn write_slot(s: &mut WriteStream, ctx: &WriteCtx, scratch: &mut WriteScratch) {
     write_slot_at(s, ctx, scratch, None);
 }
 
@@ -1353,7 +1537,8 @@ fn write_slot_at(
         // Nothing stays in flight: the connection closes with its messages back in the slot.
         s.abort_pending(ctx);
         s.has_close_request = true;
-        ctx.status_emitter.emit(LNR_SENDER_SEND_ERROR, &route_label(&s.topic), "", &msg);
+        ctx.status_emitter
+            .emit(LNR_SENDER_SEND_ERROR, &route_label(&s.topic), "", &msg);
     }
 }
 
@@ -1482,7 +1667,10 @@ fn step(
             }
         }
     }
-    let mempool = s.mempool.as_ref().expect("the pool of the slot is set above");
+    let mempool = s
+        .mempool
+        .as_ref()
+        .expect("the pool of the slot is set above");
     let tcp = s.stream.as_mut().expect("an open connection has a socket");
     let messages = env.messages;
     let status_emitter = env.status_emitter;
@@ -1503,7 +1691,10 @@ fn step(
         // Any bytes the socket had no room for on the previous step go first.
         if !guard.write_buf.is_empty() {
             let had_messages = guard.write_buf.has_messages();
-            match guard.write_buf.flush(tcp, guard.buff, &mut s.pong_wait_since) {
+            match guard
+                .write_buf
+                .flush(tcp, guard.buff, &mut s.pong_wait_since)
+            {
                 Ok(true) => {}
                 Ok(false) => break 'step,
                 Err(err) => {
@@ -1559,8 +1750,8 @@ fn step(
             let mut pool: Option<std::sync::MutexGuard<'_, Mempool>> = None;
             while let Some(mess) = guard.batch.pop_front() {
                 let num_mess = mess.number_mess;
-                let topic_key = match peer_keys.as_ref(){
-                    Some((connection_key, map)) => match map.get(mess.listener_topic_key){
+                let topic_key = match peer_keys.as_ref() {
+                    Some((connection_key, map)) => match map.get(mess.listener_topic_key) {
                         Some(key) => Some((*connection_key, key)),
                         // The peer did not list this topic in any hello-ack: the message
                         // is dropped here, never sent under a key of our own numbering.
@@ -1591,7 +1782,7 @@ fn step(
                     },
                     None => None,
                 };
-                if !is_shutdown && last_send_mess_number < num_mess{
+                if !is_shutdown && last_send_mess_number < num_mess {
                     last_send_mess_number = num_mess;
                     guard.current = Some(mess);
                     if test_take_panic_write_task(env.test_name()) {
@@ -1600,11 +1791,9 @@ fn step(
                     }
                     let frame = guard.current.as_ref().unwrap();
                     let ok = match pool.as_mut() {
-                        Some(mp) => frame.append_wire_frame_locked(
-                            mp,
-                            topic_key,
-                            &mut guard.write_buf.buf,
-                        ),
+                        Some(mp) => {
+                            frame.append_wire_frame_locked(mp, topic_key, &mut guard.write_buf.buf)
+                        }
                         None => match mempool.lock() {
                             Ok(mut mp) => {
                                 let ok = frame.append_wire_frame_locked(
@@ -1638,7 +1827,10 @@ fn step(
                     guard.write_buf.push_frame(end, guard.current.take());
                     if guard.write_buf.unsent_len() >= settings::WRITE_BUFFER_CAPACITY {
                         let _ = pool.take();
-                        match guard.write_buf.flush(tcp, guard.buff, &mut s.pong_wait_since) {
+                        match guard
+                            .write_buf
+                            .flush(tcp, guard.buff, &mut s.pong_wait_since)
+                        {
                             Ok(true) => {}
                             Ok(false) => break 'step,
                             Err(err) => {
@@ -1659,7 +1851,10 @@ fn step(
             Message::free_all(&mut dropped, mempool);
         }
         if !is_shutdown && !guard.write_buf.is_empty() {
-            match guard.write_buf.flush(tcp, guard.buff, &mut s.pong_wait_since) {
+            match guard
+                .write_buf
+                .flush(tcp, guard.buff, &mut s.pong_wait_since)
+            {
                 Ok(true) => {}
                 Ok(false) => break 'step,
                 Err(err) => {
@@ -1686,12 +1881,12 @@ fn step(
         let num_mess = mess.number_mess;
         if last_mess_number >= num_mess {
             free.push(mess);
-        }else if is_shutdown {
+        } else if is_shutdown {
             // Back to the send slot: check_streams_close persists at-least-once ones.
             guard.to_requeue.push(mess);
-        }else if mess.at_least_once_delivery() {
+        } else if mess.at_least_once_delivery() {
             s.unacked.push_back(mess);
-        }else{
+        } else {
             free.push(mess);
         }
     }
@@ -1815,11 +2010,18 @@ fn read_up(tcp_stream: &mut TcpStream, buf: &mut [u8], got: &mut usize) -> std::
 
 /// Writes a frame from `*sent` on. `Ok(true)` when all of it is out, `Ok(false)` when the
 /// socket had no room and the rest waits for the next step.
-fn write_frame(tcp_stream: &mut TcpStream, frame: &[u8], sent: &mut usize) -> std::io::Result<bool> {
+fn write_frame(
+    tcp_stream: &mut TcpStream,
+    frame: &[u8],
+    sent: &mut usize,
+) -> std::io::Result<bool> {
     loop {
         match tcp_stream.write(&frame[*sent..]) {
             Ok(0) => {
-                return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "socket closed"));
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "socket closed",
+                ));
             }
             Ok(len) => {
                 *sent += len;
@@ -1881,7 +2083,10 @@ pub(super) fn ping_idle_streams(streams: &mut WriteStreamList, now: Instant) -> 
         stream.write_buf.shrink();
         let ping = hello::ping_frame();
         let mut sent = 0;
-        let res = stream.stream.as_mut().map(|tcp| write_frame(tcp, &ping, &mut sent));
+        let res = stream
+            .stream
+            .as_mut()
+            .map(|tcp| write_frame(tcp, &ping, &mut sent));
         match res {
             Some(Ok(true)) => {
                 stream.last_write = now;
@@ -1902,13 +2107,13 @@ pub(super) fn ping_idle_streams(streams: &mut WriteStreamList, now: Instant) -> 
     (close_requested, activated)
 }
 
-pub(super) fn check_streams_close(streams: &mut WriteStreamList, ctx: &WriteCtx){
-    for stream in streams.iter_mut(){
+pub(super) fn check_streams_close(streams: &mut WriteStreamList, ctx: &WriteCtx) {
+    for stream in streams.iter_mut() {
         if stream.has_close_request && stream.is_active {
             stream.abort_pending(ctx);
         }
         if stream.has_close_request && !stream.is_closed && !stream.is_active {
-            if let Some(tcp) = stream.stream.as_ref(){
+            if let Some(tcp) = stream.stream.as_ref() {
                 let _ = tcp.shutdown(std::net::Shutdown::Both);
             }
             stream.stream = None;
@@ -1927,11 +2132,21 @@ pub(super) fn check_streams_close(streams: &mut WriteStreamList, ctx: &WriteCtx)
                     mess.extend(slot.drain(..));
                     slot_count_set_queued(&stream.unacked_count, 0);
                 } else {
-                    print_error!(&format!("check_streams_close: messages index out of bounds {}", ix));
+                    print_error!(&format!(
+                        "check_streams_close: messages index out of bounds {}",
+                        ix
+                    ));
                 }
             }
             if !mess.is_empty() {
-                save_mess_to_db(mess, &ctx.db, ix, connection_key, &ctx.mempools, &ctx.status_emitter);
+                save_mess_to_db(
+                    mess,
+                    &ctx.db,
+                    ix,
+                    connection_key,
+                    &ctx.mempools,
+                    &ctx.status_emitter,
+                );
             }
             ctx.status_emitter.emit_msg(
                 LNR_SENDER_ROUTE_LOST,
@@ -1946,15 +2161,17 @@ pub(super) fn check_streams_close(streams: &mut WriteStreamList, ctx: &WriteCtx)
             // has to outlive the longest pause of the schedule: a peer that drops its connections
             // a little later would start the schedule over on every one of them. A connection
             // that lasted starts the schedule over.
-            let backoff = if stream.opened_at.elapsed() >= Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS){
+            let backoff = if stream.opened_at.elapsed()
+                >= Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS)
+            {
                 ReconnectBackoff::default()
-            }else{
+            } else {
                 stream.backoff.failed(Instant::now())
             };
             {
                 let mut q = ctx.addrs_new.lock().unwrap_or_else(|e| e.into_inner());
                 if !q.iter().any(|a| a.ix == ix) {
-                    q.push(Address{
+                    q.push(Address {
                         ix,
                         connection_key,
                         address,
@@ -1975,9 +2192,14 @@ pub(super) fn check_streams_close(streams: &mut WriteStreamList, ctx: &WriteCtx)
     }
 }
 
-pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Mutex<dyn Store>,
-                   ix: usize, connection_key: i32, mempools: &Mutex<MempoolList>,
-                   status_emitter: &StatusEmitter){
+pub(super) fn save_mess_to_db(
+    mess: Vec<Message>,
+    db: &Mutex<dyn Store>,
+    ix: usize,
+    connection_key: i32,
+    mempools: &Mutex<MempoolList>,
+    status_emitter: &StatusEmitter,
+) {
     let mut last_send_mess_number: u64 = 0;
     // Both store calls below end their lock before the error is reported: `status_cb` and the
     // log callback may call back into the store.
@@ -1987,8 +2209,11 @@ pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Mutex<dyn Store>,
         .get_last_mess_number_for_sender(connection_key);
     if let Ok(num) = last_number {
         last_send_mess_number = num;
-    }else{
-        print_error!(format!("couldn't db.get_last_mess_number_for_sender, connection_key {}", connection_key));
+    } else {
+        print_error!(format!(
+            "couldn't db.get_last_mess_number_for_sender, connection_key {}",
+            connection_key
+        ));
         if status_emitter.is_enabled() {
             let ck = connection_key.to_string();
             status_emitter.emit_msg(
@@ -2003,7 +2228,10 @@ pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Mutex<dyn Store>,
     let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix) {
         Some(mp) => mp.clone(),
         None => {
-            print_error!(&format!("save_mess_to_db: mempool index out of bounds {}", ix));
+            print_error!(&format!(
+                "save_mess_to_db: mempool index out of bounds {}",
+                ix
+            ));
             return;
         }
     };
@@ -2050,12 +2278,20 @@ pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Mutex<dyn Store>,
 
 /// The store of a connection that dropped with messages in flight, against the listener's ack
 /// of now: what the ack covers is freed, the rest is put back for the next connect.
-fn ack_stored_messages(db: &Mutex<dyn Store>, mempools: &Mutex<MempoolList>,
-                       ix: usize, connection_key: i32, status_emitter: &StatusEmitter) {
+fn ack_stored_messages(
+    db: &Mutex<dyn Store>,
+    mempools: &Mutex<MempoolList>,
+    ix: usize,
+    connection_key: i32,
+    status_emitter: &StatusEmitter,
+) {
     let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix) {
         Some(mp) => mp.clone(),
         None => {
-            print_error!(&format!("ack_stored_messages: mempool index out of bounds {}", ix));
+            print_error!(&format!(
+                "ack_stored_messages: mempool index out of bounds {}",
+                ix
+            ));
             return;
         }
     };
@@ -2069,11 +2305,20 @@ fn ack_stored_messages(db: &Mutex<dyn Store>, mempools: &Mutex<MempoolList>,
     match stored {
         Ok(stored) => save_mess_to_db(stored, db, ix, connection_key, mempools, status_emitter),
         Err(err) => {
-            print_error!(&format!("db.load_messages_for_sender, connection_key {}, err {}", connection_key, err));
+            print_error!(&format!(
+                "db.load_messages_for_sender, connection_key {}, err {}",
+                connection_key, err
+            ));
             if status_emitter.is_enabled() {
                 let ck = connection_key.to_string();
                 let err_s = err.to_string();
-                status_emitter.emit_msg(LNR_SENDER_STORE_ERROR, "", "", StatusMsg::LoadMessagesForSender, &[&ck, &err_s]);
+                status_emitter.emit_msg(
+                    LNR_SENDER_STORE_ERROR,
+                    "",
+                    "",
+                    StatusMsg::LoadMessagesForSender,
+                    &[&ck, &err_s],
+                );
             }
         }
     }
@@ -2084,14 +2329,20 @@ fn ack_stored_messages(db: &Mutex<dyn Store>, mempools: &Mutex<MempoolList>,
 /// may have come since: its store is read against it one last time.
 /// Every connection is let go: what is in flight or queued goes to the store, to be sent
 /// after a restart.
-pub(super) fn close_streams(streams: &mut WriteStreamList, ctx: &WriteCtx){
-    for s in streams.iter_mut(){
+pub(super) fn close_streams(streams: &mut WriteStreamList, ctx: &WriteCtx) {
+    for s in streams.iter_mut() {
         s.has_close_request = true;
         s.abort_pending(ctx);
     }
     for (ix, s) in streams.iter().enumerate() {
         if s.unacked_stored {
-            ack_stored_messages(&ctx.db, &ctx.mempools, ix, s.connection_key, &ctx.status_emitter);
+            ack_stored_messages(
+                &ctx.db,
+                &ctx.mempools,
+                ix,
+                s.connection_key,
+                &ctx.status_emitter,
+            );
         }
     }
     let mut pending: Vec<(usize, i32, Vec<Message>)> = Vec::new();
@@ -2137,7 +2388,14 @@ pub(super) fn close_streams(streams: &mut WriteStreamList, ctx: &WriteCtx){
         }
     }
     for (ix, connection_key, mess_for_send) in pending {
-        save_mess_to_db(mess_for_send, &ctx.db, ix, connection_key, &ctx.mempools, &ctx.status_emitter);
+        save_mess_to_db(
+            mess_for_send,
+            &ctx.db,
+            ix,
+            connection_key,
+            &ctx.mempools,
+            &ctx.status_emitter,
+        );
     }
 }
 
@@ -2151,7 +2409,12 @@ impl Drop for Sender {
 /// no attempt is in flight or `wait` runs out. Returns what [`Connects::start`] does. The
 /// `sync_write_interest` of the end of a turn is the caller's.
 #[cfg(all(test, feature = "sqlite"))]
-pub(super) fn drive_connects(io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, wait: Duration) -> Option<Instant> {
+pub(super) fn drive_connects(
+    io: &mut Io,
+    streams: &mut WriteStreamList,
+    ctx: &WriteCtx,
+    wait: Duration,
+) -> Option<Instant> {
     let mut connects = Connects::default();
     let mut events = mio::Events::with_capacity(64);
     let deadline = Instant::now() + wait;
@@ -2163,10 +2426,18 @@ pub(super) fn drive_connects(io: &mut Io, streams: &mut WriteStreamList, ctx: &W
         }
         let mut until = deadline.min(connects.next_deadline().unwrap_or(deadline));
         // `drive_connects` has no waker on `Connects`, so cap poll sleep while DNS is active.
-        if connects.resolver.as_ref().is_some_and(|r| !r.in_flight.is_empty()) {
+        if connects
+            .resolver
+            .as_ref()
+            .is_some_and(|r| !r.in_flight.is_empty())
+        {
             until = until.min(now + Duration::from_millis(5));
         }
-        if io.poll.poll(&mut events, Some(until.saturating_duration_since(now))).is_err() {
+        if io
+            .poll
+            .poll(&mut events, Some(until.saturating_duration_since(now)))
+            .is_err()
+        {
             break;
         }
         for event in &events {
@@ -2191,8 +2462,16 @@ pub(super) fn drive_connects(io: &mut Io, streams: &mut WriteStreamList, ctx: &W
 /// [`drive_connects`] on a poll of its own, followed by the `sync_write_interest` of the end of
 /// a turn. Returns what [`Connects::start`] does.
 #[cfg(all(test, feature = "sqlite"))]
-pub(super) fn append_streams(poll: &mut mio::Poll, streams: &mut WriteStreamList, ctx: &WriteCtx, wait: Duration) -> Option<Instant> {
-    let mut io = Io { poll, write_interest: Vec::new() };
+pub(super) fn append_streams(
+    poll: &mut mio::Poll,
+    streams: &mut WriteStreamList,
+    ctx: &WriteCtx,
+    wait: Duration,
+) -> Option<Instant> {
+    let mut io = Io {
+        poll,
+        write_interest: Vec::new(),
+    };
     let retry_at = drive_connects(&mut io, streams, ctx, wait);
     sync_write_interest(&mut io, streams);
     retry_at
@@ -2230,4 +2509,3 @@ pub(super) fn test_drop_write_batch_guard(
     };
     drop(guard);
 }
-

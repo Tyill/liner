@@ -5,8 +5,7 @@ use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-pub type LogCbackIntern =
-    extern "C" fn(message: *const i8, udata: *mut libc::c_void);
+pub type LogCbackIntern = extern "C" fn(message: *const i8, udata: *mut libc::c_void);
 
 struct LogSink {
     cb: LogCbackIntern,
@@ -380,13 +379,18 @@ mod tests {
         // Below `probe`, so on unwind the hook is cleared before it is freed. The callback is
         // released first, then its thread is joined: the clear waits for that callback.
         let _restore = RestoreLogCb;
-        let emitter = Join(Some(std::thread::spawn(|| emit_error_line("own-refusal-probe"))));
+        let emitter = Join(Some(std::thread::spawn(|| {
+            emit_error_line("own-refusal-probe")
+        })));
         let release = Release(&probe.go);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !probe.entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
-        assert!(probe.entered.load(Ordering::SeqCst), "the hook did not start");
+        assert!(
+            probe.entered.load(Ordering::SeqCst),
+            "the hook did not start"
+        );
 
         // What `clear_log_cb` does, a few times, while the hook runs on the emitter.
         for _ in 0..32 {
@@ -487,8 +491,15 @@ mod tests {
             UData(&inside as *const AtomicUsize as *mut libc::c_void),
         );
         emit_error_line("probe line");
-        assert_eq!(inside.load(Ordering::SeqCst), 1, "log callback must run inside the user-callback flag");
-        assert!(!crate::status::in_user_callback(), "flag must be cleared after the callback returns");
+        assert_eq!(
+            inside.load(Ordering::SeqCst),
+            1,
+            "log callback must run inside the user-callback flag"
+        );
+        assert!(
+            !crate::status::in_user_callback(),
+            "flag must be cleared after the callback returns"
+        );
     }
 
     /// A hook may not replace itself: the call is refused and the hook stays.
@@ -501,7 +512,8 @@ mod tests {
         extern "C" fn probe_cb(_msg: *const i8, udata: *mut libc::c_void) {
             let seen = unsafe { &*(udata as *const (AtomicUsize, AtomicBool)) };
             if seen.0.fetch_add(1, Ordering::SeqCst) == 0 {
-                seen.1.store(!set_log_cb(None, UData::null()), Ordering::SeqCst);
+                seen.1
+                    .store(!set_log_cb(None, UData::null()), Ordering::SeqCst);
             }
         }
 
@@ -592,7 +604,7 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned();
             if line.starts_with("own-deferred-") {
-                unsafe { &*(udata as *mut Mutex<Vec<String>> )}
+                unsafe { &*(udata as *mut Mutex<Vec<String>>) }
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .push(line);
@@ -718,7 +730,10 @@ mod tests {
         }
 
         /// Raises a line on a new thread; the channel reports that the call returned.
-        fn emit_on_thread(_probe: &Arc<Probe>, line: &'static str) -> std::sync::mpsc::Receiver<()> {
+        fn emit_on_thread(
+            _probe: &Arc<Probe>,
+            line: &'static str,
+        ) -> std::sync::mpsc::Receiver<()> {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
                 emit_error_line(line);

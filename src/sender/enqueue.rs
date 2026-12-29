@@ -11,7 +11,13 @@ impl Sender {
         at_least_once_delivery: bool,
     ) -> EnqueueResult {
         let compressed = Message::compress_if_worth(data);
-        self.send_to_compressed(addr_to, listener_topic, data, compressed.as_deref(), at_least_once_delivery)
+        self.send_to_compressed(
+            addr_to,
+            listener_topic,
+            data,
+            compressed.as_deref(),
+            at_least_once_delivery,
+        )
     }
 
     /// [`Self::send_to`] with the payload compressed by the caller ([`Message::compress_if_worth`]),
@@ -26,7 +32,10 @@ impl Sender {
     ) -> EnqueueResult {
         let Some(route) = self.prepare_route(addr_to, listener_topic) else {
             if self.ctx.is_alive.load(Ordering::Acquire) {
-                print_error!(&format!("send_to: route not prepared: {} {}", addr_to, listener_topic));
+                print_error!(&format!(
+                    "send_to: route not prepared: {} {}",
+                    addr_to, listener_topic
+                ));
             } else {
                 print_error!("send_to: sender thread is not alive");
             }
@@ -64,7 +73,7 @@ impl Sender {
         at_least_once_delivery: bool,
         max_msg_size: usize,
     ) -> EnqueueResult {
-        let PreparedRoute{ ix, .. } = route;
+        let PreparedRoute { ix, .. } = route;
         let cap = settings::max_send_queue();
         if self.slot_is_full(ix, cap) {
             return EnqueueResult::Busy;
@@ -199,7 +208,11 @@ impl Sender {
         at_least_once_delivery: bool,
         max_msg_size: usize,
     ) -> Result<(u64, Message), EnqueueResult> {
-        let PreparedRoute{ ix, listener_topic_key, listed: _ } = route;
+        let PreparedRoute {
+            ix,
+            listener_topic_key,
+            listed: _,
+        } = route;
         let connection_key = match self.connection_key.get(ix) {
             Some(v) => *v,
             None => {
@@ -258,7 +271,12 @@ impl Sender {
         Ok((number_mess, mess))
     }
 
-    pub(super) fn send_mess_notify(&mut self, mess: Message, ix: usize, cap: usize) -> EnqueueResult {
+    pub(super) fn send_mess_notify(
+        &mut self,
+        mess: Message,
+        ix: usize,
+        cap: usize,
+    ) -> EnqueueResult {
         let mut mess_lock = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
         let was_empty = match queue_message(&mut mess_lock, &self.unacked_counts, mess, ix, cap) {
             Ok(was_empty) => was_empty,
@@ -281,9 +299,10 @@ impl Sender {
     /// the queue lock, on the slot's count; [`queue_message`] checks again under it.
     fn slot_is_full(&self, ix: usize, cap: usize) -> bool {
         cap > 0
-            && self.unacked_counts.get(ix).is_some_and(|count| {
-                slot_count_written(count) + slot_count_queued(count) >= cap
-            })
+            && self
+                .unacked_counts
+                .get(ix)
+                .is_some_and(|count| slot_count_written(count) + slot_count_queued(count) >= cap)
     }
 }
 
@@ -304,7 +323,11 @@ fn queue_message(
         ));
         return Err((EnqueueResult::Fail, mess));
     };
-    let depth = slot.len() + unacked_counts.get(ix).map(|c| slot_count_written(c)).unwrap_or(0);
+    let depth = slot.len()
+        + unacked_counts
+            .get(ix)
+            .map(|c| slot_count_written(c))
+            .unwrap_or(0);
     if cap > 0 && depth >= cap {
         return Err((EnqueueResult::Busy, mess));
     }
@@ -317,7 +340,12 @@ fn queue_message(
 }
 
 impl Sender {
-    pub(super) fn append_new_state(&mut self, db: &mut dyn Store, addr_to: &str, listener_topic: &str)->bool{
+    pub(super) fn append_new_state(
+        &mut self,
+        db: &mut dyn Store,
+        addr_to: &str,
+        listener_topic: &str,
+    ) -> bool {
         let listener_name = match db.get_listener_unique_name(listener_topic, addr_to) {
             Ok(name) => name,
             Err(_) => {
@@ -373,7 +401,10 @@ impl Sender {
             }
         };
         if let Err(err) = db.set_sender_topic_by_connection_key_from_sender(connection_key) {
-            print_error!(&format!("db.set_sender_topic_by_connection_key_from_sender {}", err));
+            print_error!(&format!(
+                "db.set_sender_topic_by_connection_key_from_sender {}",
+                err
+            ));
             // A listener closes a handshake whose connection_key has no row in the store, so
             // connecting now would only be refused. The peer is not added: the next send (or
             // the next start, via `load_prev_connects`) runs this registration again.
@@ -396,20 +427,25 @@ impl Sender {
         self.slot_listener_names.push(listener_name);
         self.peer_mempools.push(mempool.clone());
         self.unacked_counts.push(Arc::new(SlotCount::default()));
-        self.ctx.mempools.lock().unwrap_or_else(|e| e.into_inner()).push(mempool);
+        self.ctx
+            .mempools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(mempool);
         {
             let mut messages = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
             messages.push(VecDeque::new());
-            self.ctx.slot_connection_keys
+            self.ctx
+                .slot_connection_keys
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(connection_key);
         }
         self.route_topics.push(route_topic(listener_topic));
         if is_saved {
-            self.saved_routes.insert((addr_to.to_string(), listener_topic.to_string()));
+            self.saved_routes
+                .insert((addr_to.to_string(), listener_topic.to_string()));
         }
         true
     }
-
 }

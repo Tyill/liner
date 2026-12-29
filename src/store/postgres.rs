@@ -2,7 +2,7 @@
 //!
 //! Enable with Cargo feature **`postgres`** (`--features postgres`).
 
-use crate::{message::Message, mempool::Mempool, print_error};
+use crate::{mempool::Mempool, message::Message, print_error};
 
 use super::store::{DbError, DbResult, Store};
 use postgres::{Client, Error, NoTls, Statement};
@@ -138,8 +138,7 @@ const UPDATE_MESS_NUMBER_SQL: &str =
 const INSERT_MESS_NUMBER_SQL: &str =
     "INSERT INTO conn_mess_number (connection_key, v) VALUES ($1, $2) \
      ON CONFLICT (connection_key) DO NOTHING";
-const SELECT_MESS_NUMBER_SQL: &str =
-    "SELECT v FROM conn_mess_number WHERE connection_key = $1";
+const SELECT_MESS_NUMBER_SQL: &str = "SELECT v FROM conn_mess_number WHERE connection_key = $1";
 
 #[derive(Default)]
 struct CachedStatements {
@@ -335,9 +334,11 @@ impl Postgres {
         })?;
         let mut addrs: Vec<String> = Vec::with_capacity(entries.len());
         let prefix = cache_name_topic_prefix(topic);
-        self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+        self.unique_name_cache
+            .retain(|k, _| !k.starts_with(&prefix));
         for (addr, name) in entries {
-            self.unique_name_cache.insert(cache_name_key(topic, &addr), name);
+            self.unique_name_cache
+                .insert(cache_name_key(topic, &addr), name);
             addrs.push(addr);
         }
         self.topic_addr_cache.insert(topic.to_string(), addrs);
@@ -434,7 +435,8 @@ impl Store for Postgres {
             Some(t) => {
                 self.topic_addr_cache.remove(t);
                 let prefix = cache_name_topic_prefix(t);
-                self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+                self.unique_name_cache
+                    .retain(|k, _| !k.starts_with(&prefix));
             }
         }
     }
@@ -557,7 +559,11 @@ impl Store for Postgres {
         })
     }
 
-    fn get_addresses_of_topic(&mut self, without_cache: bool, topic: &str) -> DbResult<Vec<String>> {
+    fn get_addresses_of_topic(
+        &mut self,
+        without_cache: bool,
+        topic: &str,
+    ) -> DbResult<Vec<String>> {
         if !self.topic_addr_cache.contains_key(topic) || without_cache {
             self.init_addresses_of_topic(topic)?;
         }
@@ -604,7 +610,8 @@ impl Store for Postgres {
         })?;
         let addrs: Vec<String> = out.iter().map(|(a, _)| a.clone()).collect();
         let prefix = cache_name_topic_prefix(topic);
-        self.unique_name_cache.retain(|k, _| !k.starts_with(&prefix));
+        self.unique_name_cache
+            .retain(|k, _| !k.starts_with(&prefix));
         for (addr, name) in &out {
             self.unique_name_cache
                 .insert(cache_name_key(topic, addr), name.clone());
@@ -705,7 +712,10 @@ impl Store for Postgres {
     fn get_peer_addrs(&mut self) -> DbResult<Vec<String>> {
         let name = self.unique_name.clone();
         self.with_client(|client| {
-            let rows = client.query("SELECT addr FROM peer_addr WHERE client_name = $1 ORDER BY addr", &[&name])?;
+            let rows = client.query(
+                "SELECT addr FROM peer_addr WHERE client_name = $1 ORDER BY addr",
+                &[&name],
+            )?;
             Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
         })
     }
@@ -713,8 +723,10 @@ impl Store for Postgres {
     fn remove_peer_addr(&mut self, addr: &str) -> DbResult<bool> {
         let name = self.unique_name.clone();
         self.with_client(|client| {
-            let removed =
-                client.execute("DELETE FROM peer_addr WHERE client_name = $1 AND addr = $2", &[&name, &addr])?;
+            let removed = client.execute(
+                "DELETE FROM peer_addr WHERE client_name = $1 AND addr = $2",
+                &[&name, &addr],
+            )?;
             Ok(removed > 0)
         })
     }
@@ -845,7 +857,12 @@ impl Store for Postgres {
         })
     }
 
-    fn set_last_mess_number_from_listener(&mut self, connection_key: i32, prev: u64, val: u64) -> DbResult<bool> {
+    fn set_last_mess_number_from_listener(
+        &mut self,
+        connection_key: i32,
+        prev: u64,
+        val: u64,
+    ) -> DbResult<bool> {
         let v = i64::try_from(val).map_err(|_| DbError::new("mess_number too large for i64"))?;
         let p = i64::try_from(prev).map_err(|_| DbError::new("mess_number too large for i64"))?;
         self.with_session(|client, stmts| {
@@ -892,16 +909,14 @@ impl Store for Postgres {
         connection_key: i32,
         mess: Vec<Message>,
     ) -> DbResult<()> {
-        const INSERT_MESSAGES_SQL: &str =
-            "INSERT INTO conn_messages (connection_key, payload) \
+        const INSERT_MESSAGES_SQL: &str = "INSERT INTO conn_messages (connection_key, payload) \
              SELECT $1, p FROM unnest($2::bytea[]) WITH ORDINALITY AS t(p, ord) ORDER BY ord";
         let encoded = crate::store::encode_and_free_messages(mempool, mess);
         if encoded.is_empty() {
             return Ok(());
         }
         self.with_session(|client, stmts| {
-            let insert_stmt =
-                cached_stmt(client, &mut stmts.insert_messages, INSERT_MESSAGES_SQL)?;
+            let insert_stmt = cached_stmt(client, &mut stmts.insert_messages, INSERT_MESSAGES_SQL)?;
             client.execute(insert_stmt, &[&connection_key, &encoded])?;
             Ok(())
         })
@@ -917,10 +932,8 @@ impl Store for Postgres {
         const DELETE_MESSAGES_SQL: &str =
             "DELETE FROM conn_messages WHERE connection_key = $1 AND id <= $2";
         self.with_session(|client, stmts| {
-            let select_stmt =
-                cached_stmt(client, &mut stmts.select_messages, SELECT_MESSAGES_SQL)?;
-            let delete_stmt =
-                cached_stmt(client, &mut stmts.delete_messages, DELETE_MESSAGES_SQL)?;
+            let select_stmt = cached_stmt(client, &mut stmts.select_messages, SELECT_MESSAGES_SQL)?;
+            let delete_stmt = cached_stmt(client, &mut stmts.delete_messages, DELETE_MESSAGES_SQL)?;
             let mut tx = client.transaction()?;
             let rows = tx.query(select_stmt, &[&connection_key])?;
             if rows.is_empty() {
@@ -958,8 +971,11 @@ impl Store for Postgres {
         const SELECT_LAST_MESSAGE_SQL: &str =
             "SELECT payload FROM conn_messages WHERE connection_key = $1 ORDER BY id DESC LIMIT 1";
         let payload: Option<Vec<u8>> = self.with_session(|client, stmts| {
-            let stmt =
-                cached_stmt(client, &mut stmts.select_last_message, SELECT_LAST_MESSAGE_SQL)?;
+            let stmt = cached_stmt(
+                client,
+                &mut stmts.select_last_message,
+                SELECT_LAST_MESSAGE_SQL,
+            )?;
             if let Some(row) = client.query_opt(stmt, &[&connection_key])? {
                 Ok(Some(row.try_get(0)?))
             } else {
@@ -1047,13 +1063,28 @@ mod tests {
         let url = require_pg_url!();
         let _lock = test_db_lock();
         let mut db = fresh_db("pg_hello_listener", &url);
-        let a = db.register_sender_hello("pg_hello_a", "pg_hello_t", "").unwrap();
-        let b = db.register_sender_hello("pg_hello_b", "pg_hello_t", "").unwrap();
+        let a = db
+            .register_sender_hello("pg_hello_a", "pg_hello_t", "")
+            .unwrap();
+        let b = db
+            .register_sender_hello("pg_hello_b", "pg_hello_t", "")
+            .unwrap();
         assert_eq!((a, b), (1, 2));
         // A bound channel keeps its key; a new sender with the same topic gets its own.
-        assert_eq!(db.register_sender_hello("pg_hello_a", "pg_hello_t", "").unwrap(), a);
-        assert_eq!(db.register_sender_hello("pg_hello_c", "pg_hello_t", "").unwrap(), 3);
-        assert_eq!(db.get_sender_topic_by_connection_key(b).unwrap(), "pg_hello_t");
+        assert_eq!(
+            db.register_sender_hello("pg_hello_a", "pg_hello_t", "")
+                .unwrap(),
+            a
+        );
+        assert_eq!(
+            db.register_sender_hello("pg_hello_c", "pg_hello_t", "")
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            db.get_sender_topic_by_connection_key(b).unwrap(),
+            "pg_hello_t"
+        );
     }
 
     #[test]
@@ -1064,14 +1095,23 @@ mod tests {
         let mut sender = fresh_db("pg_hello_sender", &url);
         sender.set_source_topic("pg_hello_src");
         // The channel is named after the listener it leads to.
-        let own = sender.get_connection_key_for_sender("pg_hello_listener").unwrap();
+        let own = sender
+            .get_connection_key_for_sender("pg_hello_listener")
+            .unwrap();
         let mut listener = Postgres::new("pg_hello_listener", &url).expect("Postgres::new");
         assert_eq!(
-            listener.register_sender_hello("pg_hello_sender", "pg_hello_src", "").unwrap(),
+            listener
+                .register_sender_hello("pg_hello_sender", "pg_hello_src", "")
+                .unwrap(),
             own
         );
         // The listener's own channels never reuse the sender's key.
-        assert!(listener.get_connection_key_for_sender("pg_hello_other").unwrap() > own);
+        assert!(
+            listener
+                .get_connection_key_for_sender("pg_hello_other")
+                .unwrap()
+                > own
+        );
     }
 
     #[test]
@@ -1079,11 +1119,23 @@ mod tests {
         let url = require_pg_url!();
         let _lock = test_db_lock();
         let mut db = fresh_db("pg_hello_listener", &url);
-        db.register_sender_hello("pg_hello_a", "pg_hello_t", "10.0.0.1:4000").unwrap();
-        assert_eq!(db.get_addresses_of_topic(true, "pg_hello_t").unwrap(), vec!["10.0.0.1:4000"]);
-        assert_eq!(db.get_listener_unique_name("pg_hello_t", "10.0.0.1:4000").unwrap(), "pg_hello_a");
-        db.register_sender_hello("pg_hello_b", "pg_hello_u", "").unwrap();
-        assert!(db.get_addresses_of_topic(true, "pg_hello_u").unwrap().is_empty());
+        db.register_sender_hello("pg_hello_a", "pg_hello_t", "10.0.0.1:4000")
+            .unwrap();
+        assert_eq!(
+            db.get_addresses_of_topic(true, "pg_hello_t").unwrap(),
+            vec!["10.0.0.1:4000"]
+        );
+        assert_eq!(
+            db.get_listener_unique_name("pg_hello_t", "10.0.0.1:4000")
+                .unwrap(),
+            "pg_hello_a"
+        );
+        db.register_sender_hello("pg_hello_b", "pg_hello_u", "")
+            .unwrap();
+        assert!(db
+            .get_addresses_of_topic(true, "pg_hello_u")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1105,10 +1157,7 @@ mod tests {
         ];
         db.save_messages_from_sender(&pool, ck, msgs).unwrap();
 
-        let peek = db
-            .load_last_message_for_sender(&pool, ck)
-            .unwrap()
-            .unwrap();
+        let peek = db.load_last_message_for_sender(&pool, ck).unwrap().unwrap();
         assert_eq!(peek.number_mess, 5);
         peek.free(&pool);
 
@@ -1153,11 +1202,15 @@ mod tests {
         let _lock = test_db_lock();
         let mut db = fresh_db("me", &url);
         db.set_source_topic("me");
-        db.save_listener_for_sender("127.0.0.1:1", "news", "").unwrap();
-        db.save_listener_for_sender("127.0.0.1:2", "news", "").unwrap();
-        db.save_listener_for_sender("127.0.0.1:3", "news", "peer2").unwrap();
+        db.save_listener_for_sender("127.0.0.1:1", "news", "")
+            .unwrap();
+        db.save_listener_for_sender("127.0.0.1:2", "news", "")
+            .unwrap();
+        db.save_listener_for_sender("127.0.0.1:3", "news", "peer2")
+            .unwrap();
 
-        db.remove_sender_listener("news", "peer1", "127.0.0.1:1").unwrap();
+        db.remove_sender_listener("news", "peer1", "127.0.0.1:1")
+            .unwrap();
         let mut left = db.get_listeners_of_sender().unwrap();
         left.sort();
         assert_eq!(
@@ -1213,12 +1266,18 @@ mod tests {
         listener.set_source_topic("t_peer1");
         listener.set_source_localhost("127.0.0.1:1");
 
-        s1.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1").unwrap();
-        s1.save_listener_for_sender("127.0.0.1:1", "topic_b", "peer1").unwrap();
-        s1.save_listener_for_sender("127.0.0.1:2", "topic_a", "peer2").unwrap();
-        s2.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1").unwrap();
+        s1.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1")
+            .unwrap();
+        s1.save_listener_for_sender("127.0.0.1:1", "topic_b", "peer1")
+            .unwrap();
+        s1.save_listener_for_sender("127.0.0.1:2", "topic_a", "peer2")
+            .unwrap();
+        s2.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1")
+            .unwrap();
 
-        listener.remove_listener_routes_for_topic("topic_a").unwrap();
+        listener
+            .remove_listener_routes_for_topic("topic_a")
+            .unwrap();
 
         let mut s1_left = s1.get_listeners_of_sender().unwrap();
         s1_left.sort();
@@ -1256,7 +1315,11 @@ mod tests {
         );
 
         db.clear_stored_messages().expect("clear_stored_messages");
-        assert_eq!(db.get_peer_addrs().unwrap(), vec![a, b], "peers are not stored messages");
+        assert_eq!(
+            db.get_peer_addrs().unwrap(),
+            vec![a, b],
+            "peers are not stored messages"
+        );
 
         assert!(db.remove_peer_addr(a).unwrap());
         assert!(!db.remove_peer_addr(a).unwrap(), "it is not saved any more");
@@ -1329,7 +1392,9 @@ mod tests {
 
         // Hold ACCESS SHARE on sender_listener inside an open transaction.
         let mut reader = Client::connect(&url, NoTls).expect("connect reader");
-        reader.batch_execute("BEGIN; SELECT count(*) FROM sender_listener;").unwrap();
+        reader
+            .batch_execute("BEGIN; SELECT count(*) FROM sender_listener;")
+            .unwrap();
 
         let t0 = std::time::Instant::now();
         let db2 = Postgres::new("lock_u2", &url)
@@ -1351,8 +1416,8 @@ mod tests {
         impl Drop for RestoreClientNameCol {
             fn drop(&mut self) {
                 if let Ok(mut c) = Postgres::connect_and_configure(&self.0) {
-                    let has_tmp = column_exists(&mut c, "sender_listener", "client_name_r7")
-                        .unwrap_or(false);
+                    let has_tmp =
+                        column_exists(&mut c, "sender_listener", "client_name_r7").unwrap_or(false);
                     let has_orig =
                         column_exists(&mut c, "sender_listener", "client_name").unwrap_or(false);
                     if has_tmp && !has_orig {
@@ -1366,7 +1431,9 @@ mod tests {
         let _restore_col = RestoreClientNameCol(url.clone());
         let mut locker = Postgres::connect_and_configure(&url).expect("connect locker");
         locker
-            .batch_execute("ALTER TABLE sender_listener RENAME COLUMN client_name TO client_name_r7;")
+            .batch_execute(
+                "ALTER TABLE sender_listener RENAME COLUMN client_name TO client_name_r7;",
+            )
             .unwrap();
 
         // Hold ACCESS EXCLUSIVE on sender_listener: connect_and_init would try to re-add
@@ -1527,22 +1594,23 @@ mod tests {
         // Missing catalog entry for legacy row still succeeds and removes the route.
         let mut db = Postgres::new("r8_sender", &url).unwrap();
         db.set_source_topic("r8_src");
-        db.save_listener_for_sender("127.0.0.1:9", "r8_missing", "").unwrap();
+        db.save_listener_for_sender("127.0.0.1:9", "r8_missing", "")
+            .unwrap();
         db.clear_stored_messages().unwrap();
         assert!(db.get_listeners_of_sender().unwrap().is_empty());
 
         // Real DB error during catalog lookup must propagate and preserve sender_listener.
         let mut db = Postgres::new("r8_sender", &url).unwrap();
         db.set_source_topic("r8_src");
-        db.save_listener_for_sender("127.0.0.1:9", "r8_news", "").unwrap();
+        db.save_listener_for_sender("127.0.0.1:9", "r8_news", "")
+            .unwrap();
 
         struct RestoreTopicAddr(String);
         impl Drop for RestoreTopicAddr {
             fn drop(&mut self) {
                 if let Ok(mut c) = Postgres::connect_and_configure(&self.0) {
-                    let _ = c.batch_execute(
-                        "ALTER TABLE IF EXISTS topic_addr_r8 RENAME TO topic_addr",
-                    );
+                    let _ =
+                        c.batch_execute("ALTER TABLE IF EXISTS topic_addr_r8 RENAME TO topic_addr");
                 }
             }
         }

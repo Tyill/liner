@@ -1,6 +1,5 @@
-
-use std::collections::BTreeMap;
 use std::collections::btree_map;
+use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 use std::ptr;
 
@@ -21,8 +20,7 @@ fn write_uninit_slice(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
     }
 }
 
-
-pub struct Mempool{
+pub struct Mempool {
     buff: Vec<Box<[MaybeUninit<u8>]>>,
     // key: size, value: free positions. `alloc` scans the buckets from the requested size
     // up, so empty buckets in between are useless steps under the pool lock: a bucket is
@@ -40,9 +38,9 @@ pub struct Mempool{
     glued_scratch: Vec<(usize, usize)>,
 }
 
-impl Mempool{
-    pub fn new()->Mempool{
-        Mempool{
+impl Mempool {
+    pub fn new() -> Mempool {
+        Mempool {
             buff: Vec::new(),
             free_mem: BTreeMap::new(),
             has_empty_bucket: false,
@@ -52,7 +50,7 @@ impl Mempool{
             glued_scratch: Vec::new(),
         }
     }
-    pub fn alloc(&mut self, req_size: usize)->(usize, usize){    
+    pub fn alloc(&mut self, req_size: usize) -> (usize, usize) {
         // The smallest free block that fits, its last free position.
         let found = {
             let mut sizes = self.free_mem.range_mut(req_size..);
@@ -108,20 +106,21 @@ impl Mempool{
         self.free_mem_len_decrease(req_size);
         (pos, req_size)
     }
-    fn new_mem(&mut self, req_size: usize)->(usize, usize){
-        if self.free_len > req_size{
-            if let Some(fm) = self.check_free_mem(req_size){
+    fn new_mem(&mut self, req_size: usize) -> (usize, usize) {
+        if self.free_len > req_size {
+            if let Some(fm) = self.check_free_mem(req_size) {
                 self.free_mem_len_decrease(req_size);
                 return fm;
-            } 
+            }
         }
         let csz = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
         let chunks = req_size.div_ceil(settings::MEMPOOL_CHUNK_SIZE_BYTE);
         for _ in 0..chunks {
-            self.buff.push(Box::new_uninit_slice(settings::MEMPOOL_CHUNK_SIZE_BYTE));
+            self.buff
+                .push(Box::new_uninit_slice(settings::MEMPOOL_CHUNK_SIZE_BYTE));
         }
         let endlen = chunks * settings::MEMPOOL_CHUNK_SIZE_BYTE - req_size;
-        if endlen > 0{
+        if endlen > 0 {
             let nsz = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
             self.free_mem_insert_pos(endlen, nsz - endlen);
             self.free_len += endlen;
@@ -217,7 +216,8 @@ impl Mempool{
         self.glued_scratch = glued;
         let buff_len_bytes = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
         if buff_len_bytes > 0
-            && self.free_len > (settings::MEMPOOL_MIN_PERCENT_FOR_RESIZE * buff_len_bytes as f32) as usize
+            && self.free_len
+                > (settings::MEMPOOL_MIN_PERCENT_FOR_RESIZE * buff_len_bytes as f32) as usize
             && buff_len_bytes > settings::MEMPOOL_OVER_SIZE_MB * 1024 * 1024
         {
             let reserved_end = if has_req_mem { req_pos + req_size } else { 0 };
@@ -234,22 +234,24 @@ impl Mempool{
     /// positions for every piece it drops. Kept as the reference for
     /// `defragmentation_gives_what_the_reference_one_does`.
     #[cfg(test)]
-    fn check_free_mem_reference(&mut self, req_size: usize)->Option<(usize, usize)>{
+    fn check_free_mem_reference(&mut self, req_size: usize) -> Option<(usize, usize)> {
         let csz = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
-        if self.free_len < req_size || 
-           (self.free_len - req_size) < (settings::MEMPOOL_MIN_PERCENT_FOR_COMPRESS * csz as f32) as usize{
+        if self.free_len < req_size
+            || (self.free_len - req_size)
+                < (settings::MEMPOOL_MIN_PERCENT_FOR_COMPRESS * csz as f32) as usize
+        {
             return None;
         }
         let mut free_len_all = 0;
         let mut free_mem_pos: BTreeMap<usize, usize> = BTreeMap::new(); // pos, len
-        for (len, positions) in &self.free_mem{
-            for pos in positions{
+        for (len, positions) in &self.free_mem {
+            for pos in positions {
                 free_mem_pos.insert(*pos, *len);
                 free_len_all += *len;
             }
         }
-        self.free_len = free_len_all;     // на всякий обновим
-        // The bucket `alloc` keeps empty is dropped here, as the current one drops it.
+        self.free_len = free_len_all; // на всякий обновим
+                                      // The bucket `alloc` keeps empty is dropped here, as the current one drops it.
         if self.has_empty_bucket {
             self.free_mem.retain(|_, positions| !positions.is_empty());
             self.has_empty_bucket = false;
@@ -262,29 +264,36 @@ impl Mempool{
             let mut new_free_len: usize = 0;
             let mut count = 0;
             let len = free_mem_pos.len();
-            for m in free_mem_pos{
+            for m in free_mem_pos {
                 let (free_pos, free_len) = m;
                 let has_new_len = start_free_pos + new_free_len == free_pos && count > 0;
-                if has_new_len{
-                    if new_free_len == prev_free_len{
-                        if let Some(index) = self.free_mem[&prev_free_len].iter().position(|v| *v == start_free_pos) {
+                if has_new_len {
+                    if new_free_len == prev_free_len {
+                        if let Some(index) = self.free_mem[&prev_free_len]
+                            .iter()
+                            .position(|v| *v == start_free_pos)
+                        {
                             self.free_mem_remove_pos(prev_free_len, index);
                         }
                     }
-                    if let Some(index) = self.free_mem[&free_len].iter().position(|v| *v == free_pos) {
+                    if let Some(index) =
+                        self.free_mem[&free_len].iter().position(|v| *v == free_pos)
+                    {
                         self.free_mem_remove_pos(free_len, index);
                     }
                     new_free_len += free_len;
                     count += 1;
-                    if count < len{
+                    if count < len {
                         continue;
                     }
                 }
-                if new_free_len > prev_free_len{
-                    if new_free_len >= req_size && (new_free_len < min_free_len || min_free_len == 0){
+                if new_free_len > prev_free_len {
+                    if new_free_len >= req_size
+                        && (new_free_len < min_free_len || min_free_len == 0)
+                    {
                         min_free_len = new_free_len;
                     }
-                    free_mem.push((start_free_pos, new_free_len));                                     
+                    free_mem.push((start_free_pos, new_free_len));
                 }
                 start_free_pos = free_pos;
                 prev_free_len = free_len;
@@ -294,34 +303,36 @@ impl Mempool{
         }
         let mut has_req_mem = false;
         let mut req_pos: usize = 0;
-        for m in free_mem{
+        for m in free_mem {
             let (free_pos, free_len) = m;
-            if !has_req_mem && req_size > 0 && free_len == min_free_len && min_free_len >= req_size{
+            if !has_req_mem && req_size > 0 && free_len == min_free_len && min_free_len >= req_size
+            {
                 let endlen = free_len - req_size;
-                if endlen > 0 {                    
+                if endlen > 0 {
                     self.free_mem_insert_pos(endlen, free_pos + req_size);
                 }
                 req_pos = free_pos;
-                has_req_mem = true;        
-            }else{
+                has_req_mem = true;
+            } else {
                 self.free_mem_insert_pos(free_len, free_pos);
-            }                
+            }
         }
         let buff_len_bytes = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
         if buff_len_bytes > 0
-            && self.free_len > (settings::MEMPOOL_MIN_PERCENT_FOR_RESIZE * buff_len_bytes as f32) as usize
+            && self.free_len
+                > (settings::MEMPOOL_MIN_PERCENT_FOR_RESIZE * buff_len_bytes as f32) as usize
             && buff_len_bytes > settings::MEMPOOL_OVER_SIZE_MB * 1024 * 1024
         {
             let reserved_end = if has_req_mem { req_pos + req_size } else { 0 };
             let _ = self.shrink_free_tail(buff_len_bytes, reserved_end, has_req_mem);
         }
-        if has_req_mem{    
+        if has_req_mem {
             Some((req_pos, req_size))
-        }else{
+        } else {
             None
-        }     
+        }
     }
-    fn free_mem_insert_pos(&mut self, free_len: usize, free_pos: usize){
+    fn free_mem_insert_pos(&mut self, free_len: usize, free_pos: usize) {
         match self.free_mem.entry(free_len) {
             btree_map::Entry::Vacant(e) => {
                 e.insert(vec![free_pos]);
@@ -336,21 +347,21 @@ impl Mempool{
             }
         }
     }
-    fn free_mem_remove_pos(&mut self, free_len: usize, index: usize){
+    fn free_mem_remove_pos(&mut self, free_len: usize, index: usize) {
         let positions = self.free_mem.get_mut(&free_len).unwrap();
         positions.swap_remove(index);
         if positions.is_empty() {
             self.free_mem.remove(&free_len);
         }
     }
-    fn free_mem_len_decrease(&mut self, req_size: usize){
-        if self.free_len >= req_size{
+    fn free_mem_len_decrease(&mut self, req_size: usize) {
+        if self.free_len >= req_size {
             self.free_len -= req_size;
-        }else{
+        } else {
             self.free_len = 0;
         }
-    }    
-    pub fn free(&mut self, pos: usize, length: usize){
+    }
+    pub fn free(&mut self, pos: usize, length: usize) {
         if length == 0 {
             return;
         }
@@ -361,12 +372,11 @@ impl Mempool{
         self.free_mem_insert_pos(length, pos);
         self.free_len += length;
         self.free_count += 1;
-        if self.free_count > settings::MEMPOOL_FREE_COUNT_FOR_RESIZE{
+        if self.free_count > settings::MEMPOOL_FREE_COUNT_FOR_RESIZE {
             self.check_free_mem(0);
             self.free_count = 0;
         }
     }
-
 
     fn shrink_free_tail(
         &mut self,
@@ -377,25 +387,29 @@ impl Mempool{
         // Shrink tail blocks iteratively while possible.
         loop {
             // Search from the end (largest free_len first) to maximize shrink per step.
-            let candidate = self.free_mem.iter().rev().find_map(|(&free_len, positions)| {
-                positions.iter().enumerate().find_map(|(index, &pos)| {
-                    let ends_at_buffer = pos + free_len == buff_len_bytes;
-                    if !ends_at_buffer {
-                        return None;
-                    }
-                    let aligned = pos % settings::MEMPOOL_CHUNK_SIZE_BYTE == 0
-                        && free_len % settings::MEMPOOL_CHUNK_SIZE_BYTE == 0;
-                    if !aligned {
-                        return None;
-                    }
-                    // Do not shrink away a region that intersects the reserved req block.
-                    // It's safe to shrink only if the reserved block ends before this tail starts.
-                    if has_req_mem && reserved_end > pos {
-                        return None;
-                    }
-                    Some((free_len, index, pos))
-                })
-            });
+            let candidate = self
+                .free_mem
+                .iter()
+                .rev()
+                .find_map(|(&free_len, positions)| {
+                    positions.iter().enumerate().find_map(|(index, &pos)| {
+                        let ends_at_buffer = pos + free_len == buff_len_bytes;
+                        if !ends_at_buffer {
+                            return None;
+                        }
+                        let aligned = pos % settings::MEMPOOL_CHUNK_SIZE_BYTE == 0
+                            && free_len % settings::MEMPOOL_CHUNK_SIZE_BYTE == 0;
+                        if !aligned {
+                            return None;
+                        }
+                        // Do not shrink away a region that intersects the reserved req block.
+                        // It's safe to shrink only if the reserved block ends before this tail starts.
+                        if has_req_mem && reserved_end > pos {
+                            return None;
+                        }
+                        Some((free_len, index, pos))
+                    })
+                });
 
             let Some((free_len, index, pos)) = candidate else {
                 break;
@@ -427,18 +441,20 @@ impl Mempool{
     pub fn debug_free_count(&self) -> usize {
         self.free_count
     }
-  
+
     pub fn write_num<T>(&mut self, pos: usize, value: T)
-    where T: ToBeBytes{
+    where
+        T: ToBeBytes,
+    {
         let lpos = pos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
         let offset = pos % settings::MEMPOOL_CHUNK_SIZE_BYTE;
         let bytes = value.to_be_bytes();
         let src = bytes.as_ref();
-                        
-        if offset + std::mem::size_of::<T>() <= settings::MEMPOOL_CHUNK_SIZE_BYTE{
+
+        if offset + std::mem::size_of::<T>() <= settings::MEMPOOL_CHUNK_SIZE_BYTE {
             let arr = &mut self.buff[lpos];
             write_uninit_slice(&mut arr[offset..offset + std::mem::size_of::<T>()], src);
-        }else{
+        } else {
             let aleft = &mut self.buff[lpos];
             let left = settings::MEMPOOL_CHUNK_SIZE_BYTE - offset;
             write_uninit_slice(&mut aleft[offset..], &src[0..left]);
@@ -447,19 +463,19 @@ impl Mempool{
             let right = std::mem::size_of::<T>() - left;
             write_uninit_slice(&mut aright[..right], &src[left..]);
         }
-    } 
-    pub fn write_array(&mut self, pos: usize, value: &[u8]){
+    }
+    pub fn write_array(&mut self, pos: usize, value: &[u8]) {
         self.write_num(pos, value.len() as i32);
         self.write_data(pos + std::mem::size_of::<i32>(), value);
     }
-    pub fn write_data(&mut self, pos: usize, value: &[u8]){
+    pub fn write_data(&mut self, pos: usize, value: &[u8]) {
         let mut cpos = pos;
         let mut clen = 0;
         while clen < value.len() {
             let lpos = cpos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
             let offset = cpos % settings::MEMPOOL_CHUNK_SIZE_BYTE;
-        
-            let arr = &mut self.buff[lpos]; // может не попасть в один 
+
+            let arr = &mut self.buff[lpos]; // может не попасть в один
             let wlen = (value.len() - clen).min(settings::MEMPOOL_CHUNK_SIZE_BYTE - offset);
             write_uninit_slice(&mut arr[offset..offset + wlen], &value[clen..clen + wlen]);
 
@@ -467,16 +483,20 @@ impl Mempool{
             clen += wlen;
         }
     }
-   
-    pub fn read_u64(&self, pos: usize)->u64{
+
+    pub fn read_u64(&self, pos: usize) -> u64 {
         let lpos = pos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
         let offset = pos % settings::MEMPOOL_CHUNK_SIZE_BYTE;
-        
-        if offset + std::mem::size_of::<u64>() <= settings::MEMPOOL_CHUNK_SIZE_BYTE{
+
+        if offset + std::mem::size_of::<u64>() <= settings::MEMPOOL_CHUNK_SIZE_BYTE {
             let arr = &self.buff[lpos];
-            u64::from_be_bytes(read_init_slice(&arr[offset..offset + std::mem::size_of::<u64>()]).try_into().unwrap())
-        }else{
-            let mut oarr= [0; 8];
+            u64::from_be_bytes(
+                read_init_slice(&arr[offset..offset + std::mem::size_of::<u64>()])
+                    .try_into()
+                    .unwrap(),
+            )
+        } else {
+            let mut oarr = [0; 8];
 
             let aleft = &self.buff[lpos];
             let left = aleft.len() - offset;
@@ -489,15 +509,19 @@ impl Mempool{
             u64::from_be_bytes(oarr)
         }
     }
-    pub fn read_u32(&self, pos: usize)->u32{
+    pub fn read_u32(&self, pos: usize) -> u32 {
         let lpos = pos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
         let offset = pos % settings::MEMPOOL_CHUNK_SIZE_BYTE;
-        
-        if offset + std::mem::size_of::<u32>() <= settings::MEMPOOL_CHUNK_SIZE_BYTE{
+
+        if offset + std::mem::size_of::<u32>() <= settings::MEMPOOL_CHUNK_SIZE_BYTE {
             let arr = &self.buff[lpos];
-            u32::from_be_bytes(read_init_slice(&arr[offset..offset + std::mem::size_of::<u32>()]).try_into().unwrap())
-        }else{
-            let mut oarr= [0; 4];
+            u32::from_be_bytes(
+                read_init_slice(&arr[offset..offset + std::mem::size_of::<u32>()])
+                    .try_into()
+                    .unwrap(),
+            )
+        } else {
+            let mut oarr = [0; 4];
 
             let aleft = &self.buff[lpos];
             let left = aleft.len() - offset;
@@ -510,22 +534,22 @@ impl Mempool{
             u32::from_be_bytes(oarr)
         }
     }
-    pub fn read_u8(&self, pos: usize)->u8{
+    pub fn read_u8(&self, pos: usize) -> u8 {
         let lpos = pos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
         let offset = pos % settings::MEMPOOL_CHUNK_SIZE_BYTE;
-        
+
         let arr = &self.buff[lpos];
         // Safety: callers only read bytes previously written.
         unsafe { arr[offset].assume_init() }
-    }   
-    pub fn read_data(&self, pos: usize, out: &mut[u8]){
+    }
+    pub fn read_data(&self, pos: usize, out: &mut [u8]) {
         let mut cpos = pos;
         let mut clen = 0;
         while clen < out.len() {
             let lpos = cpos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
             let offset = cpos % settings::MEMPOOL_CHUNK_SIZE_BYTE;
-                    
-            let arr = &self.buff[lpos]; // может не попасть в один 
+
+            let arr = &self.buff[lpos]; // может не попасть в один
             let wlen = (out.len() - clen).min(settings::MEMPOOL_CHUNK_SIZE_BYTE - offset);
             out[clen..clen + wlen].copy_from_slice(read_init_slice(&arr[offset..offset + wlen]));
 
@@ -536,7 +560,7 @@ impl Mempool{
 
     /// Appends `len` bytes from `pos` to `out`, chunk by chunk as they are stored. The caller
     /// holds the pool lock for the copy only, not for the work on the bytes.
-    pub fn read_data_into(&self, pos: usize, len: usize, out: &mut Vec<u8>){
+    pub fn read_data_into(&self, pos: usize, len: usize, out: &mut Vec<u8>) {
         out.reserve(len);
         let mut cpos = pos;
         let mut clen = 0;
@@ -674,7 +698,10 @@ mod tests {
         // 512 and 128 have no free positions, so they have no buckets.
         assert!(!mp.free_mem.contains_key(&512));
         assert!(!mp.free_mem.contains_key(&128));
-        assert_eq!(mp.free_mem.get(&384).map(Vec::as_slice), Some(&[p + 128][..]));
+        assert_eq!(
+            mp.free_mem.get(&384).map(Vec::as_slice),
+            Some(&[p + 128][..])
+        );
     }
 
     /// An exact fit takes the position and leaves the bucket empty, but only one empty
@@ -937,7 +964,10 @@ mod tests {
         mp.free_mem.clear();
         mp.free_len = 0;
         mp.free(p, l);
-        assert!(mp.free_mem.get(&l).is_some_and(|positions| positions.contains(&p)));
+        assert!(mp
+            .free_mem
+            .get(&l)
+            .is_some_and(|positions| positions.contains(&p)));
         let (p2, l2) = mp.alloc(128);
         assert_eq!((p2, l2), (p, l));
     }
@@ -960,7 +990,6 @@ mod tests {
         assert!(mp.free_mem.get(&(2 * l)).is_some_and(|e| e.contains(&p1)));
         assert_eq!(mp.alloc(2 * l), (p1, 2 * l));
     }
-
 
     /// Free memory, chunks and free blocks with their positions in order.
     /// Free blocks of one length: the free positions.
@@ -1019,7 +1048,10 @@ mod tests {
         let (mut reference, _) = build();
         let req = 20 * 1024;
         assert_eq!(current.check_free_mem(req), Some((runs[1].0, req)));
-        assert_eq!(reference.check_free_mem_reference(req), Some((runs[1].0, req)));
+        assert_eq!(
+            reference.check_free_mem_reference(req),
+            Some((runs[1].0, req))
+        );
     }
 
     /// The pool's defragmentation and the reference one give the same blocks, on one sequence
@@ -1063,7 +1095,11 @@ mod tests {
                     let got = current.check_free_mem(req);
                     let expected = reference.check_free_mem_reference(req);
                     assert_eq!(got, expected, "step {step}, request {req}");
-                    assert_eq!(snapshot(&current), snapshot(&reference), "step {step}, request {req}");
+                    assert_eq!(
+                        snapshot(&current),
+                        snapshot(&reference),
+                        "step {step}, request {req}"
+                    );
                     for pool in [&current, &reference] {
                         let empty = pool
                             .free_mem
@@ -1115,7 +1151,11 @@ mod tests {
             let _ = defrag(&mut mp, 0);
             let ms = started.elapsed().as_secs_f64() * 1e3;
             mp.free_count = 0;
-            assert_eq!(mp.debug_free_len(), before, "free memory changed by a defragmentation");
+            assert_eq!(
+                mp.debug_free_len(),
+                before,
+                "free memory changed by a defragmentation"
+            );
             best = best.min(ms);
         }
         best
@@ -1145,9 +1185,20 @@ mod tests {
     #[ignore]
     fn check_free_mem_how_long_one_defragmentation_takes() {
         for &blocks in &[10_000usize, 20_000, 40_000] {
-            for &(group, free_of, name) in &[(2usize, 1usize, "nothing to glue"), (4, 2, "pairs"), (1, 1, "whole pool")] {
+            for &(group, free_of, name) in &[
+                (2usize, 1usize, "nothing to glue"),
+                (4, 2, "pairs"),
+                (1, 1, "whole pool"),
+            ] {
                 let current = defrag_ms(1024, blocks, group, free_of, 3, Mempool::check_free_mem);
-                let reference = defrag_ms(1024, blocks, group, free_of, 3, Mempool::check_free_mem_reference);
+                let reference = defrag_ms(
+                    1024,
+                    blocks,
+                    group,
+                    free_of,
+                    3,
+                    Mempool::check_free_mem_reference,
+                );
                 println!(
                     "{blocks} blocks of 1 KiB ({} MiB), {name}: current {current:.3} ms, reference {reference:.3} ms",
                     blocks / 1024

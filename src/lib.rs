@@ -2,7 +2,7 @@
 //!
 //! `liner_broker` is a simple and fast redis based message serverless broker.  
 //! Data transfer via TCP.
-//! 
+//!
 //! # Examples
 //!
 //! ```no_run
@@ -31,9 +31,9 @@
 //! ```
 
 mod store;
-pub use store::{open_store, open_store_mutex, Store, StoreBackend};
 #[cfg(feature = "redis")]
 pub use store::redis;
+pub use store::{open_store, open_store_mutex, Store, StoreBackend};
 
 mod status;
 pub use status::{
@@ -55,14 +55,14 @@ pub use log::set_log_cb;
 
 mod client;
 pub use client::Client;
-mod hello;
-mod message;
-mod mempool;
 mod bytestream;
+mod common;
+mod hello;
 mod listener;
+mod mempool;
+mod message;
 mod sender;
 mod settings;
-mod common;
 
 mod api;
 pub use api::*;
