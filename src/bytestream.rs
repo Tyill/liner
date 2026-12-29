@@ -1,13 +1,19 @@
 use crate::hello;
 use crate::mempool::Mempool;
 use crate::message::{FrameHeader, FRAME_PREFIX_LEN};
-use crate::{print_error, settings};
+#[cfg(test)]
+use crate::print_error;
+use crate::settings;
 
+#[cfg(test)]
 use std::io::{Read, Write};
 use std::sync::Mutex;
+#[cfg(test)]
 use std::thread;
+#[cfg(test)]
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 fn would_block_timeout() -> Duration {
     Duration::from_millis(settings::BYTESTREAM_WOULD_BLOCK_TIMEOUT_MS)
 }
@@ -410,6 +416,7 @@ impl FrameReadState {
 }
 
 // return: mem_pos, mem_alloc_length, is_shutdown
+#[cfg(test)]
 pub fn read_stream<T>(stream: &mut T, mempool: &Mutex<Mempool>) -> (usize, usize, bool)
 where
     T: Read,
@@ -525,6 +532,7 @@ where
     (mem_pos, mem_alloc_length, false)
 }
 
+#[cfg(test)]
 pub fn write_stream<T>(
     stream: &mut T,
     mem_alloc_pos: usize,

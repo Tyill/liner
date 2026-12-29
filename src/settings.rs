@@ -6,6 +6,7 @@ pub const INTERNAL_CHANNEL_TOPIC: &str = "__#internal_channel";
 /// Flush read messages to the receive thread (and wake it) every N messages so
 /// a large burst does not delay delivery until the whole stream drain finishes.
 pub const LISTENER_RECEIVE_FLUSH_BATCH: usize = 100;
+#[cfg(test)]
 pub const BYTESTREAM_READ_BUFFER_SIZE: usize = 8 * 1024;
 /// Socket read buffer of the listener's stream thread, one for all of its TCPs: a 1 MiB frame
 /// takes 16 `read(2)` calls, not 128.
@@ -13,6 +14,7 @@ pub const LISTENER_READ_BUFFER_SIZE: usize = 64 * 1024;
 /// Memory the receive thread keeps in its decode buffers between messages. One grown by a
 /// larger message gives the rest back once the receive thread goes idle.
 pub const LISTENER_DECODE_BUFFER_KEEP: usize = 1024 * 1024;
+#[cfg(test)]
 pub const BYTESTREAM_WRITE_BUFFER_SIZE: usize = 8 * 1024;
 /// Coalescing threshold for outbound frames on a sender TCP stream before flushing to the socket.
 pub const WRITE_BUFFER_CAPACITY: usize = 64 * 1024;
@@ -29,6 +31,7 @@ pub const CHECK_AVAILABLE_STREAM_TIMEOUT_MS: u64 = 10 * 1000; //10sec
 pub const SENDER_RECONNECT_BACKOFF_MS: u64 = 100;
 pub const SENDER_CONNECT_TIMEOUT_MS: u64 = 1000; //1s
 pub const UPDATE_LAST_MESS_NUMBER_TIMEOUT_MS: u64 = 1000; //1s
+#[cfg(test)]
 pub const BYTESTREAM_WOULD_BLOCK_TIMEOUT_MS: u64 = 10 * 1000; //10sec
 pub const SENDER_THREAD_WAIT_TIMEOUT_MS: u64 = 100;
 pub const LISTENER_THREAD_WAIT_TIMEOUT_MS: u64 = 100;

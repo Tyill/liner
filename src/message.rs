@@ -1,8 +1,12 @@
+#[cfg(test)]
+use crate::bytestream;
 use crate::mempool::Mempool;
 use crate::settings;
-use crate::{bytestream, bytestream::FeedRefused, print_error};
+use crate::{bytestream::FeedRefused, print_error};
 use std::cell::{Cell, RefCell};
-use std::io::{Read, Write};
+#[cfg(test)]
+use std::io::Read;
+use std::io::Write;
 use std::sync::Mutex;
 
 /// Test probe: [`Message::take_data_result`] calls that returned with the message not freed.
@@ -353,6 +357,7 @@ impl Message {
         Some(Self::from_header(mem_alloc_pos, mem_alloc_length, header))
     }
 
+    #[cfg(test)]
     pub fn from_stream<T>(
         mempool: &Mutex<Mempool>,
         stream: &mut T,
@@ -375,6 +380,7 @@ impl Message {
             }
         }
     }
+    #[cfg(test)]
     pub fn to_stream<T>(&self, mempool: &Mutex<Mempool>, stream: &mut T) -> bool
     where
         T: Write,
