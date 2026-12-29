@@ -9,7 +9,7 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::AlreadyRunning,
-                "you can't run client from a worker callback while stopping",
+                "cannot run: called from a worker callback while stopping",
             );
         }
         if state.is_run {
@@ -289,24 +289,20 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::InvalidArg,
-                "you can't subscribe from a worker callback while stopping",
+                "cannot subscribe: called from a worker callback while stopping",
             );
         }
         if topic.is_empty() {
             return client_fail!(state, ErrorCode::InvalidArg, "topic name empty");
         }
         if topic == self.source_topic {
-            return client_fail!(
-                state,
-                ErrorCode::SelfTopic,
-                "you can't subscribe on your own topic",
-            );
+            return client_fail!(state, ErrorCode::SelfTopic, "cannot subscribe to own topic",);
         }
         if topic == INTERNAL_CHANNEL_TOPIC {
             return client_fail!(
                 state,
                 ErrorCode::InternalTopic,
-                "you can't subscribe on internal channel topic",
+                "cannot subscribe to internal channel topic",
             );
         }
         if !subscribe_inner(
@@ -344,7 +340,7 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::InvalidArg,
-                "you can't unsubscribe from a worker callback while stopping",
+                "cannot unsubscribe: called from a worker callback while stopping",
             );
         }
         if topic.is_empty() {
@@ -354,14 +350,14 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::SelfTopic,
-                "you can't unsubscribe on your own topic",
+                "cannot unsubscribe from own topic",
             );
         }
         if topic == INTERNAL_CHANNEL_TOPIC {
             return client_fail!(
                 state,
                 ErrorCode::InternalTopic,
-                "you can't unsubscribe on internal channel topic",
+                "cannot unsubscribe from internal channel topic",
             );
         }
         let Some(routes_err) = unsubscribe_inner(
@@ -430,7 +426,7 @@ fn subscribe_inner(
         return false;
     }
     if topic == source_topic {
-        print_error!("you can't subscribe on your own topic");
+        print_error!("cannot subscribe to own topic");
         return false;
     }
     let topic_key = match db.get_topic_key(topic) {
@@ -460,7 +456,7 @@ fn unsubscribe_inner(
     subscriptions: &mut HashMap<i32, String>,
 ) -> Option<Option<String>> {
     if topic == source_topic {
-        print_error!("you can't unsubscribe on your own topic");
+        print_error!("cannot unsubscribe from own topic");
         return None;
     }
     let topic_key = match db.get_topic_key(topic) {

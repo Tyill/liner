@@ -10,14 +10,14 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::AlreadyRunning,
-                "you can't set_advertise_addr from a worker callback while stopping",
+                "cannot set_advertise_addr: called from a worker callback while stopping",
             );
         }
         if state.is_run {
             return client_fail!(
                 state,
                 ErrorCode::AlreadyRunning,
-                "you can't set_advertise_addr because client already is running",
+                "cannot set_advertise_addr: client is already running",
             );
         }
         match addr {
@@ -81,14 +81,14 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::ClearWhileRunning,
-                "you can't clear_stored_messages from a worker callback while stopping",
+                "cannot clear_stored_messages: called from a worker callback while stopping",
             );
         }
         if state.is_run {
             return client_fail!(
                 state,
                 ErrorCode::ClearWhileRunning,
-                "you can't clear_stored_messages because client already is running",
+                "cannot clear_stored_messages: client is already running",
             );
         }
         if let Err(err) = self
@@ -109,14 +109,14 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::ClearWhileRunning,
-                "you can't clear_addresses_of_topic from a worker callback while stopping",
+                "cannot clear_addresses_of_topic: called from a worker callback while stopping",
             );
         }
         if state.is_run {
             return client_fail!(
                 state,
                 ErrorCode::ClearWhileRunning,
-                "you can't clear_addresses_of_topic because client already is running",
+                "cannot clear_addresses_of_topic: client is already running",
             );
         }
         if let Err(err) = self
@@ -168,14 +168,14 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::AlreadyRunning,
-                "you can't add_peer_addr from a worker callback while stopping",
+                "cannot add_peer_addr: called from a worker callback while stopping",
             );
         }
         if state.is_run {
             return client_fail!(
                 state,
                 ErrorCode::AlreadyRunning,
-                "you can't add_peer_addr because client already is running",
+                "cannot add_peer_addr: client is already running",
             );
         }
         let peer = addr.trim();
@@ -225,14 +225,14 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::AlreadyRunning,
-                "you can't del_peer_addr from a worker callback while stopping"
+                "cannot del_peer_addr: called from a worker callback while stopping"
             );
         }
         if state.is_run {
             return client_fail!(
                 state,
                 ErrorCode::AlreadyRunning,
-                "you can't del_peer_addr because client already is running"
+                "cannot del_peer_addr: client is already running"
             );
         }
         let peer = addr.trim();

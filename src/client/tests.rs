@@ -289,10 +289,7 @@ fn send_to_not_running_sets_last_error() {
     assert!(!c.send_to("other", b"x", false));
     assert_eq!(c.last_error(), ErrorCode::NotRunning);
     assert!(!c.last_error_message().is_empty());
-    assert!(
-        c.last_error_message().contains("not is running")
-            || c.last_error_message().contains("not running")
-    );
+    assert!(c.last_error_message().contains("not running"));
 }
 
 #[cfg(feature = "sqlite")]

@@ -35,15 +35,11 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::NotRunning,
-                "you can't send_to because client not is running",
+                "cannot send_to: client is not running",
             );
         }
         if topic == self.source_topic {
-            return client_fail!(
-                state,
-                ErrorCode::SelfTopic,
-                "you can't send on your own topic"
-            );
+            return client_fail!(state, ErrorCode::SelfTopic, "cannot send to own topic");
         }
         if data.is_empty() {
             return client_fail!(state, ErrorCode::InvalidArg, "payload empty",);
@@ -272,15 +268,11 @@ impl ClientRepr {
             return client_fail!(
                 state,
                 ErrorCode::NotRunning,
-                "you can't send_all because client not is running",
+                "cannot send_all: client is not running",
             );
         }
         if topic == self.source_topic {
-            return client_fail!(
-                state,
-                ErrorCode::SelfTopic,
-                "you can't send on your own topic"
-            );
+            return client_fail!(state, ErrorCode::SelfTopic, "cannot send to own topic");
         }
         if data.is_empty() {
             return client_fail!(state, ErrorCode::InvalidArg, "payload empty",);

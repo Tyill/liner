@@ -1144,7 +1144,7 @@ fn log_hook_raised_under_the_client_state_lock_can_call_back_into_the_client() {
             .to_string_lossy()
             .into_owned();
         // The hook is process-global: lines of other tests arrive here too while it is armed.
-        if !line.contains("you can't add_peer_addr") {
+        if !line.contains("cannot add_peer_addr") {
             return;
         }
         probe
