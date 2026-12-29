@@ -44,6 +44,12 @@ The following symbols were added without changing existing function signatures. 
 
 Existing constructors (`lnr_new_client_*`), `lnr_run`, and `lnr_send_*` signatures are unchanged.
 
+### Additive symbols after 1.4.0 (crate 1.4.2)
+
+- **Peer addresses (isolated stores):** `lnr_add_peer_addr`, `lnr_del_peer_addr`, `lnr_list_peer_addrs` (declared in `include/liner.h`, exported in default and feature builds).
+- **PostgreSQL build marker:** `lnr_postgres_enabled` (`uint8_t`, returns `1`; compiled with `--features postgres`, not declared in `include/liner.h`).
+- **Error codes:** `LNR_ERR_INTERNAL` (`12`, caught panic at the C FFI boundary).
+
 ---
 
 ## Canonical header
