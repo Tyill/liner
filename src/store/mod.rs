@@ -93,13 +93,13 @@ pub use store::Store;
 
 /// Frees accumulated `Message` slots back to `mempool` if dropped before `into_inner()`.
 pub(crate) struct MessageVecGuard<'a> {
-    mempool: &'a Arc<Mutex<crate::mempool::Mempool>>,
+    mempool: &'a Mutex<crate::mempool::Mempool>,
     msgs: Vec<crate::message::Message>,
 }
 
 impl<'a> MessageVecGuard<'a> {
     pub(crate) fn with_capacity(
-        mempool: &'a Arc<Mutex<crate::mempool::Mempool>>,
+        mempool: &'a Mutex<crate::mempool::Mempool>,
         cap: usize,
     ) -> Self {
         Self {

@@ -299,7 +299,7 @@ pub(super) fn sync_write_interest(io: &mut Io, streams: &mut WriteStreamList) ->
     all_synced
 }
 
-pub(super) fn check_available_stream(is_new_addr: &Arc<AtomicBool>, now: Instant, prev_time: &mut Instant)->bool{
+pub(super) fn check_available_stream(is_new_addr: &AtomicBool, now: Instant, prev_time: &mut Instant)->bool{
     if is_new_addr.load(Ordering::Relaxed)
         || now.saturating_duration_since(*prev_time)
             > Duration::from_millis(settings::CHECK_AVAILABLE_STREAM_TIMEOUT_MS)
@@ -582,7 +582,6 @@ impl Connects {
     /// retry time of the address when the attempt failed.
     fn advance(&mut self, token: Token, io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, now: Instant) -> Option<Instant> {
         let ix = self.by_token.get(&token).copied()?;
-        let hello = ctx.hello_frame.clone();
         let Attempt { step, deadline, .. } = &mut self.attempts[ix];
         let outcome: std::io::Result<Option<(TcpStream, HelloAck)>> = loop {
             match std::mem::replace(step, Step::Done) {
@@ -606,7 +605,7 @@ impl Connects {
                     }
                 }
                 Step::Hello { mut stream, mut sent } => {
-                    let res = write_frame(&mut stream, &hello, &mut sent);
+                    let res = write_frame(&mut stream, &ctx.hello_frame, &mut sent);
                     match res {
                         Ok(true) => *step = Step::Ack { stream, buf: vec![0; std::mem::size_of::<u32>()], got: 0 },
                         Ok(false) => {
@@ -994,8 +993,8 @@ pub(super) struct WriteScratch {
 
 /// What a write step reads of the thread's context.
 struct StepEnv<'a> {
-    messages: &'a Arc<Mutex<MessList>>,
-    mempools: &'a Arc<Mutex<MempoolList>>,
+    messages: &'a Mutex<MessList>,
+    mempools: &'a Mutex<MempoolList>,
     status_emitter: &'a StatusEmitter,
     peers: &'a PeerTables,
     topic_keys: &'a TopicKeys,
@@ -1019,10 +1018,10 @@ impl<'a> From<&'a WriteCtx> for StepEnv<'a> {
 /// allocated or cloned for a step.
 struct WriteBatchGuard<'a> {
     ix: usize,
-    messages: &'a Arc<Mutex<MessList>>,
+    messages: &'a Mutex<MessList>,
     /// Messages of the slot, outside the queue lock.
     count: &'a SlotCount,
-    mempool: &'a Arc<Mutex<Mempool>>,
+    mempool: &'a Mutex<Mempool>,
     to_requeue: Vec<Message>,
     buff: &'a mut VecDeque<Message>,
     batch: &'a mut VecDeque<Message>,
@@ -1110,8 +1109,8 @@ fn write_slot_at(
 #[cfg(test)]
 pub(super) fn write_step(
     s: &mut WriteStream,
-    messages: &Arc<Mutex<MessList>>,
-    mempools: &Arc<Mutex<MempoolList>>,
+    messages: &Mutex<MessList>,
+    mempools: &Mutex<MempoolList>,
     status_emitter: &StatusEmitter,
     free: &mut Vec<Message>,
 ) {
@@ -1149,7 +1148,7 @@ pub(super) fn write_stream(s: &mut WriteStream, ctx: &WriteCtx, free: &mut Vec<M
 }
 
 #[cfg(test)]
-fn publish_slot_count(s: &WriteStream, messages: &Arc<Mutex<MessList>>) {
+fn publish_slot_count(s: &WriteStream, messages: &Mutex<MessList>) {
     let mut ml = messages.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = ml.get_mut(s.ix) {
         slot_count_set_queued(&s.unacked_count, slot.len());
@@ -1724,7 +1723,7 @@ pub(super) fn check_streams_close(streams: &mut WriteStreamList, ctx: &WriteCtx)
 }
 
 pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
-                   ix: usize, connection_key: i32, mempools: &Arc<Mutex<MempoolList>>,
+                   ix: usize, connection_key: i32, mempools: &Mutex<MempoolList>,
                    status_emitter: &StatusEmitter){
     let mut last_send_mess_number: u64 = 0;
     // Both store calls below end their lock before the error is reported: `status_cb` and the
@@ -1798,7 +1797,7 @@ pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
 
 /// The store of a connection that dropped with messages in flight, against the listener's ack
 /// of now: what the ack covers is freed, the rest is put back for the next connect.
-fn ack_stored_messages(db: &Arc<Mutex<dyn Store>>, mempools: &Arc<Mutex<MempoolList>>,
+fn ack_stored_messages(db: &Arc<Mutex<dyn Store>>, mempools: &Mutex<MempoolList>,
                        ix: usize, connection_key: i32, status_emitter: &StatusEmitter) {
     let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix) {
         Some(mp) => mp.clone(),

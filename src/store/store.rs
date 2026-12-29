@@ -1,7 +1,7 @@
 //! Abstraction over persistent storage so backends (Redis, SQLite, …) can be swapped.
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use crate::message::Message;
 use crate::mempool::Mempool;
@@ -106,20 +106,20 @@ pub trait Store: Send {
 
     fn save_messages_from_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
         mess: Vec<Message>,
     ) -> DbResult<()>;
 
     fn load_messages_for_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Vec<Message>>;
 
     fn load_last_message_for_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Option<Message>>;
 

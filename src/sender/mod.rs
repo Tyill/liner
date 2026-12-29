@@ -561,29 +561,29 @@ type WriteStreamList = Vec<WriteStream>;
 /// queues and calls [`WriteCtx::wake`]; everything else is the sender thread's.
 struct WriteCtx {
     db: Arc<Mutex<dyn Store>>,
-    messages: Arc<Mutex<MessList>>,
-    mempools: Arc<Mutex<MempoolList>>,
+    messages: Mutex<MessList>,
+    mempools: Mutex<MempoolList>,
     /// Addresses to connect to.
-    addrs_new: Arc<Mutex<Vec<Address>>>,
-    slot_connection_keys: Arc<Mutex<Vec<i32>>>,
-    failed_addrs: Arc<Mutex<HashSet<String>>>,
-    has_failed_addrs: Arc<AtomicBool>,
-    rebound_addrs: Arc<Mutex<Vec<(usize, String, String)>>>,
-    has_rebound_addrs: Arc<AtomicBool>,
-    is_new_addr: Arc<AtomicBool>,
+    addrs_new: Mutex<Vec<Address>>,
+    slot_connection_keys: Mutex<Vec<i32>>,
+    failed_addrs: Mutex<HashSet<String>>,
+    has_failed_addrs: AtomicBool,
+    rebound_addrs: Mutex<Vec<(usize, String, String)>>,
+    has_rebound_addrs: AtomicBool,
+    is_new_addr: AtomicBool,
     /// The sender is dropped: the thread ends after its turn.
-    is_close: Arc<AtomicBool>,
+    is_close: AtomicBool,
     /// The thread is down (panicked, or never started): sends are refused.
     is_alive: Arc<AtomicBool>,
     /// listener_topic -> key in the sender's store.
     topic_keys: Arc<TopicKeys>,
     /// Every connection opens with this hello; the listener answers with the wire keys.
-    hello_frame: Arc<Vec<u8>>,
+    hello_frame: Vec<u8>,
     /// Hello-acks of the connected peers; a route serves only a topic its peer listed.
-    peers: Arc<PeerTables>,
+    peers: PeerTables,
     status_emitter: StatusEmitter,
     /// Wakes the thread's poll; `None` when there is no thread.
-    waker: Option<Arc<Waker>>,
+    waker: Option<Waker>,
     /// A wake was asked for since the thread's last `poll` returned...
     wake_pending: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -592,20 +592,20 @@ struct WriteCtx {
 impl WriteCtx {
     fn new(db: Arc<Mutex<dyn Store>>, hello_frame: Vec<u8>, status_emitter: StatusEmitter) -> WriteCtx {
         WriteCtx {
-            messages: Arc::new(Mutex::new(Vec::new())),
-            mempools: Arc::new(Mutex::new(Vec::new())),
-            addrs_new: Arc::new(Mutex::new(Vec::new())),
-            slot_connection_keys: Arc::new(Mutex::new(Vec::new())),
-            failed_addrs: Arc::new(Mutex::new(HashSet::new())),
-            has_failed_addrs: Arc::new(AtomicBool::new(false)),
-            rebound_addrs: Arc::new(Mutex::new(Vec::new())),
-            has_rebound_addrs: Arc::new(AtomicBool::new(false)),
-            is_new_addr: Arc::new(AtomicBool::new(false)),
-            is_close: Arc::new(AtomicBool::new(false)),
+            messages: Mutex::new(Vec::new()),
+            mempools: Mutex::new(Vec::new()),
+            addrs_new: Mutex::new(Vec::new()),
+            slot_connection_keys: Mutex::new(Vec::new()),
+            failed_addrs: Mutex::new(HashSet::new()),
+            has_failed_addrs: AtomicBool::new(false),
+            rebound_addrs: Mutex::new(Vec::new()),
+            has_rebound_addrs: AtomicBool::new(false),
+            is_new_addr: AtomicBool::new(false),
+            is_close: AtomicBool::new(false),
             is_alive: Arc::new(AtomicBool::new(true)),
             topic_keys: Arc::new(TopicKeys{ map: Mutex::new(HashMap::new()), len: std::sync::atomic::AtomicUsize::new(0) }),
-            hello_frame: Arc::new(hello_frame),
-            peers: Arc::new(PeerTables::default()),
+            hello_frame,
+            peers: PeerTables::default(),
             status_emitter,
             db,
             waker: None,
@@ -748,7 +748,7 @@ impl Sender {
         });
         let thread = match io {
             Ok((poll, waker)) => {
-                ctx.waker = Some(Arc::new(waker));
+                ctx.waker = Some(waker);
                 let ctx = Arc::new(ctx);
                 let ctx_thread = Arc::clone(&ctx);
                 let handle = thread::spawn(move || sender_thread(ctx_thread, poll));

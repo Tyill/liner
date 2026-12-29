@@ -39,7 +39,7 @@ impl Slots {
             return Some((slot.clone(), start_session(slot, ctx)));
         }
         let slot = PeerSlot::new(connection_key, hello.topic());
-        ctx.peers.push(slot.clone());
+        ctx.shared.peers.push(slot.clone());
         let start = start_session(&slot, ctx);
         self.entries.insert(connection_key, slot.clone());
         Some((slot, start))
@@ -74,11 +74,11 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
              scratch: &mut [u8],
              mess_buff: &mut Vec<QueuedFrame>,
              ctx: &ReadCtx) -> bool {
-    let ReadCtx { receive_thread_cvar, internal_topic_key, .. } = ctx;
+    let receive_thread_cvar = &ctx.shared.receive_thread_cvar;
     let mempool = &slot.mempool;
     // Read once for the frames of this call, not once per frame: a change of the internal
     // topic takes effect on the next read.
-    let internal_topic_key = internal_topic_key.load(Ordering::Relaxed);
+    let internal_topic_key = ctx.shared.internal_topic_key.load(Ordering::Relaxed);
     // Only this thread moves the cursor: what it saw by the end of the call is stored once.
     let mut seen = slot.cursor.load(Ordering::Relaxed);
     let mut is_shutdown = false;
@@ -192,7 +192,7 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                     if let Some(line) = log {
                         print_error!(&line);
                     }
-                    flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.peers);
+                    flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.shared.peers);
                 }
                 PoolPause::Close(log) => {
                     if let Some(line) = log {
@@ -207,7 +207,7 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
         }
     }
     slot.cursor.store(seen, Ordering::Relaxed);
-    flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.peers);
+    flush_received_messages(slot, mess_buff, receive_thread_cvar, &ctx.shared.peers);
     !is_shutdown
 }
 
@@ -243,7 +243,7 @@ pub(super) fn start_session(slot: &PeerSlot, ctx: &ReadCtx) -> SessionStart {
                 slot.connection_key, state.last_mess_num_saved, stored
             ));
             if !state.messages.is_empty() {
-                ctx.peers.dequeued();
+                ctx.shared.peers.dequeued();
                 slot.has_messages.store(false, Ordering::Release);
             }
             for f in state.messages.drain(..) {
@@ -275,10 +275,10 @@ pub(super) fn timeout_update_last_mess_number(ctime: u64, prev_time: &mut u64)->
     }
 }
 
-pub(super) fn update_last_mess_number(peers: &PeerList,
+pub(super) fn update_last_mess_number(peers: &PeerSlots,
                            db: &Arc<Mutex<dyn Store>>,
                            status_emitter: &StatusEmitter,
-                           is_close: &Arc<AtomicBool>){
+                           is_close: &AtomicBool){
     let snapshot = peers.snapshot();
     // (slot, ack saved, ack to save, epoch)
     let mut updates: Vec<(Arc<PeerSlot>, u64, u64, u64)> = Vec::new();

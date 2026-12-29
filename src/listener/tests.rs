@@ -100,10 +100,12 @@ fn call_do_receive_cb(
     udata: &UData,
 ) {
     let mut scratch = Vec::new();
-    let no_internal = Arc::new(AtomicI32::new(-1));
-    let is_close = Arc::new(AtomicBool::new(false));
+    let no_internal = AtomicI32::new(-1);
+    let is_close = AtomicBool::new(false);
+    let mut peer_cache = peers.snapshot_with_gen();
     do_receive_cb(
         peers,
+        &mut peer_cache,
         listener_topic,
         topic_cache,
         &no_internal,
@@ -131,12 +133,14 @@ fn call_do_receive_cb_ctx(
     scratch: &mut Vec<u8>,
     batch: &mut Vec<QueuedFrame>,
 ) {
-    let is_close = Arc::new(AtomicBool::new(false));
+    let is_close = AtomicBool::new(false);
+    let mut peer_cache = ctx.shared.peers.snapshot_with_gen();
     do_receive_cb(
-        &ctx.peers,
-        &ctx.listener_topic,
+        &ctx.shared.peers,
+        &mut peer_cache,
+        &ctx.shared.listener_topic,
         topic_cache,
-        &ctx.internal_topic_key,
+        &ctx.shared.internal_topic_key,
         &is_close,
         Some(&ctx.db),
         None,
@@ -280,6 +284,7 @@ fn receive_pass_leaves_the_queue_allocation_with_the_slot() {
         }
         do_receive_cb(
             &peers,
+            &mut peers.snapshot_with_gen(),
             &listener_topic,
             &mut topic_cache,
             &no_internal,
@@ -361,6 +366,7 @@ fn receive_pass_releases_what_a_large_message_grew() {
     let (mut buff, mut scratch, mut batch) = (vec![0u8; 4096], Vec::new(), Vec::new());
     do_receive_cb(
         &peers,
+        &mut peers.snapshot_with_gen(),
         &listener_topic,
         &mut topic_cache,
         &Arc::new(AtomicI32::new(-1)),
@@ -555,6 +561,7 @@ fn concurrent_producers_and_consumer_do_not_deadlock_and_deliver_all() {
             let is_close = Arc::new(AtomicBool::new(false));
             do_receive_cb(
                 &peers_c,
+                &mut peers_c.snapshot_with_gen(),
                 &listener_topic_c, &mut TopicCache::new(&listener_topic_c),
                 &no_internal,
                 &is_close,
@@ -730,11 +737,15 @@ fn test_ctx() -> ReadCtx {
     let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
         crate::store::sqlite::Sqlite::new("listener_conns_test", ":memory:").unwrap()));
     ReadCtx {
-        peers: Arc::new(PeerSlots::default()),
+        shared: Arc::new(ListenerShared {
+            peers: PeerSlots::default(),
+            receive_thread_cvar: ReceiveWake::new_raw(),
+            listener_topic: TopicTable::default(),
+            internal_topic_key: AtomicI32::new(-1),
+            is_close: AtomicBool::new(false),
+            is_stream_close: AtomicBool::new(false),
+        }),
         db,
-        receive_thread_cvar: ReceiveWake::new(),
-        internal_topic_key: Arc::new(AtomicI32::new(-1)),
-        listener_topic: Arc::new(TopicTable::default()),
         status_emitter: StatusEmitter::new(),
     }
 }
@@ -965,7 +976,7 @@ fn reconnect_shares_slot_while_old_tcp_drains() {
     first.write_all(&wire_frame(42, 3)).unwrap();
     h.pump_until(|h| h.received(42).last() == Some(&3));
     assert_eq!(h.received(42), vec![1, 2, 3]);
-    assert_eq!(h.ctx.peers.snapshot().len(), 1);
+    assert_eq!(h.ctx.shared.peers.snapshot().len(), 1);
 
     // Old TCP closes; the slot and the new TCP stay.
     drop(first);
@@ -973,7 +984,7 @@ fn reconnect_shares_slot_while_old_tcp_drains() {
 
     let _other = connect_and_send(addr, 7, 1);
     h.pump_until(|h| h.received(7).len() == 1);
-    let p = h.ctx.peers.lock().unwrap();
+    let p = h.ctx.shared.peers.lock().unwrap();
     assert_eq!((p[0].connection_key, p[1].connection_key), (42, 7));
     assert_eq!(h.slots.entries.len(), 2);
 }
@@ -1038,10 +1049,10 @@ fn hello_of_another_version_gets_bad_version() {
 #[test]
 fn hello_ack_lists_internal_channel_first_and_is_written_whole() {
     const INTERNAL: i32 = 2506;
-    let mut ctx = test_ctx();
-    ctx.internal_topic_key = Arc::new(AtomicI32::new(INTERNAL));
+    let ctx = test_ctx();
+    ctx.shared.internal_topic_key.store(INTERNAL, Ordering::Relaxed);
     {
-        let mut topics = ctx.listener_topic.lock();
+        let mut topics = ctx.shared.listener_topic.lock();
         for key in (100..100 + crate::hello::HELLO_ACK_TOPICS_MAX as i32).rev() {
             topics.insert(key, Arc::new(CString::new(format!("topic_{}", key)).unwrap()));
         }
@@ -1117,7 +1128,7 @@ fn harness_with_big_ack(topics: usize) -> Harness {
     // Accepted sockets inherit the send buffer of the listener.
     set_socket_int(h.listener.as_raw_fd(), libc::SO_SNDBUF, 4096);
     for key in 0..topics {
-        h.ctx.listener_topic.lock().insert(1000 + key as i32, topic_cstring(&format!("topic_{}", key)));
+        h.ctx.shared.listener_topic.lock().insert(1000 + key as i32, topic_cstring(&format!("topic_{}", key)));
     }
     h
 }
@@ -1320,10 +1331,10 @@ fn store_reset_stops_waiting_for_the_dropped_queue() {
         &mut vec![QueuedFrame::Message(
             QueuedMessage::new(&slot.mempool, 7,1, b"m", false).unwrap(),
         )],
-        &ctx.receive_thread_cvar,
-        &ctx.peers,
+        &ctx.shared.receive_thread_cvar,
+        &ctx.shared.peers,
     );
-    assert!(ctx.peers.has_pending());
+    assert!(ctx.shared.peers.has_pending());
     assert!(slot.has_messages.load(Ordering::Acquire));
     // The listener saved ack 2, then the sender cleared its store (stored ack is 0 again).
     {
@@ -1334,7 +1345,7 @@ fn store_reset_stops_waiting_for_the_dropped_queue() {
 
     assert!(matches!(start_session(&slot, &ctx), SessionStart::StoreReset));
 
-    assert!(!ctx.peers.has_pending());
+    assert!(!ctx.shared.peers.has_pending());
     assert!(slot.state.lock().unwrap().messages.is_empty());
     assert!(!slot.has_messages.load(Ordering::Acquire), "the receive thread is not sent for the dropped queue");
 }
@@ -1346,23 +1357,23 @@ fn store_reset_stops_waiting_for_the_dropped_queue() {
 fn burst_over_one_flush_is_waited_for_once() {
     use std::io::Write;
     let mut h = Harness::with_senders(&[42]);
-    h.ctx.listener_topic.insert(7, "to_topic");
+    h.ctx.shared.listener_topic.insert(7, "to_topic");
     let mut peer = connect_and_send(h.addr(), 42, 1);
     let total = settings::LISTENER_RECEIVE_FLUSH_BATCH as u64 + 5;
     for n in 2..=total {
         peer.write_all(&wire_frame(42, n)).unwrap();
     }
     h.pump_until(|h| h.received(42).len() == total as usize);
-    let pending = || h.ctx.peers.pending.load(Ordering::SeqCst);
+    let pending = || h.ctx.shared.peers.pending.load(Ordering::SeqCst);
     assert_eq!(pending(), 1, "one queue, however many flushes filled it");
 
     let (udata_ptr, raw_mutex) = make_udata_ptr();
     let udata = unsafe { udata_from_ptr(udata_ptr) };
-    let mut topic_cache = TopicCache::new(&h.ctx.listener_topic);
+    let mut topic_cache = TopicCache::new(&h.ctx.shared.listener_topic);
     let (mut buff, mut scratch, mut batch) = (vec![0u8; 16], Vec::new(), Vec::new());
     call_do_receive_cb_ctx(&h.ctx, &mut topic_cache, &udata, &mut buff, &mut scratch, &mut batch);
     assert_eq!(h.received(42).len(), 0);
-    assert!(!h.ctx.peers.has_pending());
+    assert!(!h.ctx.shared.peers.has_pending());
     call_do_receive_cb_ctx(&h.ctx, &mut topic_cache, &udata, &mut buff, &mut scratch, &mut batch);
     assert_eq!(pending(), 0, "the next pass over empty queues counts nothing");
 
@@ -1416,9 +1427,9 @@ fn ack_write_detects_store_reset() {
         s.last_mess_num = 7;
         s.last_mess_num_saved = 5;
     }
-    ctx.peers.push(slot.clone());
+    ctx.shared.peers.push(slot.clone());
     let is_close = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&ctx.peers, &ctx.db, &ctx.status_emitter, &is_close);
+    update_last_mess_number(&ctx.shared.peers, &ctx.db, &ctx.status_emitter, &is_close);
     assert!(slot.state.lock().unwrap().store_reset);
     assert_eq!(ctx.db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap(), 3);
 }
@@ -1500,7 +1511,7 @@ fn connection_closed_mid_header_is_dropped() {
 
     drop(client);
     h.pump_until(|h| h.conns.is_empty());
-    assert!(h.ctx.peers.snapshot().is_empty(), "no slot for an unidentified peer");
+    assert!(h.ctx.shared.peers.snapshot().is_empty(), "no slot for an unidentified peer");
 }
 
 #[cfg(feature = "sqlite")]
@@ -1526,7 +1537,7 @@ fn malformed_hello_is_rejected_and_closed() {
     };
     assert!(closed, "connection is closed after a rejected hello");
     assert!(h.slots.entries.is_empty(), "no slot for a rejected hello");
-    assert!(h.ctx.peers.snapshot().is_empty(), "no peer for a rejected hello");
+    assert!(h.ctx.shared.peers.snapshot().is_empty(), "no peer for a rejected hello");
     assert_eq!(h.conns.awaiting_count, 0);
 }
 
@@ -1537,7 +1548,7 @@ fn hello_registers_an_unknown_sender_and_answers_with_its_key() {
     use std::ffi::CString;
     use std::io::Write;
     let mut h = Harness::new();
-    h.ctx.listener_topic.lock().insert(7, Arc::new(CString::new("topic7").unwrap()));
+    h.ctx.shared.listener_topic.lock().insert(7, Arc::new(CString::new("topic7").unwrap()));
 
     // Nothing is known about this sender: its hello is what registers it.
     let mut peer = std::net::TcpStream::connect(h.addr()).unwrap();
@@ -1551,7 +1562,7 @@ fn hello_registers_an_unknown_sender_and_answers_with_its_key() {
         .unwrap();
     assert_eq!(h.slots.entries.len(), 1, "one slot for the sender");
     assert!(h.slots.entries.contains_key(&key));
-    assert_eq!(h.ctx.peers.snapshot().len(), 1);
+    assert_eq!(h.ctx.shared.peers.snapshot().len(), 1);
     let ack = read_hello_ack(&mut peer);
     assert_eq!(ack.result, HelloResult::Ok);
     assert_eq!(ack.key, key, "the ack names the key the slot is bound to");
@@ -1566,7 +1577,7 @@ fn hello_registers_an_unknown_sender_and_answers_with_its_key() {
     });
     assert_eq!(read_hello_ack(&mut again).key, key);
     assert_eq!(h.slots.entries.len(), 1, "a reconnect reuses the slot");
-    assert_eq!(h.ctx.peers.snapshot().len(), 1);
+    assert_eq!(h.ctx.shared.peers.snapshot().len(), 1);
 }
 
 #[cfg(feature = "sqlite")]
@@ -1580,14 +1591,18 @@ fn store_error_on_hello_registration_closes_connection_without_slot() {
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("store.db");
     let ctx = ReadCtx {
-        peers: Arc::new(PeerSlots::default()),
+        shared: Arc::new(ListenerShared {
+            peers: PeerSlots::default(),
+            receive_thread_cvar: ReceiveWake::new_raw(),
+            listener_topic: TopicTable::default(),
+            internal_topic_key: AtomicI32::new(-1),
+            is_close: AtomicBool::new(false),
+            is_stream_close: AtomicBool::new(false),
+        }),
         db: Arc::new(Mutex::new(
             crate::store::sqlite::Sqlite::new("listener_conns_test", db_path.to_str().unwrap())
                 .unwrap(),
         )),
-        receive_thread_cvar: ReceiveWake::new(),
-        internal_topic_key: Arc::new(AtomicI32::new(-1)),
-        listener_topic: Arc::new(TopicTable::default()),
         status_emitter: StatusEmitter::new(),
     };
     // A file DB (so a second connection can reach it), with the registration's table gone.
@@ -1612,7 +1627,7 @@ fn store_error_on_hello_registration_closes_connection_without_slot() {
     assert!(closed);
 
     assert!(h.slots.entries.is_empty(), "no slot when the hello registration fails");
-    assert!(h.ctx.peers.snapshot().is_empty(), "no peer when the hello registration fails");
+    assert!(h.ctx.shared.peers.snapshot().is_empty(), "no peer when the hello registration fails");
     assert_eq!(h.conns.awaiting_count, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1791,7 +1806,7 @@ fn read_conn_assembles_a_frame_longer_than_the_read_buffer() {
     h.pump_until(|h| h.received(42).len() == 3);
     assert_eq!(h.received(42), vec![1, 2, 3]);
 
-    let slot = h.ctx.peers.snapshot().iter().find(|p| p.connection_key == 42).unwrap().clone();
+    let slot = h.ctx.shared.peers.snapshot().iter().find(|p| p.connection_key == 42).unwrap().clone();
     let messages = &slot.state.lock().unwrap().messages;
     let QueuedFrame::Message(second) = &messages[1] else { panic!("frame 2 is a message") };
     let (mut out, mut scratch) = (Vec::new(), Vec::new());
@@ -1852,8 +1867,8 @@ fn closed_half_open_connections_leave_the_list() {
     }
 
     let mut h = Harness::with_senders(&[42]);
-    let peers: PeerList = h.ctx.peers.clone();
-    let slot_of_42 = || peers.snapshot().iter().find(|p| p.connection_key == 42).cloned();
+    let shared = h.ctx.shared.clone();
+    let slot_of_42 = || shared.peers.snapshot().iter().find(|p| p.connection_key == 42).cloned();
 
     // The hello is good, but the peer reset the connection before its ack was written.
     let mut peer = accepted(&mut h);
@@ -1921,7 +1936,7 @@ fn read_conn_reports_a_refused_length_once_without_the_pool_lock() {
         if OWN_THREAD.with(|t| t.get()) != Some(std::thread::current().id()) {
             return;
         }
-        let peers = unsafe { &*(udata as *const PeerList) };
+        let shared = unsafe { &*(udata as *const Arc<ListenerShared>) };
         let line = unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy().into_owned();
         let counter = match line.as_str() {
             l if l.contains("invalid bytestream length: 0") => &ZERO_LENGTH_LINES,
@@ -1939,7 +1954,7 @@ fn read_conn_reports_a_refused_length_once_without_the_pool_lock() {
         };
         counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // The line is logged on this thread, so a pool still taken here is taken by `read_conn`.
-        let pool_taken = peers.snapshot().iter().any(|slot| slot.mempool.try_lock().is_err());
+        let pool_taken = shared.peers.snapshot().iter().any(|slot| slot.mempool.try_lock().is_err());
         if pool_taken {
             UNDER_LOCK.store(true, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1978,8 +1993,8 @@ fn read_conn_reports_a_refused_length_once_without_the_pool_lock() {
     // A length past `max_message_size`.
     let oversized_len = (crate::settings::max_message_size() + 1) as u32;
     let mut h = Harness::with_senders(&[42, 43, 44, 45, 46, 47]);
-    let peers: PeerList = h.ctx.peers.clone();
-    crate::log::set_log_cb(Some(on_log), UData(std::ptr::from_ref(&peers) as *mut libc::c_void));
+    let shared = h.ctx.shared.clone();
+    crate::log::set_log_cb(Some(on_log), UData(std::ptr::from_ref(&shared) as *mut libc::c_void));
     let _restore = RestoreLogCb;
 
     let mut s = std::net::TcpStream::connect(h.addr()).unwrap();
@@ -2094,6 +2109,7 @@ fn do_receive_cb_runs_the_receive_callback_inside_the_user_callback_flag() {
     let mut scratch = Vec::new();
     do_receive_cb(
         &peers,
+        &mut peers.snapshot_with_gen(),
         &listener_topic,
         &mut topic_cache,
         &no_internal,
@@ -2239,7 +2255,7 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
     s.write_all(&raw_wire_frame(4, 42, 7, &vec![b'X'; 2048])).unwrap();
 
     h.pump_until(|h| {
-        let peers = h.ctx.peers.lock().unwrap();
+        let peers = h.ctx.shared.peers.lock().unwrap();
         peers.iter().any(|p| p.connection_key == 42 && p.state.lock().unwrap().messages.len() >= 4)
     });
 
@@ -2249,7 +2265,7 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
         0,
         "read_conn must not advance DB cursor before receive_thread delivers #1..#3"
     );
-    let slot = h.ctx.peers.snapshot().iter().find(|p| p.connection_key == 42).unwrap().clone();
+    let slot = h.ctx.shared.peers.snapshot().iter().find(|p| p.connection_key == 42).unwrap().clone();
     {
         let st = slot.state.lock().unwrap();
         assert_eq!(st.last_mess_num, 0);
@@ -2271,7 +2287,8 @@ fn read_conn_oversized_frame_defers_cursor_until_receive_thread() {
     let mut scratch = Vec::new();
 
     do_receive_cb(
-        &h.ctx.peers,
+        &h.ctx.shared.peers,
+        &mut h.ctx.shared.peers.snapshot_with_gen(),
         &listener_topic, &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
@@ -2300,7 +2317,7 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
     use std::io::Write;
     let mut h = Harness::with_senders(&[10]);
     let internal_key = 99;
-    h.ctx.internal_topic_key.store(internal_key, Ordering::Relaxed);
+    h.ctx.shared.internal_topic_key.store(internal_key, Ordering::Relaxed);
 
     let make_frame = |ck: i32, topic_key: i32, number: u64, at_least_once: bool| {
         let mempool = Arc::new(Mutex::new(Mempool::new()));
@@ -2336,9 +2353,10 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
     let mut buff_data = Vec::new();
     let mut decomp_scratch = Vec::new();
     do_receive_cb(
-        &h.ctx.peers,
+        &h.ctx.shared.peers,
+        &mut h.ctx.shared.peers.snapshot_with_gen(),
         &listener_topic, &mut TopicCache::new(&listener_topic),
-        &h.ctx.internal_topic_key,
+        &h.ctx.shared.internal_topic_key,
         &is_close,
         None,
         None,
@@ -2350,7 +2368,7 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
         &mut Vec::new(),
     );
 
-    let slot = h.ctx.peers.snapshot()[0].clone();
+    let slot = h.ctx.shared.peers.snapshot()[0].clone();
     assert_eq!(slot.state.lock().unwrap().last_mess_num, 5);
 
     // Durable internal event (e.g. subscribed/unsubscribed, at_least_once = true)
@@ -2358,9 +2376,10 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
     peer.write_all(&make_frame(10, internal_key, 100, true)).unwrap();
     h.pump_until(|h| h.received(10) == vec![100]);
     do_receive_cb(
-        &h.ctx.peers,
+        &h.ctx.shared.peers,
+        &mut h.ctx.shared.peers.snapshot_with_gen(),
         &listener_topic, &mut TopicCache::new(&listener_topic),
-        &h.ctx.internal_topic_key,
+        &h.ctx.shared.internal_topic_key,
         &is_close,
         None,
         None,
@@ -2464,11 +2483,15 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
     let db_ptr = crate::UData((&db as *const Arc<Mutex<dyn Store>>) as *mut libc::c_void);
     crate::log::set_log_cb(Some(lock_store_from_log_cb), db_ptr);
     let ctx = ReadCtx {
-        peers: Arc::new(PeerSlots::default()),
+        shared: Arc::new(ListenerShared {
+            peers: PeerSlots::default(),
+            receive_thread_cvar: ReceiveWake::new_raw(),
+            listener_topic: TopicTable::default(),
+            internal_topic_key: AtomicI32::new(-1),
+            is_close: AtomicBool::new(false),
+            is_stream_close: AtomicBool::new(false),
+        }),
         db: db.clone(),
-        receive_thread_cvar: ReceiveWake::new(),
-        internal_topic_key: Arc::new(AtomicI32::new(-1)),
-        listener_topic: Arc::new(TopicTable::default()),
         status_emitter: StatusEmitter::new(),
     };
     let lines = |step: &str| {
@@ -2684,6 +2707,7 @@ fn do_receive_cb_stops_mid_batch_when_closed_in_callback() {
 
     do_receive_cb(
         &peers,
+        &mut peers.snapshot_with_gen(),
         &listener_topic, &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
@@ -2964,6 +2988,7 @@ fn poisoned_peers_and_slot_state_recover_delivery() {
     let mut decomp = Vec::new();
     do_receive_cb(
         &peers,
+        &mut peers.snapshot_with_gen(),
         &listener_topic, &mut TopicCache::new(&listener_topic),
         &internal_key,
         &is_close,
@@ -2989,9 +3014,9 @@ fn poisoned_peers_and_slot_state_recover_delivery() {
 fn poisoned_peers_and_slot_state_recover_session_and_ack() {
     let ctx = test_ctx();
     register_sender(&ctx, 42);
-    let peers_p = ctx.peers.clone();
+    let peers_p = ctx.shared.clone();
     assert!(thread::spawn(move || {
-        let _g = peers_p.lock().unwrap();
+        let _g = peers_p.peers.lock().unwrap();
         panic!("poison peers");
     })
     .join()
@@ -3003,7 +3028,7 @@ fn poisoned_peers_and_slot_state_recover_session_and_ack() {
     })
     .join()
     .is_err());
-    assert!(ctx.peers.is_poisoned());
+    assert!(ctx.shared.peers.is_poisoned());
     assert!(ctx.db.is_poisoned());
 
     let mut slots = Slots::default();
@@ -3011,7 +3036,7 @@ fn poisoned_peers_and_slot_state_recover_session_and_ack() {
     let (slot, start) = slots.attach(&hello, &ctx).expect("registered sender");
     assert!(matches!(start, SessionStart::Ready));
     assert_eq!(
-        ctx.peers.snapshot().len(),
+        ctx.shared.peers.snapshot().len(),
         1
     );
 
@@ -3032,7 +3057,7 @@ fn poisoned_peers_and_slot_state_recover_session_and_ack() {
         st.last_mess_num = 5;
     }
     let is_close = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&ctx.peers, &ctx.db, &ctx.status_emitter, &is_close);
+    update_last_mess_number(&ctx.shared.peers, &ctx.db, &ctx.status_emitter, &is_close);
     assert_eq!(
         slot.state.lock().unwrap_or_else(|e| e.into_inner()).last_mess_num_saved,
         5
@@ -3065,24 +3090,24 @@ fn poisoned_receive_thread_cvar_stays_alive_and_exits_cleanly() {
     )
     .expect("Listener::new");
 
-    let cvar_p = listener.receive_thread_cvar.clone();
+    let cvar_p = listener.shared.clone();
     assert!(thread::spawn(move || {
-        let _g = cvar_p.lock.lock().unwrap();
+        let _g = cvar_p.receive_thread_cvar.lock.lock().unwrap();
         panic!("poison receive_thread_cvar");
     })
     .join()
     .is_err());
-    assert!(listener.receive_thread_cvar.lock.is_poisoned());
+    assert!(listener.shared.receive_thread_cvar.lock.is_poisoned());
 
-    receive_thread_notify(&listener.receive_thread_cvar);
+    receive_thread_notify(&listener.shared.receive_thread_cvar);
     thread::sleep(Duration::from_millis(80));
     assert!(
         listener.is_alive.load(Ordering::Acquire),
         "receive_thread must stay alive with poisoned receive_thread_cvar"
     );
 
-    listener.is_close.store(true, Ordering::Release);
-    receive_thread_notify(&listener.receive_thread_cvar);
+    listener.shared.is_close.store(true, Ordering::Release);
+    receive_thread_notify(&listener.shared.receive_thread_cvar);
     let handle = listener.receive_thread.take().expect("receive_thread");
     assert!(
         handle.join().is_ok(),
@@ -3170,6 +3195,7 @@ fn do_receive_cb_drops_oversized_zstd_advances_cursor_and_emits_status() {
     let mut decomp = Vec::new();
     do_receive_cb(
         &peers,
+        &mut peers.snapshot_with_gen(),
         &listener_topic, &mut TopicCache::new(&listener_topic),
         &internal_key,
         &is_close,
@@ -3439,6 +3465,7 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
 
     do_receive_cb(
         &peers,
+        &mut peers.snapshot_with_gen(),
         &listener_topic, &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
@@ -3484,6 +3511,7 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
 
     do_receive_cb(
         &peers,
+        &mut peers.snapshot_with_gen(),
         &listener_topic, &mut TopicCache::new(&listener_topic),
         &no_internal,
         &is_close,
@@ -3643,11 +3671,15 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
     crate::log::set_log_cb(Some(on_log), UData(udata_ptr));
 
     let read_ctx = ReadCtx {
-        peers: Arc::new(PeerSlots::default()),
+        shared: Arc::new(ListenerShared {
+            peers: PeerSlots::default(),
+            receive_thread_cvar: ReceiveWake::new_raw(),
+            listener_topic: TopicTable::default(),
+            internal_topic_key: AtomicI32::new(-1),
+            is_close: AtomicBool::new(false),
+            is_stream_close: AtomicBool::new(false),
+        }),
         db: db.clone(),
-        receive_thread_cvar: ReceiveWake::new(),
-        internal_topic_key: Arc::new(AtomicI32::new(-1)),
-        listener_topic: Arc::new(TopicTable::default()),
         status_emitter: emitter.clone(),
     };
 
@@ -3784,6 +3816,7 @@ fn do_receive_cb_routes_internal_handler_without_user_cb_guard() {
     let mut batch = Vec::new();
     do_receive_cb(
         &peers,
+        &mut peers.snapshot_with_gen(),
         &listener_topic,
         &mut topic_cache,
         &internal_key,
@@ -3912,5 +3945,34 @@ fn flush_received_messages_skips_lock_when_awake_and_wakes_when_sleeping() {
             m.free(&slot.mempool);
         }
     }
+}
+
+#[test]
+fn peer_slots_snapshot_if_stale_skips_lock_and_refreshes_on_push() {
+    let peers = PeerSlots::from_slots(vec![PeerSlot::new(1, "a")]);
+    let mut cache = peers.snapshot_with_gen();
+    let ptr1 = Arc::as_ptr(&cache.0);
+
+    // Holding list.lock() on this thread proves snapshot_if_stale does not acquire it
+    // while gen is unchanged.
+    {
+        let _guard = peers.list.lock().unwrap();
+        let snap = peers.snapshot_if_stale(&mut cache);
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].connection_key, 1);
+        assert_eq!(Arc::as_ptr(&cache.0), ptr1);
+    }
+
+    peers.push(PeerSlot::new(2, "b"));
+    let snap2 = peers.snapshot_if_stale(&mut cache);
+    assert_eq!(snap2.len(), 2);
+    assert_eq!((snap2[0].connection_key, snap2[1].connection_key), (1, 2));
+    let ptr2 = Arc::as_ptr(&cache.0);
+    assert_ne!(ptr2, ptr1);
+
+    let _guard = peers.list.lock().unwrap();
+    let snap3 = peers.snapshot_if_stale(&mut cache);
+    assert_eq!(snap3.len(), 2);
+    assert_eq!(Arc::as_ptr(&cache.0), ptr2);
 }
 

@@ -56,8 +56,9 @@ pub(super) fn hello_ack(key: i32, ctx: &ReadCtx) -> HelloAck {
     };
     let mut ack = HelloAck::ok(key, &name, &addr)
         .unwrap_or_else(|_| HelloAck::new(HelloResult::Rejected));
-    let internal = ctx.internal_topic_key.load(Ordering::Relaxed);
+    let internal = ctx.shared.internal_topic_key.load(Ordering::Relaxed);
     let mut topics: Vec<(i32, Arc<CString>)> = ctx
+        .shared
         .listener_topic
         .lock()
         .iter()

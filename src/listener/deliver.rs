@@ -17,11 +17,12 @@ pub(super) fn advances_ack_cursor(listener_topic_key: i32, internal_topic_key: i
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn do_receive_cb(peers: &PeerList,
+pub(super) fn do_receive_cb(peers: &PeerSlots,
+                 peer_cache: &mut (Arc<[Arc<PeerSlot>]>, u64),
                  listener_topic: &super::TopicTable,
                  topic_cache: &mut super::TopicCache,
-                 internal_topic_key: &Arc<AtomicI32>,
-                 is_close: &Arc<AtomicBool>,
+                 internal_topic_key: &AtomicI32,
+                 is_close: &AtomicBool,
                  db: Option<&Arc<Mutex<dyn Store>>>,
                  status_emitter: Option<&StatusEmitter>,
                  receive_cb: UCbackIntern,
@@ -35,9 +36,10 @@ pub(super) fn do_receive_cb(peers: &PeerList,
     }
     // The internal topic's key for the whole pass: not one atomic load per frame.
     let internal_topic_key = internal_topic_key.load(Ordering::Relaxed);
-    // One snapshot of the slots per pass: the list is not locked while a slot is worked on.
+    // Cached snapshot refreshed only when `PeerSlots::gen` changes: no `list` lock or `Arc`
+    // clone/drop on a steady peer list.
     // `batch` is empty here and on return: the frames of each slot are drained from it.
-    for slot in peers.snapshot().iter() {
+    for slot in peers.snapshot_if_stale(peer_cache).iter() {
         if is_close.load(Ordering::Acquire) {
             break;
         }
@@ -176,7 +178,7 @@ pub(super) fn drop_oversized_frame(
     number_mess: u64,
     db: Option<&Arc<Mutex<dyn Store>>>,
     status_emitter: Option<&StatusEmitter>,
-    is_close: &Arc<AtomicBool>,
+    is_close: &AtomicBool,
 ) {
     let ck = slot.connection_key;
     let sender_topic = slot.sender_topic.to_string_lossy().into_owned();

@@ -8,7 +8,7 @@ use super::store::{DbError, DbResult, Store};
 use postgres::{Client, Error, NoTls, Statement};
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 #[cfg(test)]
 use std::sync::Mutex as TestDbMutex;
@@ -62,7 +62,7 @@ fn cache_name_key(topic: &str, address: &str) -> String {
     format!("{}{}", cache_name_topic_prefix(topic), address)
 }
 
-fn encode_and_free_messages(mempool: &Arc<Mutex<Mempool>>, mess: Vec<Message>) -> Vec<Vec<u8>> {
+fn encode_and_free_messages(mempool: &Mutex<Mempool>, mess: Vec<Message>) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(mess.len());
     for m in mess {
         let mut buf: Vec<u8> = Vec::new();
@@ -893,7 +893,7 @@ impl Store for Postgres {
 
     fn save_messages_from_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
         mess: Vec<Message>,
     ) -> DbResult<()> {
@@ -913,7 +913,7 @@ impl Store for Postgres {
 
     fn load_messages_for_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Vec<Message>> {
         self.with_client(|client| {
@@ -955,7 +955,7 @@ impl Store for Postgres {
 
     fn load_last_message_for_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Option<Message>> {
         let payload: Option<Vec<u8>> = self.with_client(|client| {
@@ -1022,6 +1022,7 @@ UPDATE seq SET v = 0 WHERE id = 1;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     macro_rules! require_pg_url {
         () => {{

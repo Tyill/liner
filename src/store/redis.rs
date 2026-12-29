@@ -4,7 +4,7 @@ use super::store::{DbError, DbResult, Store};
 use ::redis::{Commands, ConnectionLike, ErrorKind, RedisResult};
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock};
 
 fn ack_cas_script() -> &'static ::redis::Script {
     static SCRIPT: OnceLock<::redis::Script> = OnceLock::new();
@@ -621,7 +621,7 @@ impl Redis {
         }
     }
 
-    pub fn save_messages_from_sender(&mut self, mempool: &Arc<Mutex<Mempool>>, connection_key: i32, mess: Vec<Message>)->RedisResult<()>{
+    pub fn save_messages_from_sender(&mut self, mempool: &Mutex<Mempool>, connection_key: i32, mess: Vec<Message>)->RedisResult<()>{
         let encoded = encode_and_free_messages(mempool, mess);
         if encoded.is_empty() {
             return Ok(());
@@ -631,7 +631,7 @@ impl Redis {
         Ok(())
     }
 
-    pub fn load_messages_for_sender(&mut self, mempool: &Arc<Mutex<Mempool>>, connection_key: i32)->RedisResult<Vec<Message>>{
+    pub fn load_messages_for_sender(&mut self, mempool: &Mutex<Mempool>, connection_key: i32)->RedisResult<Vec<Message>>{
         let dbconn = self.get_dbconn()?;
         let key = format!("lnr_connection:{}:messages", connection_key);
         let llen: usize = dbconn.llen(&key)?;
@@ -662,7 +662,7 @@ impl Redis {
         Ok(out.into_inner())
     }
 
-    pub fn load_last_message_for_sender(&mut self, mempool: &Arc<Mutex<Mempool>>, connection_key: i32)->RedisResult<Option<Message>>{
+    pub fn load_last_message_for_sender(&mut self, mempool: &Mutex<Mempool>, connection_key: i32)->RedisResult<Option<Message>>{
         let dbconn = self.get_dbconn()?; 
         let llen: Option<usize> = dbconn.llen(&format!("lnr_connection:{}:messages", connection_key))?;
         let mut out = None;
@@ -896,7 +896,7 @@ impl Store for Redis {
 
     fn save_messages_from_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
         mess: Vec<Message>,
     ) -> DbResult<()> {
@@ -910,7 +910,7 @@ impl Store for Redis {
 
     fn load_messages_for_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Vec<Message>> {
         map_db(Redis::load_messages_for_sender(
@@ -922,7 +922,7 @@ impl Store for Redis {
 
     fn load_last_message_for_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Option<Message>> {
         map_db(Redis::load_last_message_for_sender(
@@ -933,7 +933,7 @@ impl Store for Redis {
     }
 }
 
-fn encode_and_free_messages(mempool: &Arc<Mutex<Mempool>>, mess: Vec<Message>) -> Vec<Vec<u8>> {
+fn encode_and_free_messages(mempool: &Mutex<Mempool>, mess: Vec<Message>) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(mess.len());
     for m in mess {
         let mut buf: Vec<u8> = Vec::new();

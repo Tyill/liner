@@ -1,12 +1,29 @@
 
 use std::collections::BTreeMap;
 use std::collections::btree_map;
+use std::mem::MaybeUninit;
+use std::ptr;
 
 use crate::settings;
 
+#[inline]
+fn read_init_slice(src: &[MaybeUninit<u8>]) -> &[u8] {
+    // Safety: callers only read ranges previously written via `write_num`/`write_data`.
+    unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), src.len()) }
+}
+
+#[inline]
+fn write_uninit_slice(dst: &mut [MaybeUninit<u8>], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    // Safety: `dst` and `src` do not overlap (`&mut` vs `&`) and have equal length.
+    unsafe {
+        ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr().cast::<u8>(), src.len());
+    }
+}
+
 
 pub struct Mempool{
-    buff: Vec<Vec<u8>>,
+    buff: Vec<Box<[MaybeUninit<u8>]>>,
     // key: size, value: free positions. `alloc` scans the buckets from the requested size
     // up, so empty buckets in between are useless steps under the pool lock: a bucket is
     // dropped with its last free position — all but one, see `has_empty_bucket`.
@@ -17,6 +34,10 @@ pub struct Mempool{
     has_empty_bucket: bool,
     free_len: usize,
     free_count: usize,
+    // Reused by `check_free_mem` to sort free blocks and collect glued runs without heap
+    // allocations under the pool lock.
+    free_pos_scratch: Vec<(usize, usize)>,
+    glued_scratch: Vec<(usize, usize)>,
 }
 
 impl Mempool{
@@ -27,6 +48,8 @@ impl Mempool{
             has_empty_bucket: false,
             free_len: 0,
             free_count: 0,
+            free_pos_scratch: Vec::new(),
+            glued_scratch: Vec::new(),
         }
     }
     pub fn alloc(&mut self, req_size: usize)->(usize, usize){    
@@ -74,10 +97,11 @@ impl Mempool{
             } 
         }
         let csz = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
-        for  _ in 0..req_size / settings::MEMPOOL_CHUNK_SIZE_BYTE + 1{
-            self.buff.push(vec![0; settings::MEMPOOL_CHUNK_SIZE_BYTE]);
+        let chunks = req_size.div_ceil(settings::MEMPOOL_CHUNK_SIZE_BYTE);
+        for _ in 0..chunks {
+            self.buff.push(Box::new_uninit_slice(settings::MEMPOOL_CHUNK_SIZE_BYTE));
         }
-        let endlen = (req_size / settings::MEMPOOL_CHUNK_SIZE_BYTE + 1) * settings::MEMPOOL_CHUNK_SIZE_BYTE - req_size;
+        let endlen = chunks * settings::MEMPOOL_CHUNK_SIZE_BYTE - req_size;
         if endlen > 0{
             let nsz = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
             self.free_mem_insert_pos(endlen, nsz - endlen);
@@ -105,18 +129,23 @@ impl Mempool{
             self.free_mem.retain(|_, positions| !positions.is_empty());
             self.has_empty_bucket = false;
         }
-        // Free blocks by position: (position, length).
-        let mut free_mem_pos: BTreeMap<usize, usize> = BTreeMap::new();
-        for (len, positions) in &self.free_mem {
-            for pos in positions {
-                free_mem_pos.insert(*pos, *len);
+        // Free blocks sorted by position: (position, length).
+        let mut free_pos = std::mem::take(&mut self.free_pos_scratch);
+        free_pos.clear();
+        let mut free_len_sum = 0;
+        for (&len, positions) in &self.free_mem {
+            for &pos in positions {
+                free_pos.push((pos, len));
+                free_len_sum += len;
             }
         }
-        self.free_len = free_mem_pos.values().sum();
+        free_pos.sort_unstable_by_key(|&(pos, _)| pos);
+        self.free_len = free_len_sum;
         // Runs of two or more adjacent blocks: (start, length).
-        let mut glued: Vec<(usize, usize)> = Vec::new();
+        let mut glued = std::mem::take(&mut self.glued_scratch);
+        glued.clear();
         let mut run: Option<(usize, usize, usize)> = None;
-        for (pos, len) in free_mem_pos {
+        for &(pos, len) in &free_pos {
             match run {
                 Some((start, total, pieces)) if start + total == pos => {
                     run = Some((start, total + len, pieces + 1))
@@ -165,6 +194,8 @@ impl Mempool{
                 self.free_mem_insert_pos(len, pos);
             }
         }
+        self.free_pos_scratch = free_pos;
+        self.glued_scratch = glued;
         let buff_len_bytes = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
         if buff_len_bytes > 0
             && self.free_len > (settings::MEMPOOL_MIN_PERCENT_FOR_RESIZE * buff_len_bytes as f32) as usize
@@ -382,18 +413,20 @@ impl Mempool{
     where T: ToBeBytes{
         let lpos = pos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
         let offset = pos % settings::MEMPOOL_CHUNK_SIZE_BYTE;
+        let bytes = value.to_be_bytes();
+        let src = bytes.as_ref();
                         
         if offset + std::mem::size_of::<T>() <= settings::MEMPOOL_CHUNK_SIZE_BYTE{
             let arr = &mut self.buff[lpos];
-            arr[offset..offset + std::mem::size_of::<T>()].copy_from_slice(&value.to_be_bytes().as_ref());
+            write_uninit_slice(&mut arr[offset..offset + std::mem::size_of::<T>()], src);
         }else{
             let aleft = &mut self.buff[lpos];
             let left = settings::MEMPOOL_CHUNK_SIZE_BYTE - offset;
-            aleft[offset..].copy_from_slice(&value.to_be_bytes().as_ref()[0..left]);
+            write_uninit_slice(&mut aleft[offset..], &src[0..left]);
 
             let aright = &mut self.buff[lpos + 1];
             let right = std::mem::size_of::<T>() - left;
-            aright[..right].copy_from_slice(&value.to_be_bytes().as_ref()[left..]);
+            write_uninit_slice(&mut aright[..right], &src[left..]);
         }
     } 
     pub fn write_array(&mut self, pos: usize, value: &[u8]){
@@ -409,7 +442,7 @@ impl Mempool{
         
             let arr = &mut self.buff[lpos]; // может не попасть в один 
             let wlen = (value.len() - clen).min(settings::MEMPOOL_CHUNK_SIZE_BYTE - offset);
-            arr[offset..offset + wlen].copy_from_slice(&value[clen..clen + wlen]);
+            write_uninit_slice(&mut arr[offset..offset + wlen], &value[clen..clen + wlen]);
 
             cpos += settings::MEMPOOL_CHUNK_SIZE_BYTE - offset;
             clen += wlen;
@@ -422,17 +455,17 @@ impl Mempool{
         
         if offset + std::mem::size_of::<u64>() <= settings::MEMPOOL_CHUNK_SIZE_BYTE{
             let arr = &self.buff[lpos];
-            u64::from_be_bytes((&arr[offset..offset + std::mem::size_of::<u64>()]).try_into().unwrap())
+            u64::from_be_bytes(read_init_slice(&arr[offset..offset + std::mem::size_of::<u64>()]).try_into().unwrap())
         }else{
             let mut oarr= [0; 8];
 
             let aleft = &self.buff[lpos];
             let left = aleft.len() - offset;
             let right = std::mem::size_of::<u64>() - left;
-            oarr[..left].copy_from_slice(&aleft[offset..]);
+            oarr[..left].copy_from_slice(read_init_slice(&aleft[offset..]));
 
             let aright = &self.buff[lpos + 1];
-            oarr[left..].copy_from_slice(&aright[..right]);
+            oarr[left..].copy_from_slice(read_init_slice(&aright[..right]));
 
             u64::from_be_bytes(oarr)
         }
@@ -443,17 +476,17 @@ impl Mempool{
         
         if offset + std::mem::size_of::<u32>() <= settings::MEMPOOL_CHUNK_SIZE_BYTE{
             let arr = &self.buff[lpos];
-            u32::from_be_bytes((&arr[offset..offset + std::mem::size_of::<u32>()]).try_into().unwrap())
+            u32::from_be_bytes(read_init_slice(&arr[offset..offset + std::mem::size_of::<u32>()]).try_into().unwrap())
         }else{
             let mut oarr= [0; 4];
 
             let aleft = &self.buff[lpos];
             let left = aleft.len() - offset;
             let right = std::mem::size_of::<u32>() - left;
-            oarr[..left].copy_from_slice(&aleft[offset..]);
+            oarr[..left].copy_from_slice(read_init_slice(&aleft[offset..]));
 
             let aright = &self.buff[lpos + 1];
-            oarr[left..].copy_from_slice(&aright[..right]);
+            oarr[left..].copy_from_slice(read_init_slice(&aright[..right]));
 
             u32::from_be_bytes(oarr)
         }
@@ -463,7 +496,8 @@ impl Mempool{
         let offset = pos % settings::MEMPOOL_CHUNK_SIZE_BYTE;
         
         let arr = &self.buff[lpos];
-        arr[offset]
+        // Safety: callers only read bytes previously written.
+        unsafe { arr[offset].assume_init() }
     }   
     pub fn read_data(&self, pos: usize, out: &mut[u8]){
         let mut cpos = pos;
@@ -474,7 +508,7 @@ impl Mempool{
                     
             let arr = &self.buff[lpos]; // может не попасть в один 
             let wlen = (out.len() - clen).min(settings::MEMPOOL_CHUNK_SIZE_BYTE - offset);
-            out[clen..clen + wlen].copy_from_slice(&arr[offset..offset + wlen]);
+            out[clen..clen + wlen].copy_from_slice(read_init_slice(&arr[offset..offset + wlen]));
 
             cpos += settings::MEMPOOL_CHUNK_SIZE_BYTE - offset;
             clen += wlen;
@@ -493,7 +527,7 @@ impl Mempool{
 
             let arr = &self.buff[lpos]; // может не попасть в один
             let wlen = (len - clen).min(settings::MEMPOOL_CHUNK_SIZE_BYTE - offset);
-            out.extend_from_slice(&arr[offset..offset + wlen]);
+            out.extend_from_slice(read_init_slice(&arr[offset..offset + wlen]));
 
             cpos += settings::MEMPOOL_CHUNK_SIZE_BYTE - offset;
             clen += wlen;
@@ -705,7 +739,7 @@ mod tests {
 
         // Build an artificial free list with two tail blocks that can be shrunk one after another.
         // This targets the iterative shrink loop itself (not the coalescing logic).
-        mp.buff = vec![vec![0; chunk]; 4];
+        mp.buff = (0..4).map(|_| Box::new_uninit_slice(chunk)).collect();
         mp.free_len = 2 * chunk;
         mp.free_count = 0;
         mp.free_mem = BTreeMap::from([(chunk, vec![2 * chunk, 3 * chunk])]);
@@ -1004,6 +1038,8 @@ mod tests {
                         free_len: current.free_len,
                         free_count: current.free_count,
                         has_empty_bucket: current.has_empty_bucket,
+                        free_pos_scratch: Vec::new(),
+                        glued_scratch: Vec::new(),
                     };
                     let got = current.check_free_mem(req);
                     let expected = reference.check_free_mem_reference(req);
@@ -1064,6 +1100,24 @@ mod tests {
             best = best.min(ms);
         }
         best
+    }
+
+    #[test]
+    fn new_mem_exact_multiple_allocates_no_extra_chunk() {
+        let chunk = settings::MEMPOOL_CHUNK_SIZE_BYTE;
+        let mut mp = Mempool::new();
+
+        assert_eq!(mp.alloc(0), (0, 0));
+        assert_eq!(mp.buff.len(), 0);
+        assert_eq!(mp.free_len, 0);
+
+        assert_eq!(mp.alloc(chunk), (0, chunk));
+        assert_eq!(mp.buff.len(), 1);
+        assert_eq!(mp.free_len, 0);
+
+        assert_eq!(mp.alloc(2 * chunk), (chunk, 2 * chunk));
+        assert_eq!(mp.buff.len(), 3);
+        assert_eq!(mp.free_len, 0);
     }
 
     /// Measures only, so it is not in the default set. A debug build takes minutes: run with

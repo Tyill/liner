@@ -6,7 +6,7 @@ use super::store::{DbError, DbResult, Store};
 use rusqlite::{params, Connection, OptionalExtension};
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 const BUSY_MS: i32 = 5000;
 
@@ -89,7 +89,7 @@ fn cache_name_key(topic: &str, address: &str) -> String {
     format!("{}{}", cache_name_topic_prefix(topic), address)
 }
 
-fn encode_and_free_messages(mempool: &Arc<Mutex<Mempool>>, mess: Vec<Message>) -> Vec<Vec<u8>> {
+fn encode_and_free_messages(mempool: &Mutex<Mempool>, mess: Vec<Message>) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = Vec::with_capacity(mess.len());
     for m in mess {
         let mut buf: Vec<u8> = Vec::new();
@@ -774,7 +774,7 @@ impl Store for Sqlite {
 
     fn save_messages_from_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
         mess: Vec<Message>,
     ) -> DbResult<()> {
@@ -792,7 +792,7 @@ impl Store for Sqlite {
 
     fn load_messages_for_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Vec<Message>> {
         // BEGIN IMMEDIATE acquires the write lock up front so WAL busy_timeout applies
@@ -842,7 +842,7 @@ impl Store for Sqlite {
 
     fn load_last_message_for_sender(
         &mut self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Option<Message>> {
         let row: Option<Vec<u8>> = map_sql(
@@ -873,6 +873,7 @@ impl Store for Sqlite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn sqlite_register_sender_hello_issues_a_fresh_key_per_channel() {

@@ -5,7 +5,7 @@ use crate::mempool::Mempool;
 
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use std::thread;
 
 fn would_block_timeout() -> Duration {
@@ -119,7 +119,7 @@ impl FrameReadState {
         self.msize > 0
     }
 
-    pub fn abort(&mut self, mempool: &Arc<Mutex<Mempool>>) {
+    pub fn abort(&mut self, mempool: &Mutex<Mempool>) {
         if self.msize > 0 {
             let len = self.msize;
             if let Ok(mut mp) = mempool.lock() {
@@ -179,7 +179,7 @@ impl FrameReadState {
     /// Consume a prefix of `data`. Returns bytes used and whether a frame finished,
     /// more input is needed, or the stream should be closed.
     #[cfg(test)]
-    pub fn feed(&mut self, data: &[u8], mempool: &Arc<Mutex<Mempool>>) -> (usize, FeedOutcome) {
+    pub fn feed(&mut self, data: &[u8], mempool: &Mutex<Mempool>) -> (usize, FeedOutcome) {
         if data.is_empty() {
             return (0, FeedOutcome::NeedMore);
         }
@@ -290,7 +290,7 @@ impl FrameReadState {
 }
 
 // return: mem_pos, mem_alloc_length, is_shutdown
-pub fn read_stream<T>(stream: &mut T, mempool: &Arc<Mutex<Mempool>>) -> (usize, usize, bool)
+pub fn read_stream<T>(stream: &mut T, mempool: &Mutex<Mempool>) -> (usize, usize, bool)
 where
     T: Read,
 {
@@ -394,7 +394,7 @@ where
     (mem_pos, mem_alloc_length, false)
 }
 
-pub fn write_stream<T>(stream: &mut T, mem_alloc_pos: usize, mem_alloc_length: usize, mempool: &Arc<Mutex<Mempool>>)->bool
+pub fn write_stream<T>(stream: &mut T, mem_alloc_pos: usize, mem_alloc_length: usize, mempool: &Mutex<Mempool>)->bool
 where
     T: Write,
 {    
@@ -438,6 +438,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use std::io::{Cursor, Error, ErrorKind};
 
     fn mp() -> Arc<Mutex<Mempool>> {

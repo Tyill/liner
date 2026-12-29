@@ -38,8 +38,8 @@ struct PeerSlot {
     connection_key: i32,
     /// The topic of the sender's hello: the `from` of its frames and of the listener's reports
     /// on it. Set once, on first sight of the key.
-    sender_topic: Arc<CString>,
-    mempool: Arc<Mutex<Mempool>>,
+    sender_topic: CString,
+    mempool: Mutex<Mempool>,
     state: Mutex<PeerState>,
     /// The queue under `state` is not empty. Set and cleared under that lock, read without
     /// it: a slot with nothing queued costs the receive thread a load, not a take of the lock.
@@ -109,7 +109,7 @@ impl QueuedMessage {
 
     /// A frame as a sender makes one: what the tests of the receive path queue.
     #[cfg(test)]
-    fn new(mempool: &Arc<Mutex<Mempool>>, listener_topic_key: i32, number_mess: u64, data: &[u8], at_least_once: bool) -> Option<Self> {
+    fn new(mempool: &Mutex<Mempool>, listener_topic_key: i32, number_mess: u64, data: &[u8], at_least_once: bool) -> Option<Self> {
         let message = Message::new(mempool, 0, listener_topic_key, number_mess, data, at_least_once)?;
         let (flags, mem_pos, mem_len, payload_len) = message.frame_place();
         std::mem::forget(message);
@@ -133,8 +133,8 @@ impl PeerSlot {
     fn new(connection_key: i32, topic: &str) -> Arc<Self> {
         Arc::new(Self {
             connection_key,
-            sender_topic: topic_cstring(topic),
-            mempool: Arc::new(Mutex::new(Mempool::new())),
+            sender_topic: topic_cstring_owned(topic),
+            mempool: Mutex::new(Mempool::new()),
             has_messages: std::sync::atomic::AtomicBool::new(false),
             state: Mutex::new(PeerState {
                 messages: Vec::new(),
@@ -168,6 +168,9 @@ impl PeerSlot {
 /// index for the life of the listener. The receive thread works on a snapshot of the list: one
 /// take of the lock per pass, none per slot and none while `receive_cb` runs.
 struct PeerSlots {
+    /// Bumped under `list` after every append so `receive_thread` can keep a cached snapshot
+    /// without locking `list` or cloning/dropping `Arc`s when the peer list has not changed.
+    gen: std::sync::atomic::AtomicU64,
     list: Mutex<Arc<[Arc<PeerSlot>]>>,
     /// Slots with frames queued for `receive_thread`: the thread asks this before it sleeps,
     /// instead of walking every slot. A queue counts once, however many flushes went into it
@@ -175,6 +178,7 @@ struct PeerSlots {
     pending: std::sync::atomic::AtomicUsize,
 }
 
+#[cfg(test)]
 type PeerList = Arc<PeerSlots>;
 
 impl Default for PeerSlots {
@@ -187,6 +191,7 @@ impl PeerSlots {
     fn from_slots(slots: impl IntoIterator<Item = Arc<PeerSlot>>) -> Self {
         let slots: Vec<Arc<PeerSlot>> = slots.into_iter().collect();
         Self {
+            gen: std::sync::atomic::AtomicU64::new(0),
             list: Mutex::new(slots.into()),
             pending: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -207,10 +212,25 @@ impl PeerSlots {
         let mut grown: Vec<Arc<PeerSlot>> = list.iter().cloned().collect();
         grown.push(slot);
         *list = grown.into();
+        // Release after replacing `*list` so an Acquire load seeing this generation observes
+        // the appended slot when `snapshot_with_gen` is skipped.
+        self.gen.fetch_add(1, Ordering::Release);
     }
 
     fn snapshot(&self) -> Arc<[Arc<PeerSlot>]> {
         self.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn snapshot_with_gen(&self) -> (Arc<[Arc<PeerSlot>]>, u64) {
+        let list = self.lock().unwrap_or_else(|e| e.into_inner());
+        (list.clone(), self.gen.load(Ordering::Acquire))
+    }
+
+    fn snapshot_if_stale<'a>(&self, cache: &'a mut (Arc<[Arc<PeerSlot>]>, u64)) -> &'a [Arc<PeerSlot>] {
+        if self.gen.load(Ordering::Acquire) != cache.1 {
+            *cache = self.snapshot_with_gen();
+        }
+        &cache.0
     }
 
     fn has_pending(&self) -> bool {
@@ -510,12 +530,17 @@ pub(crate) struct ReceiveWake {
 }
 
 impl ReceiveWake {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new_raw() -> Self {
+        Self {
             lock: Mutex::new(false),
             cvar: Condvar::new(),
             sleeping: AtomicBool::new(false),
-        })
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::new_raw())
     }
 
     pub(crate) fn notify(&self) {
@@ -530,14 +555,21 @@ impl ReceiveWake {
     }
 }
 
+/// State shared between `Listener`, its stream thread, and its receive thread.
+struct ListenerShared {
+    peers: PeerSlots,
+    receive_thread_cvar: ReceiveWake,
+    /// Topics this listener accepts, with their keys: sent back in every hello-ack.
+    listener_topic: TopicTable,
+    internal_topic_key: AtomicI32,
+    is_close: AtomicBool,
+    is_stream_close: AtomicBool,
+}
+
 /// Shared state the stream thread delivers into.
 struct ReadCtx {
-    peers: PeerList,
+    shared: Arc<ListenerShared>,
     db: Arc<Mutex<dyn Store>>,
-    receive_thread_cvar: Arc<ReceiveWake>,
-    internal_topic_key: Arc<AtomicI32>,
-    /// Topics this listener accepts, with their keys: sent back in every hello-ack.
-    listener_topic: Arc<TopicTable>,
     status_emitter: StatusEmitter,
 }
 
@@ -547,17 +579,17 @@ struct ReadCtx {
 pub struct Listener{
     stream_thread: Option<JoinHandle<()>>,
     receive_thread: Option<JoinHandle<()>>,
-    receive_thread_cvar: Arc<ReceiveWake>,
-    listener_topic: Arc<TopicTable>,
-    internal_topic_key: Arc<AtomicI32>,
-    is_close: Arc<AtomicBool>,
-    is_stream_close: Arc<AtomicBool>,
+    shared: Arc<ListenerShared>,
     is_alive: Arc<AtomicBool>,
-    waker: Arc<Waker>,
+    waker: Waker,
+}
+
+fn topic_cstring_owned(topic: &str) -> CString {
+    CString::new(topic.as_bytes()).unwrap_or_else(|_| CString::new("").unwrap())
 }
 
 fn topic_cstring(topic: &str) -> Arc<CString> {
-    Arc::new(CString::new(topic.as_bytes()).unwrap_or_else(|_| CString::new("").unwrap()))
+    Arc::new(topic_cstring_owned(topic))
 }
 
 impl Listener {
@@ -571,62 +603,53 @@ impl Listener {
             return Err("test inject: listener new failed".to_string());
         }
         let mut poll = Poll::new().map_err(|e| format!("couldn't create poll queue: {}", e))?;
-        let peers: PeerList = Arc::new(PeerSlots::default());
-        let peers_recv = peers.clone();
         db.lock().unwrap_or_else(|e| e.into_inner()).set_source_topic(source_topic);
         let db_ = db.clone();
         let status_emitter_stream = status_emitter.clone();
         let status_emitter_recv = status_emitter;
-      
-        let listener_topic = Arc::new(TopicTable::default());
-        let internal_topic_key = Arc::new(AtomicI32::new(-1));
+
+        let shared = Arc::new(ListenerShared {
+            peers: PeerSlots::default(),
+            receive_thread_cvar: ReceiveWake::new_raw(),
+            listener_topic: TopicTable::default(),
+            internal_topic_key: AtomicI32::new(-1),
+            is_close: AtomicBool::new(false),
+            is_stream_close: AtomicBool::new(false),
+        });
         let topic_key = db
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get_topic_key(source_topic)
             .map_err(|e| format!("couldn't db.get_topic_key: {}", e))?;
         {
-            let mut lr = listener_topic.lock();
+            let mut lr = shared.listener_topic.lock();
             lr.insert(topic_key, topic_cstring(source_topic));
             if source_topic == INTERNAL_CHANNEL_TOPIC {
-                internal_topic_key.store(topic_key, Ordering::Relaxed);
+                shared.internal_topic_key.store(topic_key, Ordering::Relaxed);
             }
             for s in subscriptions.iter(){
                 lr.insert(*s.0, topic_cstring(s.1));
                 if s.1.as_str() == INTERNAL_CHANNEL_TOPIC {
-                    internal_topic_key.store(*s.0, Ordering::Relaxed);
+                    shared.internal_topic_key.store(*s.0, Ordering::Relaxed);
                 }
             }
         }
 
-        let receive_thread_cvar = ReceiveWake::new();
-        let receive_thread_cvar_ = receive_thread_cvar.clone();
-
         poll.registry()
             .register(&mut listener, SERVER, Interest::READABLE)
             .map_err(|e| format!("couldn't register listener: {}", e))?;
-        let waker = Arc::new(
-            Waker::new(poll.registry(), WAKER).map_err(|e| format!("couldn't create Waker: {}", e))?,
-        );
-        let internal_topic_key_stream = internal_topic_key.clone();
-        let listener_topic_for_stream = listener_topic.clone();
-        let internal_topic_key_recv = internal_topic_key.clone();
-        let is_close = Arc::new(AtomicBool::new(false));
-        let is_stream_close = Arc::new(AtomicBool::new(false));
-        let is_stream_close_loop = is_stream_close.clone();
-        let is_close_stream = is_close.clone();
+        let waker =
+            Waker::new(poll.registry(), WAKER).map_err(|e| format!("couldn't create Waker: {}", e))?;
+        let shared_stream = shared.clone();
         let is_alive = Arc::new(AtomicBool::new(true));
         let is_alive_stream = is_alive.clone();
         let stream_thread = thread::spawn(move|| {
             let status_on_panic = status_emitter_stream.clone();
-            let is_close_on_panic = is_close_stream.clone();
+            let shared_on_panic = shared_stream.clone();
             let stream_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let ctx = ReadCtx {
-                    peers,
+                    shared: shared_stream,
                     db,
-                    receive_thread_cvar: receive_thread_cvar_,
-                    internal_topic_key: internal_topic_key_stream,
-                    listener_topic: listener_topic_for_stream,
                     status_emitter: status_emitter_stream,
                 };
                 let mut conns = Conns::default();
@@ -657,7 +680,7 @@ impl Listener {
                                 conns.accept(&poll, &listener);
                             }
                             WAKER => {
-                                if is_stream_close_loop.load(Ordering::Acquire) {
+                                if ctx.shared.is_stream_close.load(Ordering::Acquire) {
                                     should_exit = true;
                                     break;
                                 }
@@ -670,7 +693,7 @@ impl Listener {
                             }
                         }
                     }
-                    if should_exit || is_stream_close_loop.load(Ordering::Acquire) {
+                    if should_exit || ctx.shared.is_stream_close.load(Ordering::Acquire) {
                         break;
                     }
                     conns.evict_expired_handshakes(&poll);
@@ -681,12 +704,12 @@ impl Listener {
             match stream_res {
                 Ok(Some(msg)) => {
                     is_alive_stream.store(false, Ordering::Release);
-                    if !is_close_on_panic.load(Ordering::Acquire) {
+                    if !shared_on_panic.is_close.load(Ordering::Acquire) {
                         status_on_panic.emit(LNR_LISTENER_STORE_ERROR, "", "", &msg);
                     }
                 }
                 Ok(None) => {
-                    if !is_close_on_panic.load(Ordering::Acquire) {
+                    if !shared_on_panic.is_close.load(Ordering::Acquire) {
                         is_alive_stream.store(false, Ordering::Release);
                     }
                 }
@@ -697,20 +720,18 @@ impl Listener {
                         crate::status::panic_payload_message(payload.as_ref())
                     );
                     print_error!(&msg);
-                    if !is_close_on_panic.load(Ordering::Acquire) {
+                    if !shared_on_panic.is_close.load(Ordering::Acquire) {
                         status_on_panic.emit(LNR_LISTENER_STORE_ERROR, "", "", &msg);
                     }
                 }
             }
         });
 
-        let receive_thread_cvar_ = receive_thread_cvar.clone();
-        let is_close_ = is_close.clone();
+        let shared_recv = shared.clone();
         let is_alive_recv = is_alive.clone();
-        let listener_topic_ = listener_topic.clone();
         let receive_thread = thread::spawn(move|| {
             let status_on_panic = status_emitter_recv.clone();
-            let is_close_on_panic = is_close_.clone();
+            let shared_on_panic = shared_recv.clone();
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                 let mut prev_time: [u64; 1] = [common::current_time_ms(); 1];
                 let mut buff_data: Vec<u8> = vec![0; 4096];
@@ -718,18 +739,20 @@ impl Listener {
                 // Frames of one slot, on their way from its queue to `receive_cb`.
                 let mut batch: Vec<QueuedFrame> = Vec::new();
                 // Copy of the topic table, taken again after a subscribe or an unsubscribe.
-                let mut topic_cache = TopicCache::new(&listener_topic_);
-                while !is_close_.load(Ordering::Acquire){
-                    let wake = &*receive_thread_cvar_;
+                let mut topic_cache = TopicCache::new(&shared_recv.listener_topic);
+                // Copy of the peer slot list, taken again only when `PeerSlots::gen` changes.
+                let mut peer_cache = shared_recv.peers.snapshot_with_gen();
+                while !shared_recv.is_close.load(Ordering::Acquire){
+                    let wake = &shared_recv.receive_thread_cvar;
                     // Frames waiting: the pass starts at once, without the lock of the wake-up.
-                    let mut has_new_mess = peers_recv.has_pending();
+                    let mut has_new_mess = shared_recv.peers.has_pending();
                     if !has_new_mess {
                         let mut _started = wake.lock.lock().unwrap_or_else(|e| e.into_inner());
                         wake.sleeping.store(true, Ordering::SeqCst);
                         // A flush ends with its queue and `peers.queued()` (`SeqCst`) before
                         // checking `sleeping` (`SeqCst`): either this load sees the pending
                         // frame or the flush sees `sleeping == true` and notifies.
-                        has_new_mess = peers_recv.has_pending_seq_cst();
+                        has_new_mess = shared_recv.peers.has_pending_seq_cst();
                         if !has_new_mess {
                             *_started = false;
                             _started = wake
@@ -740,23 +763,23 @@ impl Listener {
                                 )
                                 .unwrap_or_else(|e| e.into_inner())
                                 .0;
-                            has_new_mess = *_started || peers_recv.has_pending();
+                            has_new_mess = *_started || shared_recv.peers.has_pending();
                         }
                         wake.sleeping.store(false, Ordering::SeqCst);
                     }
-                    if has_new_mess && !is_close_.load(Ordering::Acquire){
+                    if has_new_mess && !shared_recv.is_close.load(Ordering::Acquire){
                         if test_take_panic_listener_recv() {
                             panic!("injected listener recv panic");
                         }
-                        if topic_cache.is_stale(&listener_topic_) {
-                            topic_cache = TopicCache::new(&listener_topic_);
+                        if topic_cache.is_stale(&shared_recv.listener_topic) {
+                            topic_cache = TopicCache::new(&shared_recv.listener_topic);
                         }
-                        do_receive_cb(&peers_recv, &listener_topic_, &mut topic_cache, &internal_topic_key_recv, &is_close_, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata, internal_handler.as_ref().map(|(cb, u)| (*cb, u.0)), &mut batch);
+                        do_receive_cb(&shared_recv.peers, &mut peer_cache, &shared_recv.listener_topic, &mut topic_cache, &shared_recv.internal_topic_key, &shared_recv.is_close, Some(&db_), Some(&status_emitter_recv), receive_cb, &mut buff_data, &mut decomp_scratch, &udata, internal_handler.as_ref().map(|(cb, u)| (*cb, u.0)), &mut batch);
                         // Caught up: nothing is waiting any more. While frames keep coming the
                         // buffers stay as they are: released after every pass, a large message
                         // would have the next one page its room in again, and a queue fed faster
                         // than it is taken would see its batch shrunk and grown on every pass.
-                        if !peers_recv.has_pending() {
+                        if !shared_recv.peers.has_pending() {
                             // A large message grew the buffers; the small ones after it do not
                             // need the memory.
                             release_large_buffers(
@@ -769,14 +792,14 @@ impl Listener {
                         }
                     }
                     let ctime = common::current_time_ms();
-                    if !is_close_.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
-                        update_last_mess_number(&peers_recv, &db_, &status_emitter_recv, &is_close_);
+                    if !shared_recv.is_close.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
+                        update_last_mess_number(&shared_recv.peers, &db_, &status_emitter_recv, &shared_recv.is_close);
                     }
                 }
                 // Persist acks for batches already delivered to `receive_cb`; unread frames
                 // stay unacked and are resent on reconnect for at-least-once deliveries.
-                // `is_close_` is true here, so store errors won't invoke a possibly-freed status callback.
-                update_last_mess_number(&peers_recv, &db_, &status_emitter_recv, &is_close_);
+                // `is_close` is true here, so store errors won't invoke a possibly-freed status callback.
+                update_last_mess_number(&shared_recv.peers, &db_, &status_emitter_recv, &shared_recv.is_close);
             })) {
                 is_alive_recv.store(false, Ordering::Release);
                 let msg = format!(
@@ -784,22 +807,18 @@ impl Listener {
                     crate::status::panic_payload_message(payload.as_ref())
                 );
                 print_error!(&msg);
-                if !is_close_on_panic.load(Ordering::Acquire) {
+                if !shared_on_panic.is_close.load(Ordering::Acquire) {
                     status_on_panic.emit(LNR_LISTENER_STORE_ERROR, "", "", &msg);
                 }
             }
-            if !is_close_on_panic.load(Ordering::Acquire) {
+            if !shared_on_panic.is_close.load(Ordering::Acquire) {
                 is_alive_recv.store(false, Ordering::Release);
             }
         });        
         Ok(Self{            
             stream_thread: Some(stream_thread),
             receive_thread: Some(receive_thread),
-            receive_thread_cvar,
-            listener_topic,
-            internal_topic_key,
-            is_close,
-            is_stream_close,
+            shared,
             is_alive,
             waker
         })
@@ -821,16 +840,16 @@ impl Listener {
         ids
     }
     pub fn subscribe(&mut self, topic: &str, topic_key: i32){
-        self.listener_topic.insert(topic_key, topic);
+        self.shared.listener_topic.insert(topic_key, topic);
         if topic == INTERNAL_CHANNEL_TOPIC {
-            self.internal_topic_key.store(topic_key, Ordering::Relaxed);
+            self.shared.internal_topic_key.store(topic_key, Ordering::Relaxed);
         }
     }   
     pub fn unsubscribe(&mut self, topic_key: i32){
-        if self.internal_topic_key.load(Ordering::Relaxed) == topic_key {
-            self.internal_topic_key.store(-1, Ordering::Relaxed);
+        if self.shared.internal_topic_key.load(Ordering::Relaxed) == topic_key {
+            self.shared.internal_topic_key.store(-1, Ordering::Relaxed);
         }
-        self.listener_topic.remove(topic_key);
+        self.shared.listener_topic.remove(topic_key);
     }
 }
 
@@ -885,7 +904,7 @@ fn test_force_listener_new_error_load() -> bool {
 impl Drop for Listener {
     fn drop(&mut self) {
         // Stop socket reads first so no new frames arrive after receive_thread exits.
-        self.is_stream_close.store(true, Ordering::Release);
+        self.shared.is_stream_close.store(true, Ordering::Release);
         if let Err(err) = self.waker.wake() {
             print_error!(&format!("unable to wake stream thread: {}", err));
         }
@@ -897,8 +916,8 @@ impl Drop for Listener {
                 }
             }
         }
-        self.is_close.store(true, Ordering::Release);
-        receive_thread_notify(&self.receive_thread_cvar);
+        self.shared.is_close.store(true, Ordering::Release);
+        receive_thread_notify(&self.shared.receive_thread_cvar);
         if let Some(handle) = self.receive_thread.take() {
             // Skip self-join if stopped/dropped from inside `receive_cb`.
             if handle.thread().id() != thread::current().id() {
@@ -913,8 +932,8 @@ impl Drop for Listener {
 fn flush_received_messages(
     slot: &PeerSlot,
     mess_buff: &mut Vec<QueuedFrame>,
-    receive_thread_cvar: &Arc<ReceiveWake>,
-    peers: &PeerList,
+    receive_thread_cvar: &ReceiveWake,
+    peers: &PeerSlots,
 ) {
     if mess_buff.is_empty() {
         return;
@@ -956,7 +975,7 @@ fn release_large_buffers<T>(bufs: &mut [&mut Vec<T>], keep: usize) {
     }
 }
 
-fn receive_thread_notify(receive_thread_cvar: &Arc<ReceiveWake>) {
+fn receive_thread_notify(receive_thread_cvar: &ReceiveWake) {
     receive_thread_cvar.notify();
 }
 

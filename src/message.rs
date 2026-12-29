@@ -1,9 +1,9 @@
 use crate::{bytestream, bytestream::FeedRefused, print_error};
 use crate::mempool::Mempool;
 use crate::settings;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{Write, Read};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 /// Test probe: [`Message::take_data_result`] calls that returned with the message not freed.
 #[cfg(test)]
@@ -132,7 +132,7 @@ impl Drop for Message {
 impl Message{ 
     /// Encode `data` into the mempool. Returns `None` if the mempool lock fails (no number
     /// should be committed by the caller in that case).
-    pub fn new(mempool: &Arc<Mutex<Mempool>>, connection_key: i32, listener_topic_key: i32,
+    pub fn new(mempool: &Mutex<Mempool>, connection_key: i32, listener_topic_key: i32,
                number_mess: u64, data: &[u8], at_least_once_delivery: bool) -> Option<Message> {
         Self::new_prepared(mempool, connection_key, listener_topic_key, number_mess, data,
                            Self::compress_if_worth(data).as_deref(), at_least_once_delivery)
@@ -148,7 +148,7 @@ impl Message{
     }
 
     /// [`Self::new`] with the payload already compressed by [`Self::compress_if_worth`].
-    pub fn new_prepared(mempool: &Arc<Mutex<Mempool>>, connection_key: i32, listener_topic_key: i32,
+    pub fn new_prepared(mempool: &Mutex<Mempool>, connection_key: i32, listener_topic_key: i32,
                number_mess: u64, data: &[u8], cdata: Option<&[u8]>,
                at_least_once_delivery: bool) -> Option<Message> {
         let mut flags = 0;
@@ -190,11 +190,11 @@ impl Message{
         })
     }   
 
-    pub fn free(&self, mempool: &Arc<Mutex<Mempool>>){
+    pub fn free(&self, mempool: &Mutex<Mempool>){
         self.free_inner(mempool);
     }
 
-    fn free_inner(&self, mempool: &Arc<Mutex<Mempool>>) {
+    fn free_inner(&self, mempool: &Mutex<Mempool>) {
         if self.freed.get() || self.mem_alloc_length == 0 {
             self.freed.set(true);
             return;
@@ -218,7 +218,7 @@ impl Message{
 
     /// [`Self::free`] for a batch, under one take of `mempool`. The batch is empty afterwards.
     /// Every message in `msgs` must belong to `mempool`.
-    pub fn free_all(msgs: &mut Vec<Message>, mempool: &Arc<Mutex<Mempool>>) {
+    pub fn free_all(msgs: &mut Vec<Message>, mempool: &Mutex<Mempool>) {
         if msgs.is_empty() {
             return;
         }
@@ -233,7 +233,7 @@ impl Message{
     /// Build a message from a complete bytestream payload already in `mempool`.
     /// On error the allocation is freed.
     pub fn from_alloc(
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         mem_alloc_pos: usize,
         mem_alloc_length: usize,
     ) -> Option<Message> {
@@ -282,7 +282,7 @@ impl Message{
         }
     }
 
-    pub fn from_stream<T>(mempool: &Arc<Mutex<Mempool>>, stream: &mut T, is_shutdown: &mut bool) -> Option<Message>
+    pub fn from_stream<T>(mempool: &Mutex<Mempool>, stream: &mut T, is_shutdown: &mut bool) -> Option<Message>
         where T: Read{
         let (mem_alloc_pos, mem_alloc_length, is_shutdown_) = bytestream::read_stream(stream, mempool);
         if mem_alloc_length == 0{
@@ -297,14 +297,14 @@ impl Message{
             }
         }
     }
-    pub fn to_stream<T>(&self, mempool: &Arc<Mutex<Mempool>>, stream: &mut T)->bool 
+    pub fn to_stream<T>(&self, mempool: &Mutex<Mempool>, stream: &mut T)->bool 
         where T: Write{        
         bytestream::write_stream(stream, self.mem_alloc_pos, self.mem_alloc_length, mempool)
     }
 
     /// Same as [`Self::to_stream`], but the header carries the peer's wire keys instead of the
     /// local ones (a listener on an isolated store numbers senders and topics by its own store).
-    pub fn to_stream_with_keys<T>(&self, mempool: &Arc<Mutex<Mempool>>, stream: &mut T,
+    pub fn to_stream_with_keys<T>(&self, mempool: &Mutex<Mempool>, stream: &mut T,
                                    connection_key: i32, listener_topic_key: i32) -> bool
         where T: Write{
         match self.wire_frame(mempool, Some((connection_key, listener_topic_key))){
@@ -317,7 +317,7 @@ impl Message{
     /// prefix, then the payload copied out of the mempool. The writer keeps a frame until the
     /// socket took all of it, so it is built apart from any stream. `None` when the mempool is
     /// poisoned.
-    pub fn wire_frame(&self, mempool: &Arc<Mutex<Mempool>>, keys: Option<(i32, i32)>) -> Option<Vec<u8>>{
+    pub fn wire_frame(&self, mempool: &Mutex<Mempool>, keys: Option<(i32, i32)>) -> Option<Vec<u8>>{
         let mut frame = Vec::with_capacity(std::mem::size_of::<u32>() + self.mem_alloc_length);
         if self.append_wire_frame(mempool, keys, &mut frame) {
             Some(frame)
@@ -330,7 +330,7 @@ impl Message{
     /// directly onto `out`, reusing its allocation. Returns `false` if the mempool is poisoned.
     pub fn append_wire_frame(
         &self,
-        mempool: &Arc<Mutex<Mempool>>,
+        mempool: &Mutex<Mempool>,
         keys: Option<(i32, i32)>,
         out: &mut Vec<u8>,
     ) -> bool {
@@ -373,17 +373,17 @@ impl Message{
         self.mem_alloc_length
     }
 
-    pub fn get_data(&self, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Option<usize> {
+    pub fn get_data(&self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Option<usize> {
         self.get_data_result(mempool, out, scratch).ok()
     }
 
-    pub fn get_data_result(&self, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+    pub fn get_data_result(&self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
         self.decode_result(false, mempool, out, scratch)
     }
 
     /// [`Self::get_data_result`] and [`Self::free`] under one take of `mempool`: the allocation
     /// is back in the pool by the time the payload is in `out` or is being decompressed.
-    pub fn take_data_result(self, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+    pub fn take_data_result(self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
         let decoded = self.decode_result(true, mempool, out, scratch);
         #[cfg(test)]
         if !self.freed.get() {
@@ -394,7 +394,7 @@ impl Message{
 
     /// `free`: the allocation goes back to the pool under the lock taken here, on every path
     /// that got as far as that lock. A path that did not leaves it to the message's own drop.
-    fn decode_result(&self, free: bool, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+    fn decode_result(&self, free: bool, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
         let place = FramePlace {
             mem_alloc_pos: self.mem_alloc_pos,
             mem_alloc_length: self.mem_alloc_length,
@@ -459,42 +459,7 @@ impl Message{
             }
             drop(guard);
             // Vec as Write appends; leftover bytes would leak into the callback length.
-            out.clear();
-            let max_payload = settings::max_message_size();
-            let decoder = match zstd::stream::Decoder::new(&scratch[..data_len]) {
-                Ok(d) => d,
-                Err(err) => {
-                    print_error!(format!("decompress init error, dsz {}, err {}", data_len, err));
-                    return Err(FrameDropReason::DecodeError);
-                }
-            };
-            let limit = (max_payload as u64).saturating_add(1);
-            let mut limited = decoder.take(limit);
-            match limited.read_to_end(out) {
-                Ok(_) => {
-                    if out.len() > max_payload {
-                        print_error!(format!(
-                            "decompress error: payload exceeds max_message_size ({} > {})",
-                            out.len(),
-                            max_payload
-                        ));
-                        out.clear();
-                        if out.capacity() > max_payload {
-                            out.shrink_to(max_payload);
-                        }
-                        return Err(FrameDropReason::TooLarge);
-                    }
-                    Ok(out.len())
-                }
-                Err(err) => {
-                    print_error!(format!("decompress error, dsz {}, err {}", data_len, err));
-                    out.clear();
-                    if out.capacity() > max_payload {
-                        out.shrink_to(max_payload);
-                    }
-                    Err(FrameDropReason::DecodeError)
-                }
-            }
+            decompress_into(&scratch[..data_len], out, settings::max_message_size())
         } else {
             // Appended to the cleared `out`, not `resize`d: the grown bytes would only be
             // zeroed to be written over at once.
@@ -521,7 +486,7 @@ impl Message{
         (self.flags, self.mem_alloc_pos, self.mem_alloc_length, self.payload_len)
     }
     /// The key read from the header when the message was built. `mempool` is not locked for it.
-    pub fn connection_key(&self, _mempool: &Arc<Mutex<Mempool>>)->i32{
+    pub fn connection_key(&self, _mempool: &Mutex<Mempool>)->i32{
         self.connection_key
     }
 }
@@ -540,12 +505,152 @@ fn data_pos()->usize{
     data_pos
 }
 
-fn compress(data: &[u8])->Option<Vec<u8>>{
-    match zstd::stream::encode_all(data, settings::DATA_COMPRESS_LEVEL){
-        Ok(data)=>{
-            Some(data)
-        },
-        Err(err)=>{
+thread_local! {
+    static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    static ZSTD_DECODER: RefCell<Option<zstd::stream::raw::Decoder<'static>>> = const { RefCell::new(None) };
+}
+
+struct LimitedVec<'a> {
+    vec: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+// Safety: `capacity()` is clamped to `self.vec.capacity().min(self.limit)`,
+// so it never exceeds `self.vec.capacity()`, and `filled_until` delegates directly to `Vec::set_len`.
+unsafe impl zstd::zstd_safe::WriteBuf for LimitedVec<'_> {
+    fn as_slice(&self) -> &[u8] {
+        self.vec.as_slice()
+    }
+
+    fn capacity(&self) -> usize {
+        self.vec.capacity().min(self.limit)
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.vec.as_mut_ptr()
+    }
+
+    unsafe fn filled_until(&mut self, n: usize) {
+        self.vec.set_len(n);
+    }
+}
+
+enum DecompressError {
+    Init(std::io::Error),
+    Decode(std::io::Error),
+    TooLarge(usize),
+}
+
+fn decompress_into(src: &[u8], out: &mut Vec<u8>, max_payload: usize) -> Result<usize, FrameDropReason> {
+    use zstd::stream::raw::Operation;
+
+    out.clear();
+    let limit = max_payload.saturating_add(1);
+    const MAX_DECOMPRESS_INIT_CAP: usize = 64 * 1024;
+    let init_cap = match zstd::zstd_safe::get_frame_content_size(src) {
+        Ok(Some(size)) => usize::try_from(size)
+            .unwrap_or(MAX_DECOMPRESS_INIT_CAP)
+            .min(MAX_DECOMPRESS_INIT_CAP),
+        Ok(None) => MAX_DECOMPRESS_INIT_CAP,
+        Err(_) => 0,
+    }
+    .min(limit);
+    if out.capacity() < init_cap {
+        out.reserve_exact(init_cap);
+    }
+    let result = ZSTD_DECODER.with(|cell| -> Result<usize, DecompressError> {
+        let mut slot = cell.borrow_mut();
+        let decoder = match slot.as_mut() {
+            Some(d) => {
+                d.reinit().map_err(DecompressError::Init)?;
+                d
+            }
+            None => {
+                let d = zstd::stream::raw::Decoder::new().map_err(DecompressError::Init)?;
+                slot.insert(d)
+            }
+        };
+        let mut input = zstd::stream::raw::InBuffer::around(src);
+        let mut pos = 0usize;
+        loop {
+            let cap = out.capacity().min(limit);
+            let prev_in = input.pos();
+            let prev_out = pos;
+            let hint = {
+                let mut limited = LimitedVec { vec: out, limit };
+                let mut output = zstd::stream::raw::OutBuffer::around_pos(&mut limited, pos);
+                let res = decoder.run(&mut input, &mut output);
+                pos = output.pos();
+                res.map_err(DecompressError::Decode)?
+            };
+            if pos > max_payload {
+                return Err(DecompressError::TooLarge(pos));
+            }
+            if hint == 0 {
+                if input.pos() >= src.len() {
+                    return Ok(pos);
+                }
+                // Concatenated zstd frames: keep decoding until all input is consumed.
+                continue;
+            }
+            if pos == cap && (pos > 0 || input.pos() < src.len()) {
+                let target = cap.saturating_mul(2).max(4096).min(limit);
+                if target > cap {
+                    out.reserve_exact(target - out.capacity());
+                    continue;
+                }
+            }
+            if input.pos() == prev_in && pos == prev_out {
+                return Err(DecompressError::Decode(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated zstd frame",
+                )));
+            }
+        }
+    });
+    match result {
+        Ok(len) => Ok(len),
+        Err(DecompressError::Init(err)) => {
+            print_error!(format!("decompress init error, dsz {}, err {}", src.len(), err));
+            Err(FrameDropReason::DecodeError)
+        }
+        Err(DecompressError::TooLarge(len)) => {
+            print_error!(format!(
+                "decompress error: payload exceeds max_message_size ({} > {})",
+                len, max_payload
+            ));
+            out.clear();
+            if out.capacity() > max_payload {
+                out.shrink_to(max_payload);
+            }
+            Err(FrameDropReason::TooLarge)
+        }
+        Err(DecompressError::Decode(err)) => {
+            print_error!(format!("decompress error, dsz {}, err {}", src.len(), err));
+            out.clear();
+            if out.capacity() > max_payload {
+                out.shrink_to(max_payload);
+            }
+            Err(FrameDropReason::DecodeError)
+        }
+    }
+}
+
+fn compress(data: &[u8]) -> Option<Vec<u8>> {
+    let result = ZSTD_COMPRESSOR.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let compressor = match slot.as_mut() {
+            Some(c) => c,
+            None => match zstd::bulk::Compressor::new(settings::DATA_COMPRESS_LEVEL) {
+                Ok(c) => slot.insert(c),
+                Err(err) => return Err(err),
+            },
+        };
+        compressor.compress(data)
+    });
+    match result {
+        Ok(data) => Some(data),
+        Err(err) => {
             print_error!(format!("compress error, dsz {}, err {}", data.len(), err));
             None
         }
@@ -555,6 +660,7 @@ fn compress(data: &[u8])->Option<Vec<u8>>{
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     fn roundtrip(
         connection_key: i32,
@@ -762,7 +868,11 @@ mod tests {
         // The least frame a message has, its payload length pointing far past its end.
         let frame_len = HEADER_LEN + std::mem::size_of::<u32>();
         let (pos, _) = mempool.lock().unwrap().alloc(frame_len);
-        mempool.lock().unwrap().write_num(pos + data_pos(), 9999u32);
+        {
+            let mut mp = mempool.lock().unwrap();
+            mp.write_data(pos, &[0u8; HEADER_LEN]);
+            mp.write_num(pos + data_pos(), 9999u32);
+        }
         crate::log::set_log_cb(
             Some(on_log),
             crate::UData(std::ptr::from_ref(mempool.as_ref()) as *mut libc::c_void),
@@ -1062,5 +1172,106 @@ mod tests {
         let (mut out, mut scratch) = (Vec::new(), Vec::new());
         msg.take_data_result(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn decompress_into_reuses_decoder_and_handles_concat_truncated_empty() {
+        let payloads = [
+            vec![b'a'; 128],
+            vec![b'b'; 8192],
+            (0..4096usize).map(|i| (i % 97) as u8).collect::<Vec<_>>(),
+            vec![0u8; 64 * 1024],
+            vec![b'z'; 64],
+        ];
+        let mut out = Vec::new();
+        for p in &payloads {
+            let compressed = compress(p).expect("compress should succeed");
+            let n = decompress_into(&compressed, &mut out, 128 * 1024)
+                .expect("decompress should succeed");
+            assert_eq!(n, p.len());
+            assert_eq!(&out[..n], p.as_slice());
+        }
+
+        // Concatenated zstd frames decode completely in a single call.
+        let part1 = b"first-frame-".repeat(64);
+        let part2 = b"second-frame-".repeat(96);
+        let mut concat = compress(&part1).unwrap();
+        concat.extend_from_slice(&compress(&part2).unwrap());
+        let n = decompress_into(&concat, &mut out, 128 * 1024)
+            .expect("concatenated frames should decode");
+        let mut expected = part1.clone();
+        expected.extend_from_slice(&part2);
+        assert_eq!(&out[..n], expected.as_slice());
+
+        // Truncated frame is rejected and leaves no stale output; decoder recovers via reinit().
+        let full = compress(&part1).unwrap();
+        let trunc = &full[..full.len() / 2];
+        assert_eq!(
+            decompress_into(trunc, &mut out, 128 * 1024),
+            Err(FrameDropReason::DecodeError)
+        );
+        assert!(out.is_empty());
+        let n = decompress_into(&full, &mut out, 128 * 1024)
+            .expect("decoder should recover after truncated frame");
+        assert_eq!(&out[..n], part1.as_slice());
+
+        // TooLarge is rejected and leaves no stale output; decoder recovers via reinit().
+        assert_eq!(
+            decompress_into(&full, &mut out, part1.len() - 1),
+            Err(FrameDropReason::TooLarge)
+        );
+        assert!(out.is_empty());
+        let n = decompress_into(&full, &mut out, 128 * 1024)
+            .expect("decoder should recover after TooLarge");
+        assert_eq!(&out[..n], part1.as_slice());
+
+        // Empty compressed input is rejected; decoder recovers via reinit().
+        assert_eq!(
+            decompress_into(&[], &mut out, 128 * 1024),
+            Err(FrameDropReason::DecodeError)
+        );
+        assert!(out.is_empty());
+        let n = decompress_into(&full, &mut out, 128 * 1024)
+            .expect("decoder should recover after empty input");
+        assert_eq!(&out[..n], part1.as_slice());
+
+        // Concatenated empty frame followed by non-empty frame grows from 0 capacity.
+        let mut empty_then_hi = compress(&[]).unwrap();
+        empty_then_hi.extend_from_slice(&compress(b"hi").unwrap());
+        let mut fresh = Vec::new();
+        let n = decompress_into(&empty_then_hi, &mut fresh, 128 * 1024)
+            .expect("concat starting with empty frame should decode");
+        assert_eq!(&fresh[..n], b"hi");
+
+        // Garbage 1 MiB input must not preallocate 4x src.len() before magic/header check.
+        let garbage = vec![0xAAu8; 1024 * 1024];
+        let mut garbage_out = Vec::new();
+        assert_eq!(
+            decompress_into(&garbage, &mut garbage_out, 4 * 1024 * 1024),
+            Err(FrameDropReason::DecodeError)
+        );
+        assert_eq!(garbage_out.capacity(), 0);
+
+        // Incompressible valid 1 MiB frame must not bloat output capacity to 4x src.len().
+        let mut x = 0x1234_5678_9ABC_DEF0u64;
+        let raw_1m: Vec<u8> = (0..(1024 * 1024))
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        let compressed_1m = compress(&raw_1m).unwrap();
+        let mut out_1m = Vec::new();
+        let n = decompress_into(&compressed_1m, &mut out_1m, 4 * 1024 * 1024)
+            .expect("incompressible 1 MiB frame should decode");
+        assert_eq!(n, raw_1m.len());
+        assert_eq!(&out_1m[..n], raw_1m.as_slice());
+        assert!(
+            out_1m.capacity() <= raw_1m.len(),
+            "unexpected capacity bloat: {}",
+            out_1m.capacity()
+        );
     }
 }
