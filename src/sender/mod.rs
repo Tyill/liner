@@ -667,13 +667,14 @@ pub struct Sender{
 /// A route resolved for enqueue by [`Sender::prepare_route`]: the peer slot, the local key
 /// of the topic and whether the peer listed the topic in its hello-ack (a verified route).
 /// Good for [`Sender::send_prepared`] on the same `Sender` until it is changed.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct PreparedRoute{
     ix: usize,
     listener_topic_key: i32,
     pub listed: bool,
 }
 
+#[cfg(test)]
 impl PreparedRoute {
     pub(crate) fn new(ix: usize, listener_topic_key: i32, listed: bool) -> Self {
         Self { ix, listener_topic_key, listed }

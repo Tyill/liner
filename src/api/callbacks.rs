@@ -3,15 +3,17 @@ use super::*;
 pub(super) type UCback = Box<dyn FnMut(&str, &str, &[u8]) + Send>;
 pub(super) type StatusUCback = Box<dyn FnMut(i32, &str, &str, &str) + Send>;
 pub(super) struct LinerCallbacks {
-    pub(super) recv: Mutex<Option<UCback>>,
-    pub(super) status: Mutex<Option<StatusUCback>>,
+    pub(super) recv: std::cell::UnsafeCell<Option<UCback>>,
+    pub(super) status: std::cell::UnsafeCell<Option<StatusUCback>>,
 }
 
 pub(super) extern "C" fn cb_(to: *const i8, from: *const i8,  data: *const u8, dsize: usize, udata: *mut libc::c_void){
     ffi_catch("cb_", (), || unsafe {
         if let Some(cbs) = udata.cast::<LinerCallbacks>().as_ref(){
-            let mut guard = cbs.recv.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ucback) = guard.as_mut(){
+            // SAFETY: `recv` is written only in `Liner::run(&mut self)` while not running,
+            // and `Liner::stop` / `Drop` joins the receive thread before any overwrite or free.
+            // Only the single receive thread invokes `cb_`, and `ffi_catch` prevents unwind.
+            if let Some(ucback) = (*cbs.recv.get()).as_mut(){
                 let Ok(to) = CStr::from_ptr(to).to_str() else { return; };
                 let Ok(from) = CStr::from_ptr(from).to_str() else { return; };
                 (ucback)(to, from, std::slice::from_raw_parts(data, dsize));
@@ -29,8 +31,11 @@ pub(super) extern "C" fn status_cb_(
 ) {
     ffi_catch("status_cb_", (), || unsafe {
         if let Some(cbs) = udata.cast::<LinerCallbacks>().as_ref() {
-            let mut guard = cbs.status.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cb) = guard.as_mut() {
+            // SAFETY: `status` is written only once in `Liner::set_status_callback(&mut self)`
+            // before the first `run()` (no worker threads exist yet). `StatusEmitterShared`
+            // serializes invocations with `Acquire`/`Release` on `in_status_cb` and blocks
+            // same-thread re-entrancy.
+            if let Some(cb) = (*cbs.status.get()).as_mut() {
                 let topic = if topic.is_null() {
                     ""
                 } else {

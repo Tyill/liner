@@ -27,6 +27,7 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
         let mut turn_gen: u32 = 0;
         let mut any_close_requested = false;
         let mut write_interest_dirty = false;
+        let mut needs_shrink = false;
         let mut writable_work: Vec<usize> = Vec::new();
         // Messages for the pool after a write step: emptied by the step that has some, the
         // same vector for the whole run of the thread.
@@ -134,7 +135,10 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
                 stepped = true;
             }
             if timeout_update_last_mess_number(now, &mut ack_read_at) {
-                update_last_mess_number(&mut streams, &ctx, &mut scratch.free);
+                needs_shrink |= update_last_mess_number(&mut streams, &ctx, &mut scratch.free);
+            }
+            if stepped || did_connect_work {
+                needs_shrink = true;
             }
             if any_close_requested {
                 check_streams_close(&mut streams, &ctx);
@@ -150,8 +154,9 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
                 let (ping_close, ping_active) = ping_idle_streams(&mut streams, ping_turn_at);
                 any_close_requested |= ping_close;
                 write_interest_dirty |= ping_active;
-                if !stepped {
+                if !stepped && needs_shrink {
                     shrink_idle(&ctx, &mut scratch);
+                    needs_shrink = false;
                 }
             }
             if write_interest_dirty {
@@ -331,8 +336,9 @@ pub(super) fn update_last_mess_number(
     streams: &mut WriteStreamList,
     ctx: &WriteCtx,
     mess_for_free: &mut Vec<Message>,
-) {
+) -> bool {
     debug_assert!(mess_for_free.is_empty());
+    let mut drained = false;
     // No socket is read here: the poll reports the peer's close (`peer_readable`).
     for (ix, s) in streams.iter_mut().enumerate() {
         // Nothing of the slot waits for an ack: no store read and no queue lock. A message a
@@ -371,11 +377,11 @@ pub(super) fn update_last_mess_number(
             if let Some(slot) = mess_lock.get_mut(ix) {
                 // Numbers ascend in the slot: what the ack covers is its head. The slot
                 // keeps its allocation.
-                let covered = slot
-                    .iter()
-                    .position(|m| m.number_mess > last_mess_number)
-                    .unwrap_or(slot.len());
+                let covered = slot.partition_point(|m| m.number_mess <= last_mess_number);
                 mess_for_free.extend(slot.drain(..covered));
+                if covered > 0 {
+                    drained = true;
+                }
                 slot_count_set_queued(&s.unacked_count, slot.len());
             }
         }
@@ -407,6 +413,7 @@ pub(super) fn update_last_mess_number(
             }
         }
     }
+    drained
 }
 
 pub(super) fn connect_with_timeout(addr: &str, timeout: Duration) -> std::io::Result<std::net::TcpStream> {
@@ -862,10 +869,7 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
         let mut mess_lock = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = mess_lock.get_mut(ix) {
             // Numbers ascend in the slot: what the ack covers is its head.
-            let covered = slot
-                .iter()
-                .position(|m| m.number_mess > last_ack_mess_number)
-                .unwrap_or(slot.len());
+            let covered = slot.partition_point(|m| m.number_mess <= last_ack_mess_number);
             acked.extend(slot.drain(..covered));
             slot_count_set_queued(&addr.unacked_count, slot.len());
         }

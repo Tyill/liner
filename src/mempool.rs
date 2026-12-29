@@ -69,11 +69,14 @@ impl Mempool{
         let Some((length, pos, emptied)) = found else {
             return self.new_mem(req_size);
         };
+        let mut reused_bucket = None;
         if emptied {
             // The size of a split block has no free positions left: the block is now the
             // request and its tail. An exact fit leaves its bucket empty: one such
             // bucket is kept (see `has_empty_bucket`), the next one is dropped.
-            if length > req_size || self.has_empty_bucket {
+            if length > req_size {
+                reused_bucket = self.free_mem.remove(&length);
+            } else if self.has_empty_bucket {
                 self.free_mem.remove(&length);
             } else {
                 self.has_empty_bucket = true;
@@ -84,7 +87,23 @@ impl Mempool{
             // We split a free block of size `length` into:
             // - an allocated block of size `req_size`
             // - a free tail block of size `endlen`
-            self.free_mem_insert_pos(endlen, pos + req_size);
+            match reused_bucket {
+                Some(mut bucket) => match self.free_mem.entry(endlen) {
+                    btree_map::Entry::Vacant(e) => {
+                        bucket.push(pos + req_size);
+                        e.insert(bucket);
+                    }
+                    btree_map::Entry::Occupied(e) => {
+                        let positions = e.into_mut();
+                        if positions.is_empty() {
+                            // The bucket `alloc` kept empty: there is none left.
+                            self.has_empty_bucket = false;
+                        }
+                        positions.push(pos + req_size);
+                    }
+                },
+                None => self.free_mem_insert_pos(endlen, pos + req_size),
+            }
         }
         self.free_mem_len_decrease(req_size);
         (pos, req_size)
@@ -1135,5 +1154,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn alloc_split_emptied_bucket_reuses_vec_and_clears_empty_flag() {
+        let mut mp = Mempool::new();
+        let (p0, _) = mp.alloc(100);
+        assert_eq!(p0, 0);
+        let size0 = settings::MEMPOOL_CHUNK_SIZE_BYTE - 100;
+        let bucket_ptr = mp.free_mem.get(&size0).expect("tail bucket").as_ptr();
+
+        // Splitting the sole block at `size0` reuses its Vec for the `Vacant` tail bucket.
+        let (_p1, _) = mp.alloc(200);
+        let size1 = size0 - 200;
+        assert!(!mp.free_mem.contains_key(&size0));
+        let reused = mp.free_mem.get(&size1).expect("reused tail bucket");
+        assert_eq!(reused.as_ptr(), bucket_ptr);
+        assert_eq!(reused.len(), 1);
+
+        // `Occupied` empty bucket created by exact fit is cleared when a split lands on it.
+        let mut mp2 = Mempool::new();
+        let (x0, _) = mp2.alloc(300);
+        let (_sep0, _) = mp2.alloc(16);
+        let (x1, _) = mp2.alloc(350);
+        let (_sep1, _) = mp2.alloc(16);
+        mp2.free(x0, 300);
+        let (_x0_re, _) = mp2.alloc(300); // leaves empty bucket at 300
+        assert!(mp2.has_empty_bucket);
+        assert!(mp2.free_mem.get(&300).is_some_and(Vec::is_empty));
+        mp2.free(x1, 350);
+        let (_slice, _) = mp2.alloc(50); // splits 350 -> 50 + 300 into empty 300 bucket
+        assert!(!mp2.has_empty_bucket);
+        assert_eq!(mp2.free_mem.get(&300).unwrap().len(), 1);
     }
 }

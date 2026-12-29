@@ -276,10 +276,11 @@ pub(super) fn timeout_update_last_mess_number(ctime: u64, prev_time: &mut u64)->
 }
 
 pub(super) fn update_last_mess_number(peers: &PeerSlots,
+                           peer_cache: &mut (Arc<[Arc<PeerSlot>]>, u64),
                            db: &Arc<Mutex<dyn Store>>,
                            status_emitter: &StatusEmitter,
                            is_close: &AtomicBool){
-    let snapshot = peers.snapshot();
+    let snapshot = peers.snapshot_if_stale(peer_cache);
     // (slot, ack saved, ack to save, epoch)
     let mut updates: Vec<(Arc<PeerSlot>, u64, u64, u64)> = Vec::new();
     for slot in snapshot.iter() {

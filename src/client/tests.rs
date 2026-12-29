@@ -5291,44 +5291,53 @@ fn topic_route_takes_turns_over_its_addresses() {
 #[test]
 fn topic_route_cache_follows_gens_and_retain_addrs() {
     let mut route = TopicRoute::new(vec!["a".to_string(), "b".to_string(), "c".to_string()]);
-    let r0 = crate::sender::PreparedRoute::new(10, 7, true);
-    let r1 = crate::sender::PreparedRoute::new(20, 7, false);
-    let r2 = crate::sender::PreparedRoute::new(30, 7, true);
-
+    assert!(route.cached_routes.is_empty());
+    assert!(!route.routes_valid);
+    assert!(!route.all_listed);
     assert!(route.cached_route_at(0, 1, 2).is_none());
-    route.store_route_at(0, r0, 1, 2);
-    route.store_route_at(1, r1, 1, 2);
-    route.store_route_at(2, r2, 1, 2);
+
+    route.cached_routes = vec![
+        crate::sender::PreparedRoute::new(10, 7, true),
+        crate::sender::PreparedRoute::new(20, 7, false),
+        crate::sender::PreparedRoute::new(30, 7, true),
+    ];
+    route.finish_routes_fill(true, 1, 2);
+    assert!(route.has_valid_routes(1, 2));
+    assert!(!route.all_listed);
 
     // Same generations: cache hit for every slot.
     let hit1 = route.cached_route_at(1, 1, 2).expect("cache hit");
     assert_eq!((hit1.ix(), hit1.listener_topic_key(), hit1.listed), (20, 7, false));
 
-    // retain_addrs drops index 0: b->0, c->1, keeping cached slot metadata aligned.
+    // retain_addrs drops index 0 ("a"): b->0, c->1, keeping cached routes aligned.
     assert!(route.retain_addrs(|addr| addr != "a"));
     assert_eq!(route.addrs, ["b", "c"]);
+    assert!(!route.all_listed);
     let hit_b = route.cached_route_at(0, 1, 2).expect("b aligned");
     let hit_c = route.cached_route_at(1, 1, 2).expect("c aligned");
     assert_eq!((hit_b.ix(), hit_b.listed), (20, false));
     assert_eq!((hit_c.ix(), hit_c.listed), (30, true));
 
-    // listed_gen bump invalidates cached listed flags (and forces re-prepare), preserving topic_key.
+    // Dropping the unlisted entry recomputes `all_listed` to true.
+    assert!(route.retain_addrs(|addr| addr != "b"));
+    assert_eq!(route.addrs, ["c"]);
+    assert!(route.all_listed);
+    assert_eq!(route.cached_route_at(0, 1, 2).unwrap().ix(), 30);
+
+    // listed_gen or route_gen bump invalidates the cached routes.
+    assert!(!route.has_valid_routes(1, 3));
     assert!(route.cached_route_at(0, 1, 3).is_none());
-    assert_eq!(route.topic_key, Some(7));
-    assert_eq!(route.cached_ix, vec![Some(20), Some(30)]);
-    assert_eq!(route.cached_listed, vec![None, None]);
+    assert!(!route.has_valid_routes(2, 2));
+    assert!(route.cached_route_at(0, 2, 2).is_none());
 
-    // route_gen bump invalidates both cached_ix and cached_listed.
-    assert!(route.cached_route_at(1, 2, 3).is_none());
-    assert_eq!(route.cached_ix, vec![None, None]);
-    assert_eq!(route.cached_listed, vec![None, None]);
-
-    // Storing a different topic_key wipes previously cached entries.
-    route.store_route_at(0, crate::sender::PreparedRoute::new(20, 7, true), 2, 3);
-    route.store_route_at(1, crate::sender::PreparedRoute::new(30, 9, false), 2, 3);
-    assert_eq!(route.topic_key, Some(9));
-    assert!(route.cached_route_at(0, 2, 3).is_none());
-    assert_eq!(route.cached_route_at(1, 2, 3).unwrap().ix(), 30);
+    // Failed fill leaves `routes_valid` and `all_listed` false; retain_addrs still works.
+    route.addrs.push("d".to_string());
+    route.finish_routes_fill(false, 2, 3);
+    assert!(!route.routes_valid);
+    assert!(!route.all_listed);
+    assert!(route.retain_addrs(|addr| addr != "d"));
+    assert!(!route.routes_valid);
+    assert!(!route.all_listed);
 }
 
 #[cfg(feature = "sqlite")]

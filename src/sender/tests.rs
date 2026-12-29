@@ -2502,7 +2502,8 @@ fn update_last_mess_number_applies_the_ack_of_a_slot_to_its_own_slot_only() {
     let cap_before = free.capacity();
     let ptr_before = free.as_ptr();
     let ctx = test_ctx(db, messages, mempools, StatusEmitter::new());
-    update_last_mess_number(&mut streams, &ctx, &mut free);
+    assert!(update_last_mess_number(&mut streams, &ctx, &mut free));
+    assert!(!update_last_mess_number(&mut streams, &ctx, &mut free));
     assert!(free.is_empty());
     assert_eq!(free.capacity(), cap_before);
     assert_eq!(free.as_ptr(), ptr_before);

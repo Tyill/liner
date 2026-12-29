@@ -8,7 +8,7 @@ fn compress_for_send(
     source_topic: &str,
     data: &[u8],
     max_msg_size: usize,
-) -> Option<Vec<u8>> {
+) -> Option<message::CompressedBuf> {
     if topic.is_empty()
         || topic == source_topic
         || data.is_empty()
@@ -77,17 +77,17 @@ impl ClientRepr {
         let idx = route.take_turn();
         let sender = sender.as_mut().unwrap();
         let (route_gen, listed_gen) = sender.route_and_listed_gens();
-        let prepared = match route.cached_route_at(idx, route_gen, listed_gen) {
-            Some(r) if r.listed => Some(r),
-            _ => {
-                let addr = &route.addrs[idx];
-                let fresh = sender.prepare_route_synced(addr, topic);
-                if let Some(r) = fresh.filter(|r| r.listed) {
-                    route.store_route_at(idx, r, route_gen, listed_gen);
-                    Some(r)
-                } else {
-                    None
-                }
+        let prepared = if route.has_valid_routes(route_gen, listed_gen) {
+            route.cached_routes.get(idx).copied().filter(|r| r.listed)
+        } else {
+            let ok = sender.prepare_routes_synced(&route.addrs, topic, &mut route.cached_routes);
+            route.finish_routes_fill(ok, route_gen, listed_gen);
+            if ok {
+                route.cached_routes.get(idx).copied().filter(|r| r.listed)
+            } else {
+                sender
+                    .prepare_route_synced(&route.addrs[idx], topic)
+                    .filter(|r| r.listed)
             }
         };
         macro_rules! dispatch_prepared {
@@ -100,6 +100,7 @@ impl ClientRepr {
                     EnqueueResult::Busy => {
                         let busy_addr = self.status_emitter.is_enabled().then(|| $addr.to_owned());
                         let res = client_fail!(state, ErrorCode::Busy, "send queue full");
+                        drop(compressed);
                         drop(guard);
                         if let Some(busy_addr) = busy_addr {
                             self.status_emitter.emit_msg(
@@ -246,7 +247,7 @@ impl ClientRepr {
                 ),
             );
         }
-        let ClientState { address_topic, related_topics, sender, lost_routes, route_scratch, .. } = state;
+        let ClientState { address_topic, related_topics, sender, lost_routes, .. } = state;
         apply_failed_routes(address_topic, lost_routes, sender.as_mut());
         let route = match address_topic.get_mut(topic).filter(|route| !route.addrs.is_empty()) {
             Some(route) => route,
@@ -269,13 +270,11 @@ impl ClientRepr {
         if warm {
             let sender = sender.as_mut().unwrap();
             let (route_gen, listed_gen) = sender.route_and_listed_gens();
-            if !route.fill_cached_routes(route_gen, listed_gen, route_scratch) {
-                warm = sender.prepare_routes_synced(&route.addrs, topic, route_scratch)
-                    && route_scratch.iter().all(|r| r.listed);
-                if warm {
-                    route.store_routes(route_scratch, route_gen, listed_gen);
-                }
+            if !route.has_valid_routes(route_gen, listed_gen) {
+                let ok = sender.prepare_routes_synced(&route.addrs, topic, &mut route.cached_routes);
+                route.finish_routes_fill(ok, route_gen, listed_gen);
             }
+            warm = route.all_listed;
         }
         if warm {
             let mut outcome = SendOutcome::default();
@@ -283,7 +282,7 @@ impl ClientRepr {
             let sender = sender.as_mut().unwrap();
             sender.send_prepared_each_with_max(
                 route.addrs.as_slice(),
-                route_scratch,
+                &route.cached_routes,
                 data,
                 compressed.as_deref(),
                 at_least_once_delivery,
@@ -291,6 +290,7 @@ impl ClientRepr {
                 |addr, res| outcome.record(addr, res, track_busy),
             );
             let res = send_all_result(state, topic, &outcome);
+            drop(compressed);
             drop(guard);
             self.report_send_all(topic, &outcome);
             return res;
@@ -367,6 +367,7 @@ impl ClientRepr {
                 addr, topic, data, compressed.as_deref(), at_least_once_delivery), track_busy);
         }
         let res = send_all_result(state, topic, &outcome);
+        drop(compressed);
         drop(guard);
         self.report_send_all(topic, &outcome);
         res

@@ -1429,7 +1429,7 @@ fn ack_write_detects_store_reset() {
     }
     ctx.shared.peers.push(slot.clone());
     let is_close = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&ctx.shared.peers, &ctx.db, &ctx.status_emitter, &is_close);
+    update_last_mess_number(&ctx.shared.peers, &mut ctx.shared.peers.snapshot_with_gen(), &ctx.db, &ctx.status_emitter, &is_close);
     assert!(slot.state.lock().unwrap().store_reset);
     assert_eq!(ctx.db.lock().unwrap().get_last_mess_number_for_listener(42).unwrap(), 3);
 }
@@ -2514,7 +2514,7 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
     }
     let peers: PeerList = Arc::new(PeerSlots::from_slots(vec![slot]));
     let open = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&peers, &db, &ctx.status_emitter, &open);
+    update_last_mess_number(&peers, &mut peers.snapshot_with_gen(), &db, &ctx.status_emitter, &open);
     lines("update_last_mess_number");
 
     // The stored ack cannot be read at the start of a session.
@@ -2592,7 +2592,7 @@ fn update_last_mess_number_reports_a_store_error_without_the_store_lock() {
     );
 
     let open = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&peers, &db, &emitter, &open);
+    update_last_mess_number(&peers, &mut peers.snapshot_with_gen(), &db, &emitter, &open);
     assert!(
         STORE_FREE.load(Ordering::SeqCst),
         "status_cb ran while the thread reporting the store error held the store lock"
@@ -2650,11 +2650,11 @@ fn update_last_mess_number_skips_status_callback_when_closed() {
     );
 
     let closed = Arc::new(AtomicBool::new(true));
-    update_last_mess_number(&peers, &db, &emitter, &closed);
+    update_last_mess_number(&peers, &mut peers.snapshot_with_gen(), &db, &emitter, &closed);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 
     let open = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&peers, &db, &emitter, &open);
+    update_last_mess_number(&peers, &mut peers.snapshot_with_gen(), &db, &emitter, &open);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     let _ = std::fs::remove_file(&db_path);
@@ -3057,7 +3057,7 @@ fn poisoned_peers_and_slot_state_recover_session_and_ack() {
         st.last_mess_num = 5;
     }
     let is_close = Arc::new(AtomicBool::new(false));
-    update_last_mess_number(&ctx.shared.peers, &ctx.db, &ctx.status_emitter, &is_close);
+    update_last_mess_number(&ctx.shared.peers, &mut ctx.shared.peers.snapshot_with_gen(), &ctx.db, &ctx.status_emitter, &is_close);
     assert_eq!(
         slot.state.lock().unwrap_or_else(|e| e.into_inner()).last_mess_num_saved,
         5
@@ -3713,7 +3713,7 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
         state.status_total.load(Ordering::SeqCst),
         state.status_during_log.load(Ordering::SeqCst),
     );
-    update_last_mess_number(&peers, &db, &read_ctx.status_emitter, &open);
+    update_last_mess_number(&peers, &mut peers.snapshot_with_gen(), &db, &read_ctx.status_emitter, &open);
     check_step("update_last_mess_number", pl, pt, pd);
 
     // 2. start_session

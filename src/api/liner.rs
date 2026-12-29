@@ -79,8 +79,8 @@ impl Liner {
         Self {
             hclient,
             callbacks: Box::new(LinerCallbacks {
-                recv: Mutex::new(None),
-                status: Mutex::new(None),
+                recv: std::cell::UnsafeCell::new(None),
+                status: std::cell::UnsafeCell::new(None),
             }),
         }
     }
@@ -92,8 +92,8 @@ impl Liner {
     /// `run` (including after `stop`), or calling from inside a callback returns `false` with
     /// `LNR_ERR_INVALID_ARG` and leaves the current callback unchanged.
     pub fn set_status_callback(&mut self, cb: Option<Box<dyn FnMut(i32, &str, &str, &str) + Send>>) -> bool {
-        // FFI first: inside a callback it is refused there, and the callback trampoline
-        // holds the slot lock, so the slot must not be touched beforehand.
+        // FFI first: inside a callback or after the first `run` it is refused there, and
+        // `status_cb_` reads the `UnsafeCell` without a lock (serialized by `in_status_cb`).
         let installed = unsafe {
             if cb.is_some() {
                 let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
@@ -103,8 +103,11 @@ impl Liner {
             }
         };
         if installed {
-            let mut guard = self.callbacks.status.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = cb;
+            // SAFETY: `installed` is true only before the first `run()` (no worker threads
+            // exist yet), and `&mut self` prevents concurrent calls on `Liner`.
+            unsafe {
+                *self.callbacks.status.get() = cb;
+            }
         }
         installed
     }
@@ -223,18 +226,31 @@ impl Liner {
 
     /// Start the client and register the receive callback.
     ///
-    /// Calling `run` again while [`Liner::is_running`] is `true` is idempotent:
-    /// it returns `true` and keeps the existing receive callback unchanged.
+    /// Calling `run` again while the client is started or stopping does not replace the
+    /// receive callback (when `state.is_run` is `true`, it returns `true` and keeps the
+    /// existing callback unchanged).
     pub fn run(&mut self, ucback: UCback)->bool{
         unsafe{
             let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
-            if self.is_running() {
+            // Check under `state` lock rather than `is_running()`: if `sender_thread` or
+            // `stream_thread` dies, `is_running()` turns `false` while `receive_thread` is
+            // still alive and calling `cb_`.
+            let (live, active) = ffi_catch_client("lnr_run", self.hclient, (false, true), || {
+                let Some(client) = get_live_client(self.hclient) else {
+                    return (false, true);
+                };
+                (true, client.is_run_or_stopping())
+            });
+            if !live {
+                return false;
+            }
+            if active {
                 return lnr_run(self.hclient, Some(cb_), ud);
             }
-            {
-                let mut guard = self.callbacks.recv.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(ucback);
-            }
+            // SAFETY: `!active` means `state.is_run == false`, `state.stopping == false`, and
+            // `state.listener.is_none()`, so no receive thread is running, and `&mut self`
+            // prevents concurrent calls on `Liner`.
+            *self.callbacks.recv.get() = Some(ucback);
             lnr_run(self.hclient, Some(cb_), ud)
         }
     }
@@ -334,8 +350,8 @@ impl Drop for Liner {
             }
             lnr_stop(self.hclient);
             let fresh = Box::new(LinerCallbacks {
-                recv: Mutex::new(None),
-                status: Mutex::new(None),
+                recv: std::cell::UnsafeCell::new(None),
+                status: std::cell::UnsafeCell::new(None),
             });
             std::mem::forget(std::mem::replace(&mut self.callbacks, fresh));
         }

@@ -133,8 +133,8 @@ fn ffi_callbacks_contain_rust_closure_panics() {
     let liner = Liner {
         hclient: std::ptr::null_mut(),
         callbacks: Box::new(LinerCallbacks {
-            recv: Mutex::new(Some(Box::new(|_, _, _| panic!("cb panic")))),
-            status: Mutex::new(Some(Box::new(|_, _, _, _| panic!("status panic")))),
+            recv: std::cell::UnsafeCell::new(Some(Box::new(|_, _, _| panic!("cb panic")))),
+            status: std::cell::UnsafeCell::new(Some(Box::new(|_, _, _, _| panic!("status panic")))),
         }),
     };
     let to = CString::new("topic_to").unwrap();
@@ -266,6 +266,109 @@ fn liner_run_is_idempotent_and_preserves_first_callback() {
     }
     assert_eq!(first_hits.load(Ordering::SeqCst), 1);
     assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+
+    assert!(tx.stop());
+    assert!(rx.stop());
+    drop(tx);
+    drop(rx);
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn liner_run_keeps_active_recv_callback_when_sender_dead() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    struct DropTracker {
+        active: Arc<AtomicBool>,
+        dropped_while_active: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropTracker {
+        fn drop(&mut self) {
+            if self.active.load(Ordering::SeqCst) {
+                self.dropped_while_active.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let db_path = std::env::temp_dir().join(format!(
+        "liner_run_dead_snd_{}_{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let db_str = db_path.to_str().unwrap();
+
+    let active = Arc::new(AtomicBool::new(false));
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let exited_before_release = Arc::new(AtomicBool::new(false));
+    let dropped_while_active = Arc::new(AtomicBool::new(false));
+
+    let tracker = DropTracker {
+        active: Arc::clone(&active),
+        dropped_while_active: Arc::clone(&dropped_while_active),
+    };
+    let active_cb = Arc::clone(&active);
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    let exited_cb = Arc::clone(&exited_before_release);
+
+    let mut rx = Liner::new_sqlite("rx_dead_snd_c", "rx_dead_snd_t", "127.0.0.1:0", db_str);
+    let panic_guard = crate::sender::test_inject_wdelay_panic();
+    assert!(rx.run(Box::new(move |_to, _from, _data| {
+        let _keep = &tracker;
+        active_cb.store(true, Ordering::SeqCst);
+        entered_cb.store(true, Ordering::SeqCst);
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while !release_cb.load(Ordering::SeqCst) && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !release_cb.load(Ordering::SeqCst) {
+            exited_cb.store(true, Ordering::SeqCst);
+        }
+        active_cb.store(false, Ordering::SeqCst);
+    })));
+    assert!(rx.subscribe("dead_snd_topic"));
+
+    let dead_deadline = Instant::now() + Duration::from_secs(5);
+    while rx.is_running() && Instant::now() < dead_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(panic_guard);
+    assert!(!rx.is_running(), "sender_thread panic should flip is_running() to false");
+
+    let mut tx = Liner::new_sqlite("tx_dead_snd_c", "tx_dead_snd_t", "127.0.0.1:0", db_str);
+    assert!(tx.run(Box::new(|_to, _from, _data| {})));
+    assert!(tx.send_to("dead_snd_topic", b"hello", false));
+
+    let cb_deadline = Instant::now() + Duration::from_secs(5);
+    while !entered.load(Ordering::SeqCst) && Instant::now() < cb_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(entered.load(Ordering::SeqCst), "receive_thread must still deliver after sender death");
+
+    // Calling run() while is_running() == false but state.is_run == true must keep ucback1 alive.
+    let second_called = Arc::new(AtomicBool::new(false));
+    let second_cb = Arc::clone(&second_called);
+    let run_ret = rx.run(Box::new(move |_to, _from, _data| {
+        second_cb.store(true, Ordering::SeqCst);
+    }));
+    assert!(run_ret);
+    assert!(!dropped_while_active.load(Ordering::SeqCst), "active recv callback was dropped during execution");
+
+    release.store(true, Ordering::SeqCst);
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while active.load(Ordering::SeqCst) && Instant::now() < exit_deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!exited_before_release.load(Ordering::SeqCst));
+    assert!(!second_called.load(Ordering::SeqCst));
 
     assert!(tx.stop());
     assert!(rx.stop());

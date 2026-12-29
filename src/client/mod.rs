@@ -101,25 +101,27 @@ struct TopicRoute {
     /// The topic is in `ClientState.related_topics` already (a send through this entry put
     /// it there): that lookup is skipped. A new entry starts with `false`.
     related: bool,
-    topic_key: Option<i32>,
     route_gen: u64,
     listed_gen: u64,
-    cached_ix: Vec<Option<usize>>,
-    cached_listed: Vec<Option<bool>>,
+    /// `true` when `cached_routes` holds a prepared route for every entry in `addrs`
+    /// matching `(route_gen, listed_gen)`.
+    routes_valid: bool,
+    /// `true` when `routes_valid` is set, `cached_routes` is non-empty, and every route is `listed`.
+    all_listed: bool,
+    cached_routes: Vec<crate::sender::PreparedRoute>,
 }
 
 impl TopicRoute {
     fn new(addrs: Vec<String>) -> Self {
-        let len = addrs.len();
         Self {
             addrs,
             next: 0,
             related: false,
-            topic_key: None,
             route_gen: 0,
             listed_gen: 0,
-            cached_ix: vec![None; len],
-            cached_listed: vec![None; len],
+            routes_valid: false,
+            all_listed: false,
+            cached_routes: Vec::new(),
         }
     }
 
@@ -131,128 +133,66 @@ impl TopicRoute {
         index
     }
 
-    /// Compact `addrs`, `cached_ix`, and `cached_listed` in place, preserving order.
+    /// Compact `addrs` (and `cached_routes` when valid) in place, preserving order.
     /// Returns `true` when at least one address was removed.
     fn retain_addrs(&mut self, mut keep: impl FnMut(&str) -> bool) -> bool {
         let before = self.addrs.len();
+        let sync_cached = self.routes_valid && self.cached_routes.len() == before;
         let mut write = 0;
         for read in 0..before {
             if keep(&self.addrs[read]) {
                 if write != read {
                     self.addrs.swap(write, read);
-                    self.cached_ix.swap(write, read);
-                    self.cached_listed.swap(write, read);
+                    if sync_cached {
+                        self.cached_routes.swap(write, read);
+                    }
                 }
                 write += 1;
             }
         }
         if write != before {
             self.addrs.truncate(write);
-            self.cached_ix.truncate(write);
-            self.cached_listed.truncate(write);
+            if sync_cached {
+                self.cached_routes.truncate(write);
+                self.all_listed =
+                    !self.cached_routes.is_empty() && self.cached_routes.iter().all(|r| r.listed);
+            } else {
+                self.routes_valid = false;
+                self.all_listed = false;
+            }
             true
         } else {
             false
         }
     }
 
-    fn sync_cache_gens(&mut self, route_gen: u64, listed_gen: u64) {
-        if self.route_gen != route_gen {
-            self.cached_ix.fill(None);
-            self.cached_listed.fill(None);
-            self.route_gen = route_gen;
-            self.listed_gen = listed_gen;
-        } else if self.listed_gen != listed_gen {
-            self.cached_listed.fill(None);
-            self.listed_gen = listed_gen;
-        }
+    fn has_valid_routes(&self, route_gen: u64, listed_gen: u64) -> bool {
+        self.routes_valid
+            && self.route_gen == route_gen
+            && self.listed_gen == listed_gen
+            && self.cached_routes.len() == self.addrs.len()
     }
 
+    fn finish_routes_fill(&mut self, ok: bool, route_gen: u64, listed_gen: u64) {
+        self.route_gen = route_gen;
+        self.listed_gen = listed_gen;
+        self.routes_valid = ok && self.cached_routes.len() == self.addrs.len();
+        self.all_listed = self.routes_valid
+            && !self.cached_routes.is_empty()
+            && self.cached_routes.iter().all(|r| r.listed);
+    }
+
+    #[cfg(test)]
     fn cached_route_at(
-        &mut self,
+        &self,
         idx: usize,
         route_gen: u64,
         listed_gen: u64,
     ) -> Option<crate::sender::PreparedRoute> {
-        self.sync_cache_gens(route_gen, listed_gen);
-        let topic_key = self.topic_key?;
-        let ix = (*self.cached_ix.get(idx)?)?;
-        let listed = (*self.cached_listed.get(idx)?)?;
-        Some(crate::sender::PreparedRoute::new(ix, topic_key, listed))
-    }
-
-    fn store_route_at(
-        &mut self,
-        idx: usize,
-        route: crate::sender::PreparedRoute,
-        route_gen: u64,
-        listed_gen: u64,
-    ) {
-        self.sync_cache_gens(route_gen, listed_gen);
-        if self.topic_key != Some(route.listener_topic_key()) {
-            self.cached_ix.fill(None);
-            self.cached_listed.fill(None);
-            self.topic_key = Some(route.listener_topic_key());
-        }
-        if let (Some(ix_slot), Some(listed_slot)) =
-            (self.cached_ix.get_mut(idx), self.cached_listed.get_mut(idx))
-        {
-            *ix_slot = Some(route.ix());
-            *listed_slot = Some(route.listed);
-        }
-    }
-
-    fn fill_cached_routes(
-        &mut self,
-        route_gen: u64,
-        listed_gen: u64,
-        out: &mut Vec<crate::sender::PreparedRoute>,
-    ) -> bool {
-        self.sync_cache_gens(route_gen, listed_gen);
-        out.clear();
-        let Some(topic_key) = self.topic_key else {
-            return false;
-        };
-        let len = self.addrs.len();
-        if self.cached_ix.len() != len || self.cached_listed.len() != len {
-            return false;
-        }
-        out.reserve(len);
-        for (&ix, &listed) in self.cached_ix.iter().zip(self.cached_listed.iter()) {
-            match (ix, listed) {
-                (Some(ix), Some(true)) => {
-                    out.push(crate::sender::PreparedRoute::new(ix, topic_key, true));
-                }
-                _ => {
-                    out.clear();
-                    return false;
-                }
-            }
-        }
-        true
-    }
-
-    fn store_routes(
-        &mut self,
-        routes: &[crate::sender::PreparedRoute],
-        route_gen: u64,
-        listed_gen: u64,
-    ) {
-        if routes.len() != self.addrs.len() {
-            return;
-        }
-        self.sync_cache_gens(route_gen, listed_gen);
-        if let Some(first) = routes.first() {
-            self.topic_key = Some(first.listener_topic_key());
-        }
-        for ((ix_slot, listed_slot), route) in self
-            .cached_ix
-            .iter_mut()
-            .zip(self.cached_listed.iter_mut())
-            .zip(routes.iter())
-        {
-            *ix_slot = Some(route.ix());
-            *listed_slot = Some(route.listed);
+        if self.has_valid_routes(route_gen, listed_gen) {
+            self.cached_routes.get(idx).copied()
+        } else {
+            None
         }
     }
 }
@@ -276,8 +216,6 @@ struct ClientState {
     /// listeners of the topic stayed ([`apply_failed_routes`]). `send_all` still queues their
     /// copy: a failed connect does not unsubscribe the peer.
     lost_routes: HashMap<String, Vec<String>>,
-    /// Routes resolved by the previous `send_all` on its warm path; reused, never read across calls.
-    route_scratch: Vec<crate::sender::PreparedRoute>,
     /// Peers known by address only (isolated stores), greeted with a hello at `run()`.
     bootstrap_addrs: Vec<String>,
     /// Topics this client has sent to, subscribed to, or explicitly refreshed (status filter).
@@ -446,7 +384,6 @@ fn client_fields(
                 worker_threads: Vec::new(),
                 address_topic: HashMap::new(),
                 lost_routes: HashMap::new(),
-                route_scratch: Vec::new(),
                 bootstrap_addrs: Vec::new(),
                 related_topics: HashSet::new(),
                 subscriptions: HashMap::new(),
@@ -669,6 +606,14 @@ impl ClientRepr {
             l.load(std::sync::atomic::Ordering::Acquire)
                 && s.load(std::sync::atomic::Ordering::Acquire)
         })
+    }
+
+    /// `true` while `run` has not fully stopped: `state.is_run`, teardown (`state.stopping`),
+    /// or a live `Listener` (whose `receive_thread` can keep running after `is_running()` turns
+    /// `false` due to a dead `sender_thread` or `stream_thread`).
+    pub(crate) fn is_run_or_stopping(&self) -> bool {
+        let state = self.lock_state();
+        state.is_run || state.stopping || state.listener.is_some()
     }
 
     /// Set the status / background-error callback once before the first `run` (init-only).

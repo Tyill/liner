@@ -16,7 +16,7 @@ pub(crate) const AT_LEAST_ONCE_DELIVERY: u8 = 0x02;
 pub(crate) const HEADER_LEN: usize = 8 + 4 + 4 + 1;
 const PAYLOAD_LEN_SIZE: usize = std::mem::size_of::<u32>();
 /// Wire header followed by the u32 payload length inside a mempool allocation.
-const FRAME_PREFIX_LEN: usize = HEADER_LEN + PAYLOAD_LEN_SIZE;
+pub(crate) const FRAME_PREFIX_LEN: usize = HEADER_LEN + PAYLOAD_LEN_SIZE;
 const _: () = assert!(FRAME_PREFIX_LEN == 21);
 /// Offset of `connection_key` in the framed body.
 const CONNECTION_KEY_POS: usize = 8;
@@ -42,7 +42,7 @@ pub struct FrameHeader {
 
 impl FrameHeader {
     /// Parses the 21-byte frame prefix and verifies `payload_len` fits within `mem_alloc_length`.
-    fn from_prefix_bytes(buf: &[u8; FRAME_PREFIX_LEN], mem_alloc_length: usize) -> Result<Self, FeedRefused> {
+    pub(crate) fn from_prefix_bytes(buf: &[u8; FRAME_PREFIX_LEN], mem_alloc_length: usize) -> Result<Self, FeedRefused> {
         let number_mess = u64::from_be_bytes(buf[0..8].try_into().unwrap());
         let connection_key = i32::from_be_bytes(buf[8..12].try_into().unwrap());
         let listener_topic_key = i32::from_be_bytes(buf[12..16].try_into().unwrap());
@@ -150,7 +150,7 @@ impl Message{
 
     /// `data` compressed when that pays ([`settings::compress_threshold`]), `None` to send it
     /// raw. Costs no lock: callers on a hot path run it before they take one.
-    pub(crate) fn compress_if_worth(data: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn compress_if_worth(data: &[u8]) -> Option<CompressedBuf> {
         if data.len() <= settings::compress_threshold(){
             return None;
         }
@@ -546,7 +546,46 @@ fn data_pos()->usize{
 
 thread_local! {
     static ZSTD_COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const { RefCell::new(None) };
+    static ZSTD_COMPRESS_BUF: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
     static ZSTD_DECODER: RefCell<Option<zstd::stream::raw::Decoder<'static>>> = const { RefCell::new(None) };
+}
+
+/// Reusable thread-local buffer holding compressed payload bytes. Returned to
+/// `ZSTD_COMPRESS_BUF` on drop so `send_to`/`send_all` avoid reallocating per message
+/// and never hold a `RefCell` borrow across locks or user callbacks.
+pub(crate) struct CompressedBuf {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl std::ops::Deref for CompressedBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for CompressedBuf {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        buf.clear();
+        // Keep up to `max(limit, LISTENER_DECODE_BUFFER_KEEP)` without thrashing when
+        // steady-state payloads exceed the 1 MiB default `compress_threshold`; shrink only
+        // after a true burst more than 2x larger than the current keep target.
+        let keep = self.limit.max(settings::LISTENER_DECODE_BUFFER_KEEP);
+        if buf.capacity() > keep.saturating_mul(2) {
+            buf.shrink_to(keep);
+        }
+        ZSTD_COMPRESS_BUF.with(|cell| {
+            let prev = cell.take();
+            if buf.capacity() >= prev.capacity() {
+                cell.set(buf);
+            } else {
+                cell.set(prev);
+            }
+        });
+    }
 }
 
 struct LimitedVec<'a> {
@@ -675,22 +714,75 @@ fn decompress_into(src: &[u8], out: &mut Vec<u8>, max_payload: usize) -> Result<
     }
 }
 
-fn compress(data: &[u8]) -> Option<Vec<u8>> {
-    let result = ZSTD_COMPRESSOR.with(|cell| {
+enum CompressError {
+    Init(std::io::Error),
+    TooSmall,
+    Code(usize),
+}
+
+fn compress(data: &[u8]) -> Option<CompressedBuf> {
+    // Only a strictly smaller output is accepted, so cap `LimitedVec` at `data.len() - 1`.
+    let limit = data.len().checked_sub(1)?;
+    if limit == 0 {
+        return None;
+    }
+    let mut out = CompressedBuf {
+        buf: ZSTD_COMPRESS_BUF.with(|cell| cell.take()),
+        limit,
+    };
+    out.buf.clear();
+    if out.buf.capacity() < limit {
+        out.buf.reserve_exact(limit);
+    }
+    let result = ZSTD_COMPRESSOR.with(|cell| -> Result<usize, CompressError> {
         let mut slot = cell.borrow_mut();
         let compressor = match slot.as_mut() {
             Some(c) => c,
             None => match zstd::bulk::Compressor::new(settings::DATA_COMPRESS_LEVEL) {
                 Ok(c) => slot.insert(c),
-                Err(err) => return Err(err),
+                Err(err) => return Err(CompressError::Init(err)),
             },
         };
-        compressor.compress(data)
+        let mut limited = LimitedVec { vec: &mut out.buf, limit };
+        match compressor.context_mut().compress2(&mut limited, data) {
+            Ok(written) => Ok(written),
+            Err(code) => {
+                // zstd 0.13.3 does not reset the context on error, leaving the frame open.
+                if compressor
+                    .context_mut()
+                    .reset(zstd::zstd_safe::ResetDirective::SessionOnly)
+                    .is_err()
+                {
+                    *slot = None;
+                }
+                let is_too_small = unsafe {
+                    zstd::zstd_safe::zstd_sys::ZSTD_getErrorCode(code)
+                        == zstd::zstd_safe::zstd_sys::ZSTD_ErrorCode::ZSTD_error_dstSize_tooSmall
+                };
+                if is_too_small {
+                    Err(CompressError::TooSmall)
+                } else {
+                    Err(CompressError::Code(code))
+                }
+            }
+        }
     });
     match result {
-        Ok(data) => Some(data),
-        Err(err) => {
-            print_error!(format!("compress error, dsz {}, err {}", data.len(), err));
+        Ok(written) => {
+            debug_assert_eq!(out.buf.len(), written);
+            Some(out)
+        }
+        Err(CompressError::TooSmall) => None,
+        Err(CompressError::Init(err)) => {
+            print_error!(format!("compress init error, dsz {}, err {}", data.len(), err));
+            None
+        }
+        Err(CompressError::Code(code)) => {
+            print_error!(format!(
+                "compress error, dsz {}, err {}",
+                data.len(),
+                zstd::zstd_safe::get_error_name(code)
+            ));
             None
         }
     }
@@ -1235,7 +1327,7 @@ mod tests {
         let part1 = b"first-frame-".repeat(64);
         let part2 = b"second-frame-".repeat(96);
         let mut concat = compress(&part1).unwrap();
-        concat.extend_from_slice(&compress(&part2).unwrap());
+        concat.buf.extend_from_slice(&compress(&part2).unwrap());
         let n = decompress_into(&concat, &mut out, 128 * 1024)
             .expect("concatenated frames should decode");
         let mut expected = part1.clone();
@@ -1275,8 +1367,11 @@ mod tests {
         assert_eq!(&out[..n], part1.as_slice());
 
         // Concatenated empty frame followed by non-empty frame grows from 0 capacity.
-        let mut empty_then_hi = compress(&[]).unwrap();
-        empty_then_hi.extend_from_slice(&compress(b"hi").unwrap());
+        let mut empty_then_hi =
+            zstd::bulk::compress(&[], settings::DATA_COMPRESS_LEVEL).unwrap();
+        empty_then_hi.extend_from_slice(
+            &zstd::bulk::compress(b"hi", settings::DATA_COMPRESS_LEVEL).unwrap(),
+        );
         let mut fresh = Vec::new();
         let n = decompress_into(&empty_then_hi, &mut fresh, 128 * 1024)
             .expect("concat starting with empty frame should decode");
@@ -1301,7 +1396,8 @@ mod tests {
                 x as u8
             })
             .collect();
-        let compressed_1m = compress(&raw_1m).unwrap();
+        let compressed_1m =
+            zstd::bulk::compress(&raw_1m, settings::DATA_COMPRESS_LEVEL).unwrap();
         let mut out_1m = Vec::new();
         let n = decompress_into(&compressed_1m, &mut out_1m, 4 * 1024 * 1024)
             .expect("incompressible 1 MiB frame should decode");
@@ -1374,5 +1470,92 @@ mod tests {
             .unwrap();
         assert_eq!(n, payload.len());
         assert_eq!(out, payload);
+    }
+
+    #[test]
+    fn compress_if_worth_reuses_tls_buf_and_recovers_after_incompressible() {
+        struct ThresholdGuard(usize);
+        impl Drop for ThresholdGuard {
+            fn drop(&mut self) {
+                settings::set_compress_threshold(self.0);
+            }
+        }
+        let _lock = settings::test_limits_lock();
+        let _guard = ThresholdGuard(settings::compress_threshold());
+        assert!(settings::set_compress_threshold(64));
+
+        // Reset TLS buffer so this test observes deterministic capacities.
+        ZSTD_COMPRESS_BUF.with(|cell| cell.set(Vec::new()));
+
+        let compressible = vec![b'a'; 4096];
+        let first = Message::compress_if_worth(&compressible).expect("compressible");
+        let first_ptr = first.buf.as_ptr();
+        let first_cap = first.buf.capacity();
+        assert_eq!(first_cap, compressible.len() - 1);
+        drop(first);
+
+        let second = Message::compress_if_worth(&compressible).expect("compressible again");
+        assert_eq!(second.buf.as_ptr(), first_ptr);
+        assert_eq!(second.buf.capacity(), first_cap);
+        drop(second);
+
+        // Incompressible payload returns `None` and resets the zstd 0.13.3 context.
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        let incompressible: Vec<u8> = (0..4096)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x & 0xff) as u8
+            })
+            .collect();
+        assert!(Message::compress_if_worth(&incompressible).is_none());
+
+        // Subsequent compressible payload succeeds and roundtrips cleanly.
+        let after = Message::compress_if_worth(&compressible).expect("recovered after TooSmall");
+        let mut decoded = Vec::new();
+        let n = decompress_into(&after, &mut decoded, compressible.len()).expect("decompress");
+        assert_eq!(n, compressible.len());
+        assert_eq!(decoded, compressible);
+        drop(after);
+
+        // Re-entrancy: taking a second buffer while the first is live works and keeps the larger.
+        let outer = Message::compress_if_worth(&compressible).expect("outer");
+        let small = vec![b'b'; 2048];
+        let inner = Message::compress_if_worth(&small).expect("inner");
+        drop(inner);
+        drop(outer);
+        ZSTD_COMPRESS_BUF.with(|cell| {
+            let b = cell.take();
+            assert!(b.capacity() >= compressible.len() - 1);
+            cell.set(b);
+        });
+
+        // Steady-state payload slightly above `LISTENER_DECODE_BUFFER_KEEP` (default 1 MiB
+        // threshold) keeps its buffer across calls without grow/shrink thrashing.
+        let steady = vec![b'z'; settings::LISTENER_DECODE_BUFFER_KEEP + 4096];
+        let s1 = Message::compress_if_worth(&steady).expect("steady 1");
+        let s1_ptr = s1.buf.as_ptr();
+        let s1_cap = s1.buf.capacity();
+        assert_eq!(s1_cap, steady.len() - 1);
+        drop(s1);
+        let s2 = Message::compress_if_worth(&steady).expect("steady 2");
+        assert_eq!(s2.buf.as_ptr(), s1_ptr);
+        assert_eq!(s2.buf.capacity(), s1_cap);
+        drop(s2);
+
+        // Oversized burst (> 2x keep) shrinks back to `LISTENER_DECODE_BUFFER_KEEP` once a
+        // smaller message is compressed.
+        let burst = vec![b'z'; settings::LISTENER_DECODE_BUFFER_KEEP * 2 + 4096];
+        let big = Message::compress_if_worth(&burst).expect("burst");
+        assert!(big.buf.capacity() > settings::LISTENER_DECODE_BUFFER_KEEP * 2);
+        drop(big);
+        let small_after = Message::compress_if_worth(&compressible).expect("after burst");
+        drop(small_after);
+        ZSTD_COMPRESS_BUF.with(|cell| {
+            let b = cell.take();
+            assert_eq!(b.capacity(), settings::LISTENER_DECODE_BUFFER_KEEP);
+            cell.set(b);
+        });
     }
 }

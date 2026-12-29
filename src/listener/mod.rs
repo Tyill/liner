@@ -217,6 +217,7 @@ impl PeerSlots {
         self.gen.fetch_add(1, Ordering::Release);
     }
 
+    #[cfg(test)]
     fn snapshot(&self) -> Arc<[Arc<PeerSlot>]> {
         self.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -793,13 +794,13 @@ impl Listener {
                     }
                     let ctime = common::current_time_ms();
                     if !shared_recv.is_close.load(Ordering::Acquire) && timeout_update_last_mess_number(ctime, &mut prev_time[0]){                    
-                        update_last_mess_number(&shared_recv.peers, &db_, &status_emitter_recv, &shared_recv.is_close);
+                        update_last_mess_number(&shared_recv.peers, &mut peer_cache, &db_, &status_emitter_recv, &shared_recv.is_close);
                     }
                 }
                 // Persist acks for batches already delivered to `receive_cb`; unread frames
                 // stay unacked and are resent on reconnect for at-least-once deliveries.
                 // `is_close` is true here, so store errors won't invoke a possibly-freed status callback.
-                update_last_mess_number(&shared_recv.peers, &db_, &status_emitter_recv, &shared_recv.is_close);
+                update_last_mess_number(&shared_recv.peers, &mut peer_cache, &db_, &status_emitter_recv, &shared_recv.is_close);
             })) {
                 is_alive_recv.store(false, Ordering::Release);
                 let msg = format!(
