@@ -911,6 +911,7 @@ mod tests {
                 connection_key: -16777211,
                 listener_topic_key: 7,
                 flags: 0x02,
+                payload_len: payload.len() as u32,
             }
         );
         let mess = crate::message::Message::from_header(&mp, mem_pos, mem_len, header);

@@ -5,7 +5,7 @@
 use crate::{message::Message, mempool::Mempool, print_error};
 
 use super::store::{DbError, DbResult, Store};
-use postgres::{Client, Error, NoTls};
+use postgres::{Client, Error, NoTls, Statement};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -148,12 +148,52 @@ BEGIN
 END $$;
 ";
 
+const UPDATE_MESS_NUMBER_SQL: &str =
+    "UPDATE conn_mess_number SET v = $2 WHERE connection_key = $1 AND v >= $3";
+const INSERT_MESS_NUMBER_SQL: &str =
+    "INSERT INTO conn_mess_number (connection_key, v) VALUES ($1, $2) \
+     ON CONFLICT (connection_key) DO NOTHING";
+const SELECT_MESS_NUMBER_SQL: &str =
+    "SELECT v FROM conn_mess_number WHERE connection_key = $1";
+
+#[derive(Default)]
+struct AckStatements {
+    update: Option<Statement>,
+    insert: Option<Statement>,
+    select: Option<Statement>,
+}
+
+struct PgSession {
+    client: Client,
+    ack_stmts: AckStatements,
+}
+
+impl PgSession {
+    fn new(client: Client) -> Self {
+        Self {
+            client,
+            ack_stmts: AckStatements::default(),
+        }
+    }
+}
+
+fn cached_stmt<'a>(
+    client: &mut Client,
+    slot: &'a mut Option<Statement>,
+    sql: &str,
+) -> std::result::Result<&'a Statement, Error> {
+    if slot.is_none() {
+        *slot = Some(client.prepare(sql)?);
+    }
+    Ok(slot.as_ref().expect("statement prepared"))
+}
+
 pub struct Postgres {
     unique_name: String,
     source_topic: String,
     source_localhost: String,
     url: String,
-    client: Option<Client>,
+    session: Option<PgSession>,
     topic_addr_cache: HashMap<String, Vec<String>>,
     topic_key_cache: HashMap<String, i32>,
     unique_name_cache: HashMap<String, String>,
@@ -228,27 +268,27 @@ impl Postgres {
         Ok(client)
     }
 
-    fn with_client<T, F>(&mut self, mut f: F) -> DbResult<T>
+    fn with_session<T, F>(&mut self, mut f: F) -> DbResult<T>
     where
-        F: FnMut(&mut Client) -> std::result::Result<T, Error>,
+        F: FnMut(&mut Client, &mut AckStatements) -> std::result::Result<T, Error>,
     {
-        if self.client.as_ref().is_none_or(|c| c.is_closed()) {
-            self.client = Some(Self::connect_and_configure(&self.url)?);
+        if self.session.as_ref().is_none_or(|s| s.client.is_closed()) {
+            self.session = Some(PgSession::new(Self::connect_and_configure(&self.url)?));
         }
         let res = {
-            let client = self.client.as_mut().expect("postgres client initialized");
-            f(client)
+            let session = self.session.as_mut().expect("postgres session initialized");
+            f(&mut session.client, &mut session.ack_stmts)
         };
         match res {
             Ok(v) => Ok(v),
             Err(err) => {
-                let closed = self.client.as_ref().is_none_or(|c| c.is_closed());
+                let closed = self.session.as_ref().is_none_or(|s| s.client.is_closed());
                 if closed || is_connection_error(&err) {
-                    self.client = None;
-                    let mut new_client = Self::connect_and_configure(&self.url)?;
-                    let retry = f(&mut new_client);
-                    if !new_client.is_closed() {
-                        self.client = Some(new_client);
+                    self.session = None;
+                    let mut new_session = PgSession::new(Self::connect_and_configure(&self.url)?);
+                    let retry = f(&mut new_session.client, &mut new_session.ack_stmts);
+                    if !new_session.client.is_closed() {
+                        self.session = Some(new_session);
                     }
                     map_pg(retry)
                 } else {
@@ -258,6 +298,13 @@ impl Postgres {
         }
     }
 
+    fn with_client<T, F>(&mut self, mut f: F) -> DbResult<T>
+    where
+        F: FnMut(&mut Client) -> std::result::Result<T, Error>,
+    {
+        self.with_session(|client, _| f(client))
+    }
+
     pub fn new(unique_name: &str, url: &str) -> DbResult<Self> {
         let client = Self::connect_and_init(url)?;
         Ok(Postgres {
@@ -265,7 +312,7 @@ impl Postgres {
             source_topic: String::new(),
             source_localhost: String::new(),
             url: url.to_string(),
-            client: Some(client),
+            session: Some(PgSession::new(client)),
             topic_addr_cache: HashMap::new(),
             topic_key_cache: HashMap::new(),
             unique_name_cache: HashMap::new(),
@@ -309,12 +356,9 @@ impl Postgres {
     }
 
     fn init_last_mess_number_from_sender(&mut self, connection_key: i32) -> DbResult<()> {
-        self.with_client(|client| {
-            client.execute(
-                "INSERT INTO conn_mess_number (connection_key, v) VALUES ($1, 0)
-                 ON CONFLICT (connection_key) DO NOTHING",
-                &[&connection_key],
-            )?;
+        self.with_session(|client, stmts| {
+            let insert = cached_stmt(client, &mut stmts.insert, INSERT_MESS_NUMBER_SQL)?;
+            client.execute(insert, &[&connection_key, &0i64])?;
             Ok(())
         })
     }
@@ -809,16 +853,13 @@ impl Store for Postgres {
     fn set_last_mess_number_from_listener(&mut self, connection_key: i32, prev: u64, val: u64) -> DbResult<bool> {
         let v = i64::try_from(val).map_err(|_| DbError::new("mess_number too large for i64"))?;
         let p = i64::try_from(prev).map_err(|_| DbError::new("mess_number too large for i64"))?;
-        self.with_client(|client| {
-            let update = "UPDATE conn_mess_number SET v = $2 WHERE connection_key = $1 AND v >= $3";
+        self.with_session(|client, stmts| {
+            let update = cached_stmt(client, &mut stmts.update, UPDATE_MESS_NUMBER_SQL)?;
             let mut n = client.execute(update, &[&connection_key, &v, &p])?;
             // A missing row counts as 0 (bind-time read failed, nothing saved yet).
             if n == 0 && p == 0 {
-                n = client.execute(
-                    "INSERT INTO conn_mess_number (connection_key, v) VALUES ($1, $2)
-                     ON CONFLICT (connection_key) DO NOTHING",
-                    &[&connection_key, &v],
-                )?;
+                let insert = cached_stmt(client, &mut stmts.insert, INSERT_MESS_NUMBER_SQL)?;
+                n = client.execute(insert, &[&connection_key, &v])?;
                 if n == 0 {
                     // The sender created the row meanwhile.
                     n = client.execute(update, &[&connection_key, &v, &p])?;
@@ -833,11 +874,9 @@ impl Store for Postgres {
     }
 
     fn get_last_mess_number_for_sender(&mut self, connection_key: i32) -> DbResult<u64> {
-        match self.with_client(|client| {
-            if let Some(row) = client.query_opt(
-                "SELECT v FROM conn_mess_number WHERE connection_key = $1",
-                &[&connection_key],
-            )? {
+        match self.with_session(|client, stmts| {
+            let select = cached_stmt(client, &mut stmts.select, SELECT_MESS_NUMBER_SQL)?;
+            if let Some(row) = client.query_opt(select, &[&connection_key])? {
                 let v: i64 = row.try_get(0)?;
                 Ok(Some(v))
             } else {
@@ -1344,8 +1383,8 @@ mod tests {
             t1.elapsed()
         );
 
-        // 2) Proactive reconnect path (with_client when self.client is None / closed).
-        db.client = None;
+        // 2) Proactive reconnect path (with_client when self.session is None / closed).
+        db.session = None;
         let t2 = std::time::Instant::now();
         db.regist_topic("t_lock_proactive")
             .expect("proactive reconnect must use connect_and_configure and not run DDL");
@@ -1414,5 +1453,56 @@ mod tests {
             "load_last_message_for_sender should also return Err on corrupt payload"
         );
         assert_eq!(store.count_pending_messages(ck).unwrap(), 1);
+    }
+
+    #[test]
+    #[ignore]
+    fn postgres_ack_cas_and_get_work_across_repeated_calls_and_reconnect() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        let mut db = fresh_db("pg_ack_u", &url);
+
+        let (ck1, ck2, ck3, ck4, ck5) = (88i32, 89i32, 90i32, 91i32, 92i32);
+        // Missing row with prev > 0 must reject without inserting.
+        assert!(!db.set_last_mess_number_from_listener(ck4, 1, 5).unwrap());
+        // Missing row with prev == 0 inserts.
+        assert!(db.set_last_mess_number_from_listener(ck1, 0, 5).unwrap());
+        assert_eq!(db.get_last_mess_number_for_sender(ck1).unwrap(), 5);
+        // Repeated calls reuse cached statements.
+        assert!(db.set_last_mess_number_from_listener(ck1, 5, 9).unwrap());
+        assert!(!db.set_last_mess_number_from_listener(ck1, 10, 11).unwrap());
+        assert_eq!(db.get_last_mess_number_for_sender(ck1).unwrap(), 9);
+        // Missing row via get initializes to 0.
+        assert_eq!(db.get_last_mess_number_for_sender(ck2).unwrap(), 0);
+        assert!(db.set_last_mess_number_from_listener(ck2, 0, 4).unwrap());
+        assert_eq!(db.get_last_mess_number_for_sender(ck2).unwrap(), 4);
+
+        // Simulate reconnect: statements must be dropped and re-prepared on the new session.
+        db.session = None;
+        assert!(db.set_last_mess_number_from_listener(ck1, 9, 12).unwrap());
+        assert!(db.set_last_mess_number_from_listener(ck3, 0, 3).unwrap());
+        assert_eq!(db.get_last_mess_number_for_sender(ck1).unwrap(), 12);
+        assert_eq!(db.get_last_mess_number_for_sender(ck3).unwrap(), 3);
+        assert_eq!(db.get_last_mess_number_for_sender(ck4).unwrap(), 0);
+
+        // Reactive reconnect with warm ack_stmts: drop backend externally without clearing session.
+        let old_pid: i32 = db
+            .with_client(|c| c.query_one("SELECT pg_backend_pid()", &[])?.try_get(0))
+            .expect("query backend pid before terminate");
+        let mut killer = Client::connect(&url, NoTls).expect("connect killer");
+        let terminated: bool = killer
+            .query_one("SELECT pg_terminate_backend($1)", &[&old_pid])
+            .expect("terminate backend")
+            .try_get(0)
+            .expect("terminated flag");
+        assert!(terminated);
+        assert!(db.set_last_mess_number_from_listener(ck1, 12, 15).unwrap());
+        assert!(db.set_last_mess_number_from_listener(ck5, 0, 1).unwrap());
+        assert_eq!(db.get_last_mess_number_for_sender(ck1).unwrap(), 15);
+        assert_eq!(db.get_last_mess_number_for_sender(ck5).unwrap(), 1);
+        let new_pid: i32 = db
+            .with_client(|c| c.query_one("SELECT pg_backend_pid()", &[])?.try_get(0))
+            .expect("query backend pid after reconnect");
+        assert_ne!(old_pid, new_pid);
     }
 }

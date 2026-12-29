@@ -14,6 +14,10 @@ pub(crate) const AT_LEAST_ONCE_DELIVERY: u8 = 0x02;
 
 /// Wire header: u64 number + i32 connection_key + i32 topic_key + u8 flags.
 pub(crate) const HEADER_LEN: usize = 8 + 4 + 4 + 1;
+const PAYLOAD_LEN_SIZE: usize = std::mem::size_of::<u32>();
+/// Wire header followed by the u32 payload length inside a mempool allocation.
+const FRAME_PREFIX_LEN: usize = HEADER_LEN + PAYLOAD_LEN_SIZE;
+const _: () = assert!(FRAME_PREFIX_LEN == 21);
 /// Offset of `connection_key` in the framed body.
 const CONNECTION_KEY_POS: usize = 8;
 
@@ -33,6 +37,7 @@ pub struct FrameHeader {
     pub connection_key: i32,
     pub listener_topic_key: i32,
     pub flags: u8,
+    pub payload_len: u32,
 }
 
 impl FrameHeader {
@@ -41,24 +46,15 @@ impl FrameHeader {
     /// payload overruns the frame: the frame is freed by the read, its line goes to the caller,
     /// which logs it once it holds no pool lock.
     pub(crate) fn read(mp: &mut Mempool, mem_alloc_pos: usize, mem_alloc_length: usize) -> Result<Self, FeedRefused> {
-        let number_mess_pos = mem_alloc_pos;
-        let number_mess_len = std::mem::size_of::<u64>();
-        let number_mess = mp.read_u64(number_mess_pos);
-
-        let connection_key_pos = number_mess_pos + number_mess_len;
-        let connection_key_len = std::mem::size_of::<u32>();
-        let connection_key = mp.read_u32(connection_key_pos) as i32;
-
-        let listener_topic_key_pos = connection_key_pos + connection_key_len;
-        let listener_topic_key = mp.read_u32(listener_topic_key_pos) as i32;
-
-        let flags_pos = listener_topic_key_pos + std::mem::size_of::<i32>();
-        let flags = mp.read_u8(flags_pos);
-
-        let data_pos = data_pos();
-        let payload_len = mp.read_u32(mem_alloc_pos + data_pos) as usize;
+        let mut buf = [0u8; FRAME_PREFIX_LEN];
+        mp.read_data(mem_alloc_pos, &mut buf);
+        let number_mess = u64::from_be_bytes(buf[0..8].try_into().unwrap());
+        let connection_key = i32::from_be_bytes(buf[8..12].try_into().unwrap());
+        let listener_topic_key = i32::from_be_bytes(buf[12..16].try_into().unwrap());
+        let flags = buf[16];
+        let payload_len = u32::from_be_bytes(buf[17..21].try_into().unwrap());
         // Saturating: a length near `u32::MAX` overflows on a 32-bit target, and is an overrun.
-        let need = data_pos.saturating_add(std::mem::size_of::<u32>()).saturating_add(payload_len);
+        let need = FRAME_PREFIX_LEN.saturating_add(payload_len as usize);
         if need > mem_alloc_length {
             // Freed under the pool lock the header was read with.
             mp.free(mem_alloc_pos, mem_alloc_length);
@@ -69,6 +65,7 @@ impl FrameHeader {
             connection_key,
             listener_topic_key,
             flags,
+            payload_len,
         })
     }
 }
@@ -99,12 +96,23 @@ pub fn payload_exceeds_max_message_size(payload_len: usize) -> bool {
     body == 0 || body > settings::max_message_size()
 }
 
+/// Location and header metadata needed to decode a frame from a `Mempool`.
+#[derive(Clone, Copy)]
+pub(crate) struct FramePlace {
+    pub(crate) mem_alloc_pos: usize,
+    pub(crate) mem_alloc_length: usize,
+    pub(crate) flags: u8,
+    pub(crate) payload_len: u32,
+}
+
 pub struct Message{
     pub number_mess: u64,
     /// `connection_key` of the frame, read with its header when the message was built.
     connection_key: i32,
     pub listener_topic_key: i32,
     flags: u8,
+    /// Encoded payload length validated by [`FrameHeader::read`] or written by [`Self::new_prepared`].
+    payload_len: u32,
     mem_alloc_pos: usize,
     mem_alloc_length: usize,
     mempool: Arc<Mutex<Mempool>>,
@@ -143,49 +151,35 @@ impl Message{
         if at_least_once_delivery{
             flags |= AT_LEAST_ONCE_DELIVERY;
         }
-        let number_mess_len = std::mem::size_of::<u64>();
-        let connection_key_len = std::mem::size_of::<i32>();
-        let listener_topic_key_len = std::mem::size_of::<i32>();
-        let flags_len = std::mem::size_of::<u8>();
-        let mut data_len = data.len() + std::mem::size_of::<u32>();
-        if let Some(cdata) = cdata{
-            data_len = cdata.len() + std::mem::size_of::<u32>();
-            flags |= COMPRESS;
-        }
-        let mess_size = number_mess_len +   
-                               connection_key_len + 
-                               listener_topic_key_len +              
-                               flags_len +
-                               data_len;
+        let payload = match cdata {
+            Some(cdata) => {
+                flags |= COMPRESS;
+                cdata
+            }
+            None => data,
+        };
+        let mess_size = FRAME_PREFIX_LEN + payload.len();
         let Ok(mut mp) = mempool.lock() else {
             print_error!("Message::new: mempool lock poisoned");
             return None;
         };
         let (mem_alloc_pos, mem_alloc_length) = mp.alloc(mess_size);
-        let number_mess_pos = mem_alloc_pos; 
-        let connection_key_pos = number_mess_pos + number_mess_len;
-        let listener_topic_key_pos = connection_key_pos + connection_key_len;        
-        let flags_pos = listener_topic_key_pos + listener_topic_key_len;
-        let data_pos = flags_pos + flags_len;
-                    
-        mp.write_num(number_mess_pos, number_mess);
-        mp.write_num(connection_key_pos, connection_key);
-        mp.write_num(listener_topic_key_pos, listener_topic_key);
-        mp.write_num(flags_pos, flags);
-        match cdata{
-            Some(cdata)=>{
-                mp.write_array(data_pos, cdata);
-            },
-            None=>{
-                mp.write_array(data_pos, data);
-            }
-        }
+        let payload_len = payload.len() as u32;
+        let mut header = [0u8; FRAME_PREFIX_LEN];
+        header[0..8].copy_from_slice(&number_mess.to_be_bytes());
+        header[8..12].copy_from_slice(&connection_key.to_be_bytes());
+        header[12..16].copy_from_slice(&listener_topic_key.to_be_bytes());
+        header[16] = flags;
+        header[17..21].copy_from_slice(&payload_len.to_be_bytes());
+        mp.write_data(mem_alloc_pos, &header);
+        mp.write_data(mem_alloc_pos + FRAME_PREFIX_LEN, payload);
         drop(mp);
         Some(Message{
             number_mess,
             connection_key,
             listener_topic_key,
             flags,
+            payload_len,
             mem_alloc_pos,
             mem_alloc_length,
             mempool,
@@ -281,6 +275,7 @@ impl Message{
             connection_key: header.connection_key,
             listener_topic_key: header.listener_topic_key,
             flags: header.flags,
+            payload_len: header.payload_len,
             mem_alloc_pos,
             mem_alloc_length,
             mempool: mempool.clone(),
@@ -401,39 +396,49 @@ impl Message{
     /// `free`: the allocation goes back to the pool under the lock taken here, on every path
     /// that got as far as that lock. A path that did not leaves it to the message's own drop.
     fn decode_result(&self, free: bool, mempool: &Arc<Mutex<Mempool>>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
+        let place = FramePlace {
+            mem_alloc_pos: self.mem_alloc_pos,
+            mem_alloc_length: self.mem_alloc_length,
+            flags: self.flags,
+            payload_len: self.payload_len,
+        };
         if free {
-            Self::decode_in_pool(mempool, self.mem_alloc_pos, self.mem_alloc_length, self.flags, Some(&mut |mp| self.free_locked(mp)), out, scratch)
+            Self::decode_in_pool(mempool, place, Some(&mut |mp| self.free_locked(mp)), out, scratch)
         } else {
-            Self::decode_in_pool(mempool, self.mem_alloc_pos, self.mem_alloc_length, self.flags, None, out, scratch)
+            Self::decode_in_pool(mempool, place, None, out, scratch)
         }
     }
 
-    /// The payload of the frame at `mem_alloc_pos`, `mem_alloc_length` long in the pool behind
-    /// `mempool`, which is taken here: [`Message::decode_result`] with the fields of a message
-    /// or of a frame queued without one (`listener::QueuedMessage`). `out` gets the payload,
-    /// compressed or not. `free` gives the frame back to the pool under that lock, on every
-    /// path from here on; the lock is let go before a refusal is reported or a compressed
-    /// payload is unpacked: the log callback may go back into a sender that takes the same pool.
+    /// The payload of the frame at `place.mem_alloc_pos`, `place.mem_alloc_length` long in the pool
+    /// behind `mempool`, which is taken here: [`Message::decode_result`] with the fields of a
+    /// message or of a frame queued without one (`listener::QueuedMessage`). `payload_len` was read
+    /// once by [`FrameHeader::read`] (or written by [`Self::new_prepared`]) and is not re-read from
+    /// the pool. `out` gets the payload, compressed or not. `free` gives the frame back to the
+    /// pool under that lock, on every path from here on; the lock is let go before a refusal is
+    /// reported or a compressed payload is unpacked: the log callback may go back into a sender
+    /// that takes the same pool.
     pub(crate) fn decode_in_pool(
         mempool: &Mutex<Mempool>,
-        mem_alloc_pos: usize,
-        mem_alloc_length: usize,
-        flags: u8,
+        place: FramePlace,
         mut free: Option<&mut dyn FnMut(&mut Mempool)>,
         out: &mut Vec<u8>,
         scratch: &mut Vec<u8>,
     ) -> Result<usize, FrameDropReason> {
-        let data_pos = data_pos();
-        let size_u32 = std::mem::size_of::<u32>();
-        let shorter_than_header = mem_alloc_length < data_pos + size_u32;
+        let FramePlace {
+            mem_alloc_pos,
+            mem_alloc_length,
+            flags,
+            payload_len,
+        } = place;
+        let shorter_than_header = mem_alloc_length < FRAME_PREFIX_LEN;
+        let data_len = payload_len as usize;
+        // Saturating: a length near `u32::MAX` overflows on a 32-bit target, and is an overrun.
+        let payload_end = FRAME_PREFIX_LEN.saturating_add(data_len);
         let compressed = flags & COMPRESS > 0;
         let Ok(mut guard) = mempool.lock() else {
             return Err(FrameDropReason::DecodeError);
         };
         let mp = &mut *guard;
-        let data_len = if shorter_than_header { 0 } else { mp.read_u32(mem_alloc_pos + data_pos) as usize };
-        // Saturating: a length near `u32::MAX` overflows on a 32-bit target, and is an overrun.
-        let payload_end = data_pos.saturating_add(size_u32).saturating_add(data_len);
         if shorter_than_header || payload_end > mem_alloc_length {
             if let Some(free) = free.as_mut() {
                 free(mp);
@@ -446,7 +451,7 @@ impl Message{
             }
             return Err(FrameDropReason::InvalidFrame);
         }
-        let payload_off = mem_alloc_pos + data_pos + size_u32;
+        let payload_off = mem_alloc_pos + FRAME_PREFIX_LEN;
         if compressed {
             scratch.clear();
             mp.read_data_into(payload_off, data_len, scratch);
@@ -513,8 +518,8 @@ impl Message{
     /// The flags and the place of the frame's bytes: for a frame queued without the message
     /// (`listener::QueuedMessage`, tests).
     #[cfg(test)]
-    pub(crate) fn frame_place(&self) -> (u8, usize, usize) {
-        (self.flags, self.mem_alloc_pos, self.mem_alloc_length)
+    pub(crate) fn frame_place(&self) -> (u8, usize, usize, u32) {
+        (self.flags, self.mem_alloc_pos, self.mem_alloc_length, self.payload_len)
     }
     /// The key read from the header when the message was built. `mempool` is not locked for it.
     pub fn connection_key(&self, _mempool: &Arc<Mutex<Mempool>>)->i32{
@@ -522,6 +527,7 @@ impl Message{
     }
 }
 
+#[cfg(test)]
 fn data_pos()->usize{ 
     let number_mess_pos = 0; 
     let number_mess_len = std::mem::size_of::<u64>();        
@@ -902,9 +908,8 @@ mod tests {
         let packed = Message::new(mempool.clone(), 3, 7, 2, &[0x5Au8; 2048], false).unwrap();
         assert!(!raw.is_compressed());
         assert!(packed.is_compressed());
-        let damaged = Message::new(mempool.clone(), 3, 7, 3, b"damaged", false).unwrap();
-        let len_pos = damaged.mem_alloc_pos + data_pos();
-        mempool.lock().unwrap().write_num(len_pos, u32::MAX);
+        let mut damaged = Message::new(mempool.clone(), 3, 7, 3, b"damaged", false).unwrap();
+        damaged.payload_len = u32::MAX;
 
         let before = mempool.lock().unwrap().debug_free_count();
         // `take_data_result` frees under the lock it read with: none of the three is left to the
@@ -970,8 +975,8 @@ mod tests {
 
         // Three damaged messages: a payload length past its frame, a compressed one whose
         // bytes are not a zstd stream, and a frame shorter than its own header and length.
-        let overrun = Message::new(mempool.clone(), 3, 7, 1, b"overrun", false).unwrap();
-        mempool.lock().unwrap().write_num(overrun.mem_alloc_pos + data_pos(), u32::MAX);
+        let mut overrun = Message::new(mempool.clone(), 3, 7, 1, b"overrun", false).unwrap();
+        overrun.payload_len = u32::MAX;
         let not_zstd = Message::new(mempool.clone(), 3, 7, 2, &[0x5Au8; 2048], false).unwrap();
         assert!(not_zstd.is_compressed());
         mempool.lock().unwrap().write_data(not_zstd.mem_alloc_pos + data_pos() + std::mem::size_of::<u32>(), &[0u8; 16]);
@@ -984,5 +989,60 @@ mod tests {
         }
         assert_eq!(LINES.load(Ordering::SeqCst), 3, "each refusal is reported once");
         assert!(!UNDER_LOCK.load(Ordering::SeqCst), "a line was logged while the pool was taken");
+    }
+
+    #[test]
+    fn frame_prefix_spanning_chunk_boundary_roundtrips() {
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let chunk = settings::MEMPOOL_CHUNK_SIZE_BYTE;
+        let (a_pos, a_len, tail_pos, tail_len) = {
+            let mut mp = mempool.lock().unwrap();
+            let (a_pos, a_len) = mp.alloc(chunk - 10);
+            let (b_pos, b_len) = mp.alloc(chunk - 1);
+            let (c_pos, c_len) = mp.alloc(chunk - 1);
+            mp.free(b_pos, b_len);
+            mp.free(c_pos, c_len);
+            // free_len = 2*chunk + 10 > 0.2 * 3*chunk + (chunk + 9), so defrag glues [chunk-10, 3*chunk).
+            let (tmp_pos, tmp_len) = mp.alloc(chunk + 9);
+            let (tail_pos, tail_len) = mp.alloc(chunk + 1);
+            mp.free(tmp_pos, tmp_len);
+            (a_pos, a_len, tail_pos, tail_len)
+        };
+        let payload = b"cross-chunk-payload";
+        let msg = Message::new(mempool.clone(), -42, 7, 123456789, payload, true).unwrap();
+        assert!(
+            msg.mem_alloc_pos < chunk && msg.mem_alloc_pos + FRAME_PREFIX_LEN > chunk,
+            "prefix [{}, {}) should span chunk boundary {}",
+            msg.mem_alloc_pos,
+            msg.mem_alloc_pos + FRAME_PREFIX_LEN,
+            chunk
+        );
+        let hdr = FrameHeader::read(&mut mempool.lock().unwrap(), msg.mem_alloc_pos, msg.mem_alloc_length).unwrap();
+        assert_eq!(hdr.number_mess, 123456789);
+        assert_eq!(hdr.connection_key, -42);
+        assert_eq!(hdr.listener_topic_key, 7);
+        assert_eq!(hdr.flags, AT_LEAST_ONCE_DELIVERY);
+        assert_eq!(hdr.payload_len, payload.len() as u32);
+        let (mut out, mut scratch) = (Vec::new(), Vec::new());
+        let n = msg.take_data_result(&mempool, &mut out, &mut scratch).unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(out, payload);
+        let mut mp = mempool.lock().unwrap();
+        mp.free(a_pos, a_len);
+        mp.free(tail_pos, tail_len);
+    }
+
+    #[test]
+    fn take_data_result_uses_stored_payload_len_not_mempool_bytes() {
+        let mempool = Arc::new(Mutex::new(Mempool::new()));
+        let payload = b"payload-length-cached";
+        let msg = Message::new(mempool.clone(), 5, 9, 42, payload, false).unwrap();
+        mempool
+            .lock()
+            .unwrap()
+            .write_data(msg.mem_alloc_pos + HEADER_LEN, &u32::MAX.to_be_bytes());
+        let (mut out, mut scratch) = (Vec::new(), Vec::new());
+        msg.take_data_result(&mempool, &mut out, &mut scratch).unwrap();
+        assert_eq!(out, payload);
     }
 }

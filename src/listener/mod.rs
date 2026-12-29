@@ -64,6 +64,7 @@ struct QueuedMessage {
     number_mess: u64,
     listener_topic_key: i32,
     flags: u8,
+    payload_len: u32,
     mem_pos: usize,
     mem_len: usize,
 }
@@ -85,22 +86,34 @@ impl QueuedMessage {
     /// a refusal is reported.
     fn take_data_result(self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
         let (pos, len) = (self.mem_pos, self.mem_len);
-        crate::message::Message::decode_in_pool(mempool, pos, len, self.flags, Some(&mut |mp| mp.free(pos, len)), out, scratch)
+        let place = crate::message::FramePlace {
+            mem_alloc_pos: pos,
+            mem_alloc_length: len,
+            flags: self.flags,
+            payload_len: self.payload_len,
+        };
+        crate::message::Message::decode_in_pool(mempool, place, Some(&mut |mp| mp.free(pos, len)), out, scratch)
     }
 
     /// The payload of the frame, which stays queued: [`Message::get_data_result`] for it (tests).
     #[cfg(test)]
     fn get_data(&self, mempool: &Mutex<Mempool>, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<usize, FrameDropReason> {
-        crate::message::Message::decode_in_pool(mempool, self.mem_pos, self.mem_len, self.flags, None, out, scratch)
+        let place = crate::message::FramePlace {
+            mem_alloc_pos: self.mem_pos,
+            mem_alloc_length: self.mem_len,
+            flags: self.flags,
+            payload_len: self.payload_len,
+        };
+        crate::message::Message::decode_in_pool(mempool, place, None, out, scratch)
     }
 
     /// A frame as a sender makes one: what the tests of the receive path queue.
     #[cfg(test)]
     fn new(mempool: &Arc<Mutex<Mempool>>, listener_topic_key: i32, number_mess: u64, data: &[u8], at_least_once: bool) -> Option<Self> {
         let message = Message::new(mempool.clone(), 0, listener_topic_key, number_mess, data, at_least_once)?;
-        let (flags, mem_pos, mem_len) = message.frame_place();
+        let (flags, mem_pos, mem_len, payload_len) = message.frame_place();
         std::mem::forget(message);
-        Some(Self { number_mess, listener_topic_key, flags, mem_pos, mem_len })
+        Some(Self { number_mess, listener_topic_key, flags, payload_len, mem_pos, mem_len })
     }
 }
 

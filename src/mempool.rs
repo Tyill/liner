@@ -325,55 +325,39 @@ impl Mempool{
         has_req_mem: bool,
     ) -> usize {
         // Shrink tail blocks iteratively while possible.
-        // We avoid iterating and mutating `self.free_mem` at the same time by working on snapshots.
         loop {
-            let mut did_shrink = false;
-
-            // Iterate from the end (largest free_len first) to maximize shrink per step.
-            let free_lens: Vec<usize> = self.free_mem.keys().copied().collect();
-            for free_len in free_lens.into_iter().rev() {
-                let Some(positions) = self.free_mem.get(&free_len) else {
-                    continue;
-                };
-
-                let shrink_candidate = positions.iter().enumerate().find_map(|(index, pos)| {
-                    let ends_at_buffer = *pos + free_len == buff_len_bytes;
+            // Search from the end (largest free_len first) to maximize shrink per step.
+            let candidate = self.free_mem.iter().rev().find_map(|(&free_len, positions)| {
+                positions.iter().enumerate().find_map(|(index, &pos)| {
+                    let ends_at_buffer = pos + free_len == buff_len_bytes;
                     if !ends_at_buffer {
                         return None;
                     }
-                    let aligned = *pos % settings::MEMPOOL_CHUNK_SIZE_BYTE == 0
+                    let aligned = pos % settings::MEMPOOL_CHUNK_SIZE_BYTE == 0
                         && free_len % settings::MEMPOOL_CHUNK_SIZE_BYTE == 0;
                     if !aligned {
                         return None;
                     }
                     // Do not shrink away a region that intersects the reserved req block.
                     // It's safe to shrink only if the reserved block ends before this tail starts.
-                    if has_req_mem && reserved_end > *pos {
+                    if has_req_mem && reserved_end > pos {
                         return None;
                     }
-                    Some((index, *pos))
-                });
+                    Some((free_len, index, pos))
+                })
+            });
 
-                if let Some((index, pos)) = shrink_candidate {
-                    let new_chunk_len = pos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
-                    self.buff.truncate(new_chunk_len);
-
-                    // Remove the exact position from the current map.
-                    self.free_mem_remove_pos(free_len, index);
-                    self.free_mem_len_decrease(free_len);
-
-                    buff_len_bytes = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
-                    did_shrink = true;
-                }
-
-                if did_shrink {
-                    break;
-                }
-            }
-
-            if !did_shrink {
+            let Some((free_len, index, pos)) = candidate else {
                 break;
-            }
+            };
+            let new_chunk_len = pos / settings::MEMPOOL_CHUNK_SIZE_BYTE;
+            self.buff.truncate(new_chunk_len);
+
+            // Remove the exact position from the current map.
+            self.free_mem_remove_pos(free_len, index);
+            self.free_mem_len_decrease(free_len);
+
+            buff_len_bytes = self.buff.len() * settings::MEMPOOL_CHUNK_SIZE_BYTE;
         }
         buff_len_bytes
     }

@@ -2159,8 +2159,8 @@ fn do_receive_cb_reports_a_damaged_frame_without_the_pool_lock() {
     // plain bytes, the second with a payload length past its frame.
     let mut not_zstd = QueuedMessage::new(&slot.mempool, 7, 1, b"not a zstd stream", false).unwrap();
     not_zstd.flags |= crate::message::COMPRESS;
-    let overrun = QueuedMessage::new(&slot.mempool, 7, 2, b"another frame", false).unwrap();
-    slot.mempool.lock().unwrap().write_num(overrun.mem_pos + crate::message::HEADER_LEN, u32::MAX);
+    let mut overrun = QueuedMessage::new(&slot.mempool, 7, 2, b"another frame", false).unwrap();
+    overrun.payload_len = u32::MAX;
     let mut flush = vec![QueuedFrame::Message(not_zstd), QueuedFrame::Message(overrun)];
     flush_received_messages(&slot, &mut flush, &cvar, &peers);
     call_do_receive_cb(&peers, &listener_topic, &mut topic_cache, &mut buff, &udata);

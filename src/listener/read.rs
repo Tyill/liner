@@ -168,6 +168,7 @@ pub(super) fn read_conn(tcp: &mut TcpStream,
                                 number_mess: header.number_mess,
                                 listener_topic_key: header.listener_topic_key,
                                 flags: header.flags,
+                                payload_len: header.payload_len,
                                 mem_pos,
                                 mem_len,
                             }));

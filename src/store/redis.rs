@@ -4,7 +4,31 @@ use super::store::{DbError, DbResult, Store};
 use ::redis::{Commands, ConnectionLike, ErrorKind, RedisResult};
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+fn ack_cas_script() -> &'static ::redis::Script {
+    static SCRIPT: OnceLock<::redis::Script> = OnceLock::new();
+    SCRIPT.get_or_init(|| {
+        ::redis::Script::new(
+            "local v = redis.call('GET', KEYS[1]) or '0'
+             if tonumber(v) >= tonumber(ARGV[1]) then
+                 redis.call('SET', KEYS[1], ARGV[2])
+                 return 1
+             end
+             return 0",
+        )
+    })
+}
+
+/// Formats `lnr_connection:{connection_key}:mess_number` into a stack buffer (max 38 bytes).
+fn mess_number_key(connection_key: i32, buf: &mut [u8; 40]) -> &str {
+    use std::io::Write;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    write!(cur, "lnr_connection:{connection_key}:mess_number")
+        .expect("mess_number key fits in 40 bytes");
+    let len = cur.position() as usize;
+    std::str::from_utf8(&buf[..len]).expect("ASCII key")
+}
 
 fn map_db<T>(r: RedisResult<T>) -> DbResult<T> {
     r.map_err(|e| DbError::new(e.to_string()))
@@ -564,14 +588,10 @@ impl Redis {
     /// Compare-and-set, see [`Store::set_last_mess_number_from_listener`].
     pub fn set_last_mess_number_from_listener(&mut self, connection_key: i32, prev: u64, val: u64)->RedisResult<bool>{
         let dbconn = self.get_dbconn()?;
-        let set: i32 = ::redis::Script::new(
-            "local v = redis.call('GET', KEYS[1]) or '0'
-             if tonumber(v) >= tonumber(ARGV[1]) then
-                 redis.call('SET', KEYS[1], ARGV[2])
-                 return 1
-             end
-             return 0")
-            .key(format!("lnr_connection:{}:mess_number", connection_key))
+        let mut key_buf = [0u8; 40];
+        let key = mess_number_key(connection_key, &mut key_buf);
+        let set: i32 = ack_cas_script()
+            .key(key)
             .arg(prev)
             .arg(val)
             .invoke(dbconn)?;
@@ -580,13 +600,17 @@ impl Redis {
      
     pub fn init_last_mess_number_from_sender(&mut self, connection_key: i32)->RedisResult<()>{
         let dbconn = self.get_dbconn()?; 
-        let () = dbconn.set_nx(&format!("lnr_connection:{}:mess_number", connection_key), 0)?;
+        let mut key_buf = [0u8; 40];
+        let key = mess_number_key(connection_key, &mut key_buf);
+        let () = dbconn.set_nx(key, 0)?;
         Ok(())
     }
     pub fn get_last_mess_number_for_sender(&mut self, connection_key: i32)->RedisResult<u64>{
         let dbconn = self.get_dbconn()?; 
+        let mut key_buf = [0u8; 40];
+        let key = mess_number_key(connection_key, &mut key_buf);
         // The key may legitimately be absent for a new connection. Treat missing as 0.
-        let res: Option<String> = dbconn.get(&format!("lnr_connection:{}:mess_number", connection_key))?;
+        let res: Option<String> = dbconn.get(key)?;
         match res {
             Some(res) => parse_u64_res(&res, "invalid mess_number"),
             None => {
@@ -1268,5 +1292,66 @@ mod tests {
 
         let dbconn = store.get_dbconn().unwrap();
         let _: i64 = dbconn.del(&key).unwrap();
+    }
+
+    #[test]
+    fn mess_number_key_formats_boundary_keys() {
+        let mut buf = [0u8; 40];
+        assert_eq!(mess_number_key(0, &mut buf), "lnr_connection:0:mess_number");
+        assert_eq!(mess_number_key(42, &mut buf), "lnr_connection:42:mess_number");
+        assert_eq!(
+            mess_number_key(i32::MIN, &mut buf),
+            "lnr_connection:-2147483648:mess_number"
+        );
+        assert_eq!(
+            mess_number_key(i32::MAX, &mut buf),
+            "lnr_connection:2147483647:mess_number"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn redis_ack_cas_and_get_reuse_script_and_handle_script_flush() {
+        let url =
+            std::env::var("LINER_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
+        let mut store = Redis::new("redis_ack_u", &url).unwrap();
+        let ck1 = 77124i32;
+        let ck2 = 77125i32;
+        let ck3 = 77126i32;
+        let mut b1 = [0u8; 40];
+        let mut b2 = [0u8; 40];
+        let mut b3 = [0u8; 40];
+        let k1 = mess_number_key(ck1, &mut b1);
+        let k2 = mess_number_key(ck2, &mut b2);
+        let k3 = mess_number_key(ck3, &mut b3);
+        {
+            let dbconn = store.get_dbconn().unwrap();
+            let _: i64 = dbconn.del(&[k1, k2, k3]).unwrap();
+        }
+
+        // Missing key: prev > 0 must reject without creating the key.
+        assert!(!store.set_last_mess_number_from_listener(ck3, 1, 5).unwrap());
+        // Missing key: prev == 0 writes the value.
+        assert!(store.set_last_mess_number_from_listener(ck1, 0, 5).unwrap());
+        assert_eq!(store.get_last_mess_number_for_sender(ck1).unwrap(), 5);
+        // Repeated CAS calls reuse the cached script.
+        assert!(store.set_last_mess_number_from_listener(ck1, 5, 8).unwrap());
+        assert!(!store.set_last_mess_number_from_listener(ck1, 9, 10).unwrap());
+        assert_eq!(store.get_last_mess_number_for_sender(ck1).unwrap(), 8);
+        // Missing key via get initializes to 0.
+        assert_eq!(store.get_last_mess_number_for_sender(ck2).unwrap(), 0);
+        assert!(store.set_last_mess_number_from_listener(ck2, 0, 2).unwrap());
+        assert_eq!(store.get_last_mess_number_for_sender(ck2).unwrap(), 2);
+
+        // After SCRIPT FLUSH, Script::invoke must reload and keep succeeding.
+        {
+            let dbconn = store.get_dbconn().unwrap();
+            let () = ::redis::cmd("SCRIPT").arg("FLUSH").query(dbconn).unwrap();
+        }
+        assert!(store.set_last_mess_number_from_listener(ck1, 8, 9).unwrap());
+        assert_eq!(store.get_last_mess_number_for_sender(ck1).unwrap(), 9);
+
+        let dbconn = store.get_dbconn().unwrap();
+        let _: i64 = dbconn.del(&[k1, k2, k3]).unwrap();
     }
 }

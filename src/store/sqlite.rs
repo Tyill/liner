@@ -282,14 +282,19 @@ impl Sqlite {
     }
 
     fn init_last_mess_number_from_sender(&mut self, connection_key: i32) -> DbResult<()> {
-        map_sql(self.conn.execute(
-            "INSERT OR IGNORE INTO conn_mess_number (connection_key, v) VALUES (?1, 0)",
-            params![connection_key],
-        ))?;
+        let mut stmt = map_sql(self.conn.prepare_cached(INSERT_MESS_NUMBER_SQL))?;
+        map_sql(stmt.execute(params![connection_key, 0i64]))?;
         Ok(())
     }
 
 }
+
+const UPDATE_MESS_NUMBER_SQL: &str =
+    "UPDATE conn_mess_number SET v = ?2 WHERE connection_key = ?1 AND v >= ?3";
+const INSERT_MESS_NUMBER_SQL: &str =
+    "INSERT OR IGNORE INTO conn_mess_number (connection_key, v) VALUES (?1, ?2)";
+const SELECT_MESS_NUMBER_SQL: &str =
+    "SELECT v FROM conn_mess_number WHERE connection_key = ?1";
 
 impl Store for Sqlite {
     fn set_source_topic(&mut self, topic: &str) {
@@ -732,17 +737,15 @@ impl Store for Sqlite {
     fn set_last_mess_number_from_listener(&mut self, connection_key: i32, prev: u64, val: u64) -> DbResult<bool> {
         let v = i64::try_from(val).map_err(|_| DbError::new("mess_number too large for i64"))?;
         let p = i64::try_from(prev).map_err(|_| DbError::new("mess_number too large for i64"))?;
-        let update = "UPDATE conn_mess_number SET v = ?2 WHERE connection_key = ?1 AND v >= ?3";
-        let mut n = map_sql(self.conn.execute(update, params![connection_key, v, p]))?;
+        let mut update_stmt = map_sql(self.conn.prepare_cached(UPDATE_MESS_NUMBER_SQL))?;
+        let mut n = map_sql(update_stmt.execute(params![connection_key, v, p]))?;
         // A missing row counts as 0 (bind-time read failed, nothing saved yet).
         if n == 0 && p == 0 {
-            n = map_sql(self.conn.execute(
-                "INSERT OR IGNORE INTO conn_mess_number (connection_key, v) VALUES (?1, ?2)",
-                params![connection_key, v],
-            ))?;
+            let mut insert_stmt = map_sql(self.conn.prepare_cached(INSERT_MESS_NUMBER_SQL))?;
+            n = map_sql(insert_stmt.execute(params![connection_key, v]))?;
             if n == 0 {
                 // The sender created the row meanwhile.
-                n = map_sql(self.conn.execute(update, params![connection_key, v, p]))?;
+                n = map_sql(update_stmt.execute(params![connection_key, v, p]))?;
             }
         }
         Ok(n == 1)
@@ -753,15 +756,13 @@ impl Store for Sqlite {
     }
 
     fn get_last_mess_number_for_sender(&mut self, connection_key: i32) -> DbResult<u64> {
-        let res: Option<i64> = map_sql(
-            self.conn
-                .query_row(
-                    "SELECT v FROM conn_mess_number WHERE connection_key = ?1",
-                    params![connection_key],
-                    |r| r.get(0),
-                )
-                .optional(),
-        )?;
+        let res: Option<i64> = {
+            let mut stmt = map_sql(self.conn.prepare_cached(SELECT_MESS_NUMBER_SQL))?;
+            map_sql(
+                stmt.query_row(params![connection_key], |r| r.get(0))
+                    .optional(),
+            )?
+        };
         match res {
             Some(v) => Ok(u64::try_from(v).map_err(|_| DbError::new("invalid mess_number"))?),
             None => {
@@ -1388,5 +1389,26 @@ mod tests {
             1,
             "corrupt row must remain in store"
         );
+    }
+
+    #[test]
+    fn sqlite_ack_cas_and_get_work_across_repeated_calls() {
+        let mut db = Sqlite::new("ack_cas", ":memory:").unwrap();
+        let (ck1, ck2, ck3) = (88i32, 89i32, 90i32);
+
+        // Missing row with prev > 0 must reject without inserting.
+        assert!(!db.set_last_mess_number_from_listener(ck3, 1, 5).unwrap());
+        // Missing row with prev == 0 inserts.
+        assert!(db.set_last_mess_number_from_listener(ck1, 0, 5).unwrap());
+        assert_eq!(db.get_last_mess_number_for_sender(ck1).unwrap(), 5);
+        // Repeated calls reuse cached statements.
+        assert!(db.set_last_mess_number_from_listener(ck1, 5, 9).unwrap());
+        assert!(!db.set_last_mess_number_from_listener(ck1, 10, 11).unwrap());
+        assert_eq!(db.get_last_mess_number_for_sender(ck1).unwrap(), 9);
+        // Missing row via get initializes to 0, releasing cached select before insert.
+        assert_eq!(db.get_last_mess_number_for_sender(ck2).unwrap(), 0);
+        assert!(db.set_last_mess_number_from_listener(ck2, 0, 2).unwrap());
+        assert_eq!(db.get_last_mess_number_for_sender(ck2).unwrap(), 2);
+        assert_eq!(db.get_last_mess_number_for_sender(ck3).unwrap(), 0);
     }
 }
