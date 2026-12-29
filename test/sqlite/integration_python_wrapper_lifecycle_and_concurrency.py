@@ -338,9 +338,9 @@ assert len(liner._deferred_handles) >= 1, "_drain_deferred_handles() freed handl
 release4.set()
 assert exited4.wait(timeout=3.0), "on_status4 did not exit"
 deadline4 = time.time() + 3.0
-while liner._active_cb_depths and time.time() < deadline4:
+while lis4._cb_depth.is_active() and time.time() < deadline4:
     time.sleep(0.01)
-assert not liner._active_cb_depths, "active callback depth not cleared after callback exit"
+assert not lis4._cb_depth.is_active(), "active callback depth not cleared after callback exit"
 lis4.close()
 assert len(liner._deferred_handles) == 0, "deferred handle should drain after callback exits"
 """
@@ -970,6 +970,81 @@ def test_send_buffer_types(lib_path: Path) -> None:
         cleanup()
 
 
+def test_topic_caches(lib_path: Path) -> None:
+    import threading
+    import liner
+
+    liner.loadLib(str(lib_path))
+    db_path, cleanup = temp_shared_db("liner_py_topic_cache_")
+    to_topic = "тема_приём_🚀"
+    from_topic = "тема_отпр_✨"
+    to_bytes = to_topic.encode("utf-8")
+    from_bytes = from_topic.encode("utf-8")
+    try:
+        with (
+            liner.Client.new_sqlite("cache_lis", to_topic, "127.0.0.1:0", db_path) as lis,
+            liner.Client.new_sqlite("cache_snd", from_topic, "127.0.0.1:0", db_path) as snd,
+        ):
+            got = []
+            lock = threading.Lock()
+            ev = threading.Event()
+            target = [1]
+
+            def on_rx(to_t, from_t, data):
+                with lock:
+                    got.append((to_t, from_t, data))
+                    if len(got) >= target[0]:
+                        ev.set()
+
+            assert lis.subscribe(from_topic), "subscribe failed"
+            assert lis.run(on_rx), "lis run failed"
+            assert snd.run(lambda *_: None), "snd run failed"
+
+            assert snd.send_to(to_topic, b"m1", False), "send_to utf-8 topic failed"
+            assert ev.wait(timeout=5.0), f"m1 not delivered: {got!r}"
+            with lock:
+                assert got == [(to_topic, from_topic, b"m1")], got
+            cached_send = snd._send_topic_cache[to_topic]
+            assert cached_send == to_bytes
+            assert lis._recv_topic_cache[to_bytes] == to_topic
+            assert lis._recv_topic_cache[from_bytes] == from_topic
+
+            ev.clear()
+            target[0] = 2
+            assert snd.send_all(to_topic, b"m2", False), "send_all utf-8 topic failed"
+            assert ev.wait(timeout=5.0), f"m2 not delivered: {got!r}"
+            assert snd._send_topic_cache[to_topic] is cached_send
+
+            for i in range(liner._TOPIC_CACHE_LIMIT + 10):
+                snd.send_to(f"cache_fill_{i}", b"x", False)
+            assert len(snd._send_topic_cache) <= liner._TOPIC_CACHE_LIMIT
+            assert to_topic not in snd._send_topic_cache
+
+            # Mutate in place because c_rcb holds a local reference to the dict.
+            lis._recv_topic_cache.clear()
+            lis._recv_topic_cache.update(
+                {f"fill_{i}".encode("ascii"): f"fill_{i}" for i in range(liner._TOPIC_CACHE_LIMIT)}
+            )
+
+            ev.clear()
+            target[0] = 3
+            assert snd.send_to(to_topic, b"m3", False), "send_to after cache reset failed"
+            assert ev.wait(timeout=5.0), f"m3 not delivered: {got!r}"
+            with lock:
+                assert got == [
+                    (to_topic, from_topic, b"m1"),
+                    (to_topic, from_topic, b"m2"),
+                    (to_topic, from_topic, b"m3"),
+                ], got
+            assert snd._send_topic_cache[to_topic] == to_bytes
+            assert len(lis._recv_topic_cache) <= liner._TOPIC_CACHE_LIMIT
+            assert b"fill_0" not in lis._recv_topic_cache
+            assert lis._recv_topic_cache[to_bytes] == to_topic
+            assert lis._recv_topic_cache[from_bytes] == from_topic
+    finally:
+        cleanup()
+
+
 def test_init_only_log_callback_in_subprocess(lib_path: Path) -> None:
     """Init-only ``lnr_set_log_cb`` on the release library: NULL and repeats fail, callback refuses without consuming slot, in-flight non-callback call allows first install."""
     db_path, cleanup = temp_shared_db("liner_py_init_log_")
@@ -1074,6 +1149,8 @@ def main() -> int:
     log(f"using library: {lib_path}")
     test_send_buffer_types(lib_path)
     log("OK: send_to/send_all buffer types and zero-copy bytearray")
+    test_topic_caches(lib_path)
+    log("OK: UTF-8 topic caches and 256-entry reset")
     test_concurrent_set_status_callback(lib_path)
     log("OK: concurrent set_status_callback")
     test_drop_without_close_in_subprocess(lib_path)

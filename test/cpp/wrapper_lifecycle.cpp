@@ -654,6 +654,18 @@ int main(int argc, char** argv) {
               "8: sendTo rejects empty string_view without crashing");
         check(!snd.sendAll("wrap_t8", emptyView) && snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
               "8: sendAll rejects empty string_view without crashing");
+        check(!snd.sendTo(static_cast<const char*>(nullptr), slice) &&
+                  snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendTo rejects null const char* topic cleanly");
+        check(!snd.sendAll(static_cast<const char*>(nullptr), slice) &&
+                  snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendAll rejects null const char* topic cleanly");
+        const char* longTopicLiteral = "wrap_t8_long_topic_over_sso_limit";
+        const std::string longTopicStr(longTopicLiteral);
+        check(!snd.sendTo(longTopicLiteral, emptyView) && snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendTo const char* overload resolves for literal > SSO");
+        check(!snd.sendAll(longTopicStr, emptyView) && snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendAll std::string overload resolves cleanly");
         check(snd.sendTo("wrap_t8", slice), "8: sendTo accepts non-terminated string_view slice");
         check(snd.sendTo("wrap_t8", cstr), "8: sendTo accepts const char*");
         check(snd.sendAll("wrap_t8", slice), "8: sendAll accepts non-terminated string_view slice");

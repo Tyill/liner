@@ -26,34 +26,30 @@ _live_clients = weakref.WeakSet()
 _deferred_handles = []
 # Handle values (`hClient_.value`) whose deferred record a thread is deleting right now.
 _deleting_handles = set()
-_active_cb_depths = {}
 _ctypes_byref = ctypes.byref
 _c_char_from_buffer = ctypes.c_char.from_buffer
+_TOPIC_CACHE_LIMIT = 256
 
 
-def _cb_enter(h_val):
-    if not h_val:
-        return
-    with _live_lock:
-        _active_cb_depths[h_val] = _active_cb_depths.get(h_val, 0) + 1
+class _CbDepth:
+    """Per-client count of active callbacks; replaces the global dict lookup on every message."""
+    __slots__ = ("_lock", "_count")
 
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._count = 0
 
-def _cb_leave(h_val):
-    if not h_val:
-        return
-    with _live_lock:
-        cur = _active_cb_depths.get(h_val, 0)
-        if cur <= 1:
-            _active_cb_depths.pop(h_val, None)
-        else:
-            _active_cb_depths[h_val] = cur - 1
+    def enter(self):
+        with self._lock:
+            self._count += 1
 
+    def leave(self):
+        with self._lock:
+            self._count -= 1
 
-def _cb_is_active(h_val) -> bool:
-    if not h_val:
-        return False
-    with _live_lock:
-        return _active_cb_depths.get(h_val, 0) > 0
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._count > 0
 
 
 def _drain_deferred_handles():
@@ -69,9 +65,10 @@ def _drain_deferred_handles():
     with _live_lock:
         for entry in _deferred_handles:
             h_val = entry[0].value if isinstance(entry[0], ctypes.c_void_p) else entry[0]
+            cb_depth = entry[4]
             # From inside a callback of the handle the library refuses the delete; a handle
             # another thread is deleting is left to that thread.
-            if _active_cb_depths.get(h_val, 0) == 0 and h_val not in _deleting_handles:
+            if (cb_depth is None or not cb_depth.is_active()) and h_val not in _deleting_handles:
                 _deleting_handles.add(h_val)
                 ready.append(entry)
     try:
@@ -348,6 +345,9 @@ class Client:
     """
     def _init_common(self):
         self._cb_lock = threading.Lock()
+        self._cb_depth = _CbDepth()
+        self._recv_topic_cache = {}
+        self._send_topic_cache = {}
         self.recvCBack_ = None
         self._retiredRecvCBacks = []
         self.statusCBack_ = None
@@ -463,21 +463,34 @@ class Client:
                     return bool(lib_.lnr_run(h, ctypes.cast(self.recvCBack_, ctypes.c_void_p), ctypes.c_void_p(0)))
                 return True
 
-            h_val = h.value
+            cb_depth = self._cb_depth
+            recv_topic_cache = self._recv_topic_cache
             # Cleared by close() and by a later run(). Inside a callback the library refuses both
             # the delete and the stop, so the trampolines of a closed client stay called until a
             # later close() releases it: from then on they must not reach the user's callback.
             alive = [True]
 
             def c_rcb(to: ctypes.c_char_p, from_: ctypes.c_char_p, data: ctypes.c_void_p, dlen: ctypes.c_size_t, udata: ctypes.c_void_p):
-                _cb_enter(h_val)
+                cb_depth.enter()
                 try:
                     if not alive[0]:
                         return
                     payload = ctypes.string_at(data, dlen)
-                    receive_cback(to.decode("utf-8"), from_.decode("utf-8"), payload)
+                    to_s = recv_topic_cache.get(to)
+                    if to_s is None:
+                        to_s = to.decode("utf-8")
+                        if len(recv_topic_cache) >= _TOPIC_CACHE_LIMIT:
+                            recv_topic_cache.clear()
+                        recv_topic_cache[to] = to_s
+                    from_s = recv_topic_cache.get(from_)
+                    if from_s is None:
+                        from_s = from_.decode("utf-8")
+                        if len(recv_topic_cache) >= _TOPIC_CACHE_LIMIT:
+                            recv_topic_cache.clear()
+                        recv_topic_cache[from_] = from_s
+                    receive_cback(to_s, from_s, payload)
                 finally:
-                    _cb_leave(h_val)
+                    cb_depth.leave()
 
             old_cb = self.recvCBack_
             new_cb = _RECV_CB_TYPE(c_rcb)
@@ -527,13 +540,13 @@ class Client:
             if status_cback is None:
                 return bool(lib_.lnr_set_status_cb(h, ctypes.c_void_p(0), ctypes.c_void_p(0)))
 
-            h_val = h.value
+            cb_depth = self._cb_depth
             # See run(): cleared by close().
             alive = [True]
 
             def c_scb(kind: ctypes.c_int, topic: ctypes.c_char_p, peer: ctypes.c_char_p,
                       message: ctypes.c_char_p, udata: ctypes.c_void_p):
-                _cb_enter(h_val)
+                cb_depth.enter()
                 try:
                     if not alive[0]:
                         return
@@ -542,7 +555,7 @@ class Client:
                     m = message.decode("utf-8") if message else ""
                     status_cback(int(kind), t, p, m)
                 finally:
-                    _cb_leave(h_val)
+                    cb_depth.leave()
 
             new_cb = _STATUS_CB_TYPE(c_scb)
             res = bool(lib_.lnr_set_status_cb(h, ctypes.cast(new_cb, ctypes.c_void_p), ctypes.c_void_p(0)))
@@ -564,17 +577,17 @@ class Client:
     def list_addresses(self, topic: str):
         """Return ``[(addr, unique_name), ...]`` from the store catalog for ``topic``."""
         h = self.hClient_
-        h_val = h.value if isinstance(h, ctypes.c_void_p) else h
+        cb_depth = self._cb_depth
         out = []
 
         def c_cb(addr, name, _udata):
-            _cb_enter(h_val)
+            cb_depth.enter()
             try:
                 a = addr.decode("utf-8") if addr else ""
                 n = name.decode("utf-8") if name else ""
                 out.append((a, n))
             finally:
-                _cb_leave(h_val)
+                cb_depth.leave()
 
         cb = _ADDR_CB_TYPE(c_cb)
         if not lib_.lnr_list_addresses(h, topic.encode("utf-8"), cb, ctypes.c_void_p(0)):
@@ -588,11 +601,11 @@ class Client:
     def pending_by_peer(self):
         """Return ``[(addr, topic, unique_name, count), ...]`` or ``None`` on error."""
         h = self.hClient_
-        h_val = h.value if isinstance(h, ctypes.c_void_p) else h
+        cb_depth = self._cb_depth
         out = []
 
         def c_cb(addr, topic, name, count, _udata):
-            _cb_enter(h_val)
+            cb_depth.enter()
             try:
                 out.append((
                     addr.decode("utf-8") if addr else "",
@@ -601,7 +614,7 @@ class Client:
                     int(count),
                 ))
             finally:
-                _cb_leave(h_val)
+                cb_depth.leave()
 
         cb = _PENDING_CB_TYPE(c_cb)
         if not lib_.lnr_pending_by_peer(h, cb, ctypes.c_void_p(0)):
@@ -663,9 +676,8 @@ class Client:
         h = self.hClient_
         if not h:
             return False
-        h_val = h.value if isinstance(h, ctypes.c_void_p) else h
         res = bool(lib_.lnr_stop(h))
-        if res and not _cb_is_active(h_val):
+        if res and not self._cb_depth.is_active():
             with self._cb_lock:
                 self._retiredRecvCBacks.clear()
         return res
@@ -693,7 +705,13 @@ class Client:
 
     def send_to(self, to_topic: str, data: Union[bytes, bytearray, memoryview], at_least_once_delivery: bool = True) -> bool:
         """``data``: ``bytes``, ``bytearray``, or buffer object (zero-copy for ``bytes`` and contiguous writable buffers). ``at_least_once_delivery``: same as C API; default ``True``. Use ``False`` for isolated per-process SQLite."""
-        c_to_topic = to_topic.encode("utf-8")
+        cache = self._send_topic_cache
+        c_to_topic = cache.get(to_topic)
+        if c_to_topic is None:
+            c_to_topic = to_topic.encode("utf-8")
+            if len(cache) >= _TOPIC_CACHE_LIMIT:
+                cache.clear()
+            cache[to_topic] = c_to_topic
         dlen = len(data)
         if isinstance(data, bytes):
             c_data = data
@@ -710,7 +728,13 @@ class Client:
     
     def send_all(self, to_topic: str, data: Union[bytes, bytearray, memoryview], at_least_once_delivery: bool = True) -> bool:
         """Same payload and third-argument semantics as :meth:`send_to`."""
-        c_to_topic = to_topic.encode("utf-8")
+        cache = self._send_topic_cache
+        c_to_topic = cache.get(to_topic)
+        if c_to_topic is None:
+            c_to_topic = to_topic.encode("utf-8")
+            if len(cache) >= _TOPIC_CACHE_LIMIT:
+                cache.clear()
+            cache[to_topic] = c_to_topic
         dlen = len(data)
         if isinstance(data, bytes):
             c_data = data
@@ -785,14 +809,14 @@ class Client:
         self._recvAlive_ = None
         self._statusAlive_ = None
         if h and lib_ is not None:
-            h_val = h.value if isinstance(h, ctypes.c_void_p) else h
+            cb_depth = getattr(self, "_cb_depth", None)
             # The delete is refused inside a callback of this client (it is on the stack) and,
             # on the thread that raised a log callback, for as long as that library call runs:
             # not tried there. Refused once, the handle waits for the next `close()`.
-            deletable = not _cb_is_active(h_val) and not held_here
+            deletable = (cb_depth is None or not cb_depth.is_active()) and not held_here
             deleted = deletable and bool(lib_.lnr_delete_client(h))
             if not deleted:
                 with _live_lock:
-                    _deferred_handles.append((h, recv_cb, status_cb, retired_recv))
+                    _deferred_handles.append((h, recv_cb, status_cb, retired_recv, cb_depth))
                 return
         _drain_deferred_handles()

@@ -232,21 +232,31 @@ public:
 
   /// Matches C `lnr_send_to` last argument. Default `true` (at-least-once). Use `false` when peers
   /// use different SQLite files so acks are not shared (see docs/using-sqlite.md).
-  /// `data` is passed as a view without copying (embedded NULs preserved; no NUL terminator needed).
-  bool sendTo(const std::string& topic, std::string_view data, bool at_least_once_delivery = true){
+  /// `topic` accepts `const char*` (no temporary `std::string` for literals/C-strings) or
+  /// `const std::string&`. `data` is passed as a view without copying (embedded NULs preserved;
+  /// no NUL terminator needed).
+  bool sendTo(const char* topic, std::string_view data, bool at_least_once_delivery = true){
       if (m_hClient){
-          return lnr_send_to(m_hClient, topic.c_str(), data.data(), data.size(),
+          return lnr_send_to(m_hClient, topic, data.data(), data.size(),
                              at_least_once_delivery ? TRUE : FALSE);
       }
       return false;
   }
 
-  bool sendAll(const std::string& topic, std::string_view data, bool at_least_once_delivery = true){
+  bool sendTo(const std::string& topic, std::string_view data, bool at_least_once_delivery = true){
+      return sendTo(topic.c_str(), data, at_least_once_delivery);
+  }
+
+  bool sendAll(const char* topic, std::string_view data, bool at_least_once_delivery = true){
       if (m_hClient){
-          return lnr_send_all(m_hClient, topic.c_str(), data.data(), data.size(),
+          return lnr_send_all(m_hClient, topic, data.data(), data.size(),
                               at_least_once_delivery ? TRUE : FALSE);
       }
       return false;
+  }
+
+  bool sendAll(const std::string& topic, std::string_view data, bool at_least_once_delivery = true){
+      return sendAll(topic.c_str(), data, at_least_once_delivery);
   }
 
   bool subscribe(const std::string& topic){

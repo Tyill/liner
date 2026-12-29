@@ -98,16 +98,18 @@ impl ClientRepr {
                         true
                     }
                     EnqueueResult::Busy => {
-                        let busy_addr = $addr.to_owned();
+                        let busy_addr = self.status_emitter.is_enabled().then(|| $addr.to_owned());
                         let res = client_fail!(state, ErrorCode::Busy, "send queue full");
                         drop(guard);
-                        self.status_emitter.emit_msg(
-                            LNR_SENDER_BUSY,
-                            topic,
-                            &busy_addr,
-                            StatusMsg::SendQueueFull,
-                            &[],
-                        );
+                        if let Some(busy_addr) = busy_addr {
+                            self.status_emitter.emit_msg(
+                                LNR_SENDER_BUSY,
+                                topic,
+                                &busy_addr,
+                                StatusMsg::SendQueueFull,
+                                &[],
+                            );
+                        }
                         res
                     }
                     EnqueueResult::TooLarge => client_fail!(
@@ -277,6 +279,7 @@ impl ClientRepr {
         }
         if warm {
             let mut outcome = SendOutcome::default();
+            let track_busy = self.status_emitter.is_enabled();
             let sender = sender.as_mut().unwrap();
             sender.send_prepared_each_with_max(
                 route.addrs.as_slice(),
@@ -285,7 +288,7 @@ impl ClientRepr {
                 compressed.as_deref(),
                 at_least_once_delivery,
                 max_msg_size,
-                |addr, res| outcome.record(addr, res),
+                |addr, res| outcome.record(addr, res, track_busy),
             );
             let res = send_all_result(state, topic, &outcome);
             drop(guard);
@@ -345,6 +348,7 @@ impl ClientRepr {
                 .collect()
         };
         let mut outcome = SendOutcome::default();
+        let track_busy = self.status_emitter.is_enabled();
         for (i, addr) in addrs.iter().enumerate() {
             match checks[i] {
                 None | Some(crate::sender::RouteCheck::Ready) => {}
@@ -360,7 +364,7 @@ impl ClientRepr {
                 }
             }
             outcome.record(addr, sender.as_mut().unwrap().send_to_compressed(
-                addr, topic, data, compressed.as_deref(), at_least_once_delivery));
+                addr, topic, data, compressed.as_deref(), at_least_once_delivery), track_busy);
         }
         let res = send_all_result(state, topic, &outcome);
         drop(guard);
@@ -413,14 +417,16 @@ impl Default for SendOutcome{
 
 impl SendOutcome{
     /// The message went to the queue of `addr` (or did not, see `res`).
-    fn record(&mut self, addr: &str, res: EnqueueResult) {
+    fn record(&mut self, addr: &str, res: EnqueueResult, track_busy: bool) {
         self.enqueued += 1;
         match res {
             EnqueueResult::Ok => {}
             EnqueueResult::Busy => {
                 self.ok = false;
                 self.saw_busy = true;
-                self.busy_addrs.push(addr.to_owned());
+                if track_busy {
+                    self.busy_addrs.push(addr.to_owned());
+                }
             }
             EnqueueResult::TooLarge => {
                 self.ok = false;

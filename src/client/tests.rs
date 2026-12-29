@@ -2544,6 +2544,11 @@ fn max_send_queue_busy_is_per_peer() {
     );
     assert!(!s.send_to(&topic_a, b"q2", false), "second to A should be busy");
     assert_eq!(s.last_error(), ErrorCode::Busy);
+    assert!(
+        !s.send_all(&topic_a, b"q3", false),
+        "send_all to full peer A without status_cb should be busy"
+    );
+    assert_eq!(s.last_error(), ErrorCode::Busy);
     assert_eq!(s.send_queue_depth(), 1, "busy must not grow A's queue");
     assert!(
         s.send_to(&topic_b, b"qb", false),
@@ -3912,6 +3917,27 @@ fn assert_busy_status_cb_getters_without_deadlock(via_send_all: bool) {
         1,
         "LNR_SENDER_BUSY must reach the status callback (via_send_all={via_send_all})"
     );
+    if via_send_all {
+        // Non-empty `lost_routes` forces `send_all` onto its slow path while `addr_a` stays full.
+        s.inner
+            .state
+            .lock()
+            .unwrap()
+            .lost_routes
+            .entry(topic_a.clone())
+            .or_default()
+            .push("127.0.0.1:1".to_string());
+        assert!(
+            !s.send_all(&topic_a, b"q3", false),
+            "slow-path send_all to full peer A should be busy"
+        );
+        assert_eq!(s.last_error(), ErrorCode::Busy);
+        assert_eq!(
+            ctx.hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "slow-path send_all LNR_SENDER_BUSY must reach the status callback"
+        );
+    }
     assert!(
         ctx.saw_running.load(std::sync::atomic::Ordering::SeqCst),
         "is_running() from the Busy callback (via_send_all={via_send_all})"
