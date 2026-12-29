@@ -242,19 +242,32 @@ impl Sqlite {
         Ok(v)
     }
 
-    fn init_addresses_of_topic(&mut self, topic: &str) -> DbResult<()> {
-        let mut stmt = map_sql(self.conn.prepare(
-            "SELECT addr, client_name FROM topic_addr WHERE topic = ?1 ORDER BY addr ASC",
-        ))?;
+    const DELETE_TOPIC_ADDR_SQL: &'static str =
+        "DELETE FROM topic_addr WHERE topic = ?1 AND addr = ?2";
+    const DELETE_LISTENER_ROUTES_SQL: &'static str = "DELETE FROM sender_listener
+             WHERE listener_topic = ?1
+               AND (
+                 (?2 != '' AND client_name = ?2)
+                 OR (client_name = '' AND ?3 != '' AND addr = ?3)
+               )";
+
+    const SELECT_TOPIC_ADDR_SQL: &'static str =
+        "SELECT addr, client_name FROM topic_addr WHERE topic = ?1 ORDER BY addr ASC";
+
+    fn read_topic_addr_entries(conn: &Connection, topic: &str) -> DbResult<Vec<(String, String)>> {
+        let mut stmt = map_sql(conn.prepare(Self::SELECT_TOPIC_ADDR_SQL))?;
         let rows = map_sql(stmt.query_map(params![topic], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         }))?;
-        let mut addrs: Vec<String> = Vec::new();
         let mut entries: Vec<(String, String)> = Vec::new();
         for row in rows {
-            let (addr, name): (String, String) = map_sql(row)?;
-            entries.push((addr, name));
+            entries.push(map_sql(row)?);
         }
+        Ok(entries)
+    }
+
+    fn apply_topic_addr_entries(&mut self, topic: &str, entries: Vec<(String, String)>) {
+        let mut addrs: Vec<String> = Vec::with_capacity(entries.len());
         let prefix = cache_name_topic_prefix(topic);
         self.unique_name_cache
             .retain(|k, _| !k.starts_with(&prefix));
@@ -264,6 +277,11 @@ impl Sqlite {
             addrs.push(addr);
         }
         self.topic_addr_cache.insert(topic.to_string(), addrs);
+    }
+
+    fn init_addresses_of_topic(&mut self, topic: &str) -> DbResult<()> {
+        let entries = Self::read_topic_addr_entries(&self.conn, topic)?;
+        self.apply_topic_addr_entries(topic, entries);
         Ok(())
     }
 
@@ -310,10 +328,10 @@ impl Store for Sqlite {
 
     fn unregist_topic(&mut self, topic: &str) -> DbResult<()> {
         let localhost = self.source_localhost.clone();
-        map_sql(self.conn.execute(
-            "DELETE FROM topic_addr WHERE topic = ?1 AND addr = ?2",
-            params![topic, localhost],
-        ))?;
+        map_sql(
+            self.conn
+                .execute(Self::DELETE_TOPIC_ADDR_SQL, params![topic, localhost]),
+        )?;
         self.init_addresses_of_topic(topic)?;
         Ok(())
     }
@@ -322,15 +340,25 @@ impl Store for Sqlite {
         let localhost = self.source_localhost.clone();
         let unique = self.unique_name.clone();
         map_sql(self.conn.execute(
-            "DELETE FROM sender_listener
-             WHERE listener_topic = ?1
-               AND (
-                 (?2 != '' AND client_name = ?2)
-                 OR (client_name = '' AND ?3 != '' AND addr = ?3)
-               )",
+            Self::DELETE_LISTENER_ROUTES_SQL,
             params![topic, unique, localhost],
         ))?;
         Ok(())
+    }
+
+    fn unregist_topic_and_remove_routes(&mut self, topic: &str) -> DbResult<Option<DbError>> {
+        let localhost = self.source_localhost.clone();
+        let unique = self.unique_name.clone();
+        let tx = map_sql(self.conn.transaction())?;
+        map_sql(tx.execute(Self::DELETE_TOPIC_ADDR_SQL, params![topic, localhost]))?;
+        map_sql(tx.execute(
+            Self::DELETE_LISTENER_ROUTES_SQL,
+            params![topic, unique, localhost],
+        ))?;
+        let entries = Self::read_topic_addr_entries(&tx, topic)?;
+        map_sql(tx.commit())?;
+        self.apply_topic_addr_entries(topic, entries);
+        Ok(None)
     }
 
     fn clear_addresses_of_topic(&mut self) -> DbResult<()> {
@@ -1341,6 +1369,136 @@ mod tests {
 
         drop(listener);
         drop(s2);
+        drop(s1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sqlite_unregist_topic_and_remove_routes_updates_tables_and_cache() {
+        let path = std::env::temp_dir().join(format!(
+            "liner_unreg_tx_{}_{}.sqlite",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let path_str = path.to_str().unwrap();
+
+        let mut s1 = Sqlite::new("sender1", path_str).unwrap();
+        s1.set_source_topic("t_s1");
+        let mut s2 = Sqlite::new("sender2", path_str).unwrap();
+        s2.set_source_topic("t_s2");
+        let mut listener = Sqlite::new("peer1", path_str).unwrap();
+        listener.set_source_topic("t_peer1");
+        listener.set_source_localhost("127.0.0.1:1");
+
+        listener.regist_topic("topic_a").unwrap();
+        listener.regist_topic("topic_b").unwrap();
+        s1.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1")
+            .unwrap();
+        s1.save_listener_for_sender("127.0.0.1:1", "topic_b", "peer1")
+            .unwrap();
+        s1.save_listener_for_sender("127.0.0.1:2", "topic_a", "peer2")
+            .unwrap();
+        s2.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1")
+            .unwrap();
+
+        assert_eq!(
+            listener.get_addresses_of_topic(false, "topic_a").unwrap(),
+            vec!["127.0.0.1:1".to_string()]
+        );
+
+        let routes_err = listener
+            .unregist_topic_and_remove_routes("topic_a")
+            .unwrap();
+        assert!(routes_err.is_none());
+
+        assert!(listener
+            .get_addresses_of_topic(false, "topic_a")
+            .unwrap()
+            .is_empty());
+        assert!(listener
+            .get_addresses_of_topic(true, "topic_a")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            listener.get_addresses_of_topic(true, "topic_b").unwrap(),
+            vec!["127.0.0.1:1".to_string()]
+        );
+
+        let mut s1_left = s1.get_listeners_of_sender().unwrap();
+        s1_left.sort();
+        assert_eq!(
+            s1_left,
+            vec![
+                ("127.0.0.1:1".to_string(), "topic_b".to_string()),
+                ("127.0.0.1:2".to_string(), "topic_a".to_string()),
+            ]
+        );
+        assert!(s2.get_listeners_of_sender().unwrap().is_empty());
+
+        drop(listener);
+        drop(s2);
+        drop(s1);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sqlite_unregist_topic_and_remove_routes_rolls_back_on_route_delete_error() {
+        let path = std::env::temp_dir().join(format!(
+            "liner_unreg_tx_rb_{}_{}.sqlite",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let path_str = path.to_str().unwrap();
+
+        let mut s1 = Sqlite::new("sender1", path_str).unwrap();
+        s1.set_source_topic("t_s1");
+        let mut listener = Sqlite::new("peer1", path_str).unwrap();
+        listener.set_source_topic("t_peer1");
+        listener.set_source_localhost("127.0.0.1:1");
+
+        listener.regist_topic("topic_a").unwrap();
+        s1.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1")
+            .unwrap();
+        assert_eq!(
+            listener.get_addresses_of_topic(false, "topic_a").unwrap(),
+            vec!["127.0.0.1:1".to_string()]
+        );
+
+        listener
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_sender_listener_delete
+                 BEFORE DELETE ON sender_listener
+                 BEGIN
+                     SELECT RAISE(ABORT, 'injected delete failure');
+                 END;",
+            )
+            .unwrap();
+
+        let err = listener
+            .unregist_topic_and_remove_routes("topic_a")
+            .expect_err("transaction must fail when sender_listener delete fails");
+        assert!(
+            err.to_string().contains("injected delete failure"),
+            "unexpected error: {err}"
+        );
+
+        assert_eq!(
+            listener.get_addresses_of_topic(true, "topic_a").unwrap(),
+            vec!["127.0.0.1:1".to_string()],
+            "topic_addr delete must be rolled back"
+        );
+        assert_eq!(
+            listener.get_addresses_of_topic(false, "topic_a").unwrap(),
+            vec!["127.0.0.1:1".to_string()],
+            "topic_addr cache must stay intact after rollback"
+        );
+        assert_eq!(
+            s1.get_listeners_of_sender().unwrap(),
+            vec![("127.0.0.1:1".to_string(), "topic_a".to_string())]
+        );
+
+        drop(listener);
         drop(s1);
         let _ = std::fs::remove_file(&path);
     }

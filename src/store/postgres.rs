@@ -318,20 +318,31 @@ impl Postgres {
         })
     }
 
-    fn init_addresses_of_topic(&mut self, topic: &str) -> DbResult<()> {
-        let entries: Vec<(String, String)> = self.with_client(|client| {
-            let rows = client.query(
-                "SELECT addr, client_name FROM topic_addr WHERE topic = $1 ORDER BY addr ASC",
-                &[&topic],
-            )?;
-            let mut entries = Vec::with_capacity(rows.len());
-            for row in rows {
-                let addr: String = row.try_get(0)?;
-                let name: String = row.try_get(1)?;
-                entries.push((addr, name));
-            }
-            Ok(entries)
-        })?;
+    const DELETE_TOPIC_ADDR_SQL: &'static str =
+        "DELETE FROM topic_addr WHERE topic = $1 AND addr = $2";
+    const DELETE_LISTENER_ROUTES_SQL: &'static str = "DELETE FROM sender_listener
+                 WHERE listener_topic = $1
+                   AND (
+                     ($2 != '' AND client_name = $2)
+                     OR (client_name = '' AND $3 != '' AND addr = $3)
+                   )";
+
+    const SELECT_TOPIC_ADDR_SQL: &'static str =
+        "SELECT addr, client_name FROM topic_addr WHERE topic = $1 ORDER BY addr ASC";
+
+    fn rows_to_topic_addr_entries(
+        rows: Vec<postgres::Row>,
+    ) -> Result<Vec<(String, String)>, Error> {
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            let addr: String = row.try_get(0)?;
+            let name: String = row.try_get(1)?;
+            entries.push((addr, name));
+        }
+        Ok(entries)
+    }
+
+    fn apply_topic_addr_entries(&mut self, topic: &str, entries: Vec<(String, String)>) {
         let mut addrs: Vec<String> = Vec::with_capacity(entries.len());
         let prefix = cache_name_topic_prefix(topic);
         self.unique_name_cache
@@ -342,6 +353,14 @@ impl Postgres {
             addrs.push(addr);
         }
         self.topic_addr_cache.insert(topic.to_string(), addrs);
+    }
+
+    fn init_addresses_of_topic(&mut self, topic: &str) -> DbResult<()> {
+        let entries: Vec<(String, String)> = self.with_client(|client| {
+            let rows = client.query(Self::SELECT_TOPIC_ADDR_SQL, &[&topic])?;
+            Self::rows_to_topic_addr_entries(rows)
+        })?;
+        self.apply_topic_addr_entries(topic, entries);
         Ok(())
     }
 
@@ -389,10 +408,7 @@ impl Store for Postgres {
     fn unregist_topic(&mut self, topic: &str) -> DbResult<()> {
         let localhost = self.source_localhost.clone();
         self.with_client(|client| {
-            client.execute(
-                "DELETE FROM topic_addr WHERE topic = $1 AND addr = $2",
-                &[&topic, &localhost],
-            )?;
+            client.execute(Self::DELETE_TOPIC_ADDR_SQL, &[&topic, &localhost])?;
             Ok(())
         })?;
         self.init_addresses_of_topic(topic)?;
@@ -404,16 +420,30 @@ impl Store for Postgres {
         let unique = self.unique_name.clone();
         self.with_client(|client| {
             client.execute(
-                "DELETE FROM sender_listener
-                 WHERE listener_topic = $1
-                   AND (
-                     ($2 != '' AND client_name = $2)
-                     OR (client_name = '' AND $3 != '' AND addr = $3)
-                   )",
+                Self::DELETE_LISTENER_ROUTES_SQL,
                 &[&topic, &unique, &localhost],
             )?;
             Ok(())
         })
+    }
+
+    fn unregist_topic_and_remove_routes(&mut self, topic: &str) -> DbResult<Option<DbError>> {
+        let localhost = self.source_localhost.clone();
+        let unique = self.unique_name.clone();
+        let entries = self.with_client(|client| {
+            let mut tx = client.transaction()?;
+            tx.execute(Self::DELETE_TOPIC_ADDR_SQL, &[&topic, &localhost])?;
+            tx.execute(
+                Self::DELETE_LISTENER_ROUTES_SQL,
+                &[&topic, &unique, &localhost],
+            )?;
+            let rows = tx.query(Self::SELECT_TOPIC_ADDR_SQL, &[&topic])?;
+            let entries = Self::rows_to_topic_addr_entries(rows)?;
+            tx.commit()?;
+            Ok(entries)
+        })?;
+        self.apply_topic_addr_entries(topic, entries);
+        Ok(None)
     }
 
     fn clear_addresses_of_topic(&mut self) -> DbResult<()> {
@@ -1289,6 +1319,102 @@ mod tests {
             ]
         );
         assert!(s2.get_listeners_of_sender().unwrap().is_empty());
+    }
+
+    #[test]
+    fn postgres_unregist_topic_and_remove_routes_rolls_back_on_route_delete_error() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        test_reset_tables_inner(&url);
+
+        let mut s1 = Postgres::new("sender1", &url).unwrap();
+        s1.set_source_topic("t_s1");
+        let mut listener = Postgres::new("peer1", &url).unwrap();
+        listener.set_source_topic("t_peer1");
+        listener.set_source_localhost("127.0.0.1:1");
+
+        listener.regist_topic("topic_a").unwrap();
+        s1.save_listener_for_sender("127.0.0.1:1", "topic_a", "peer1")
+            .unwrap();
+        assert_eq!(
+            listener.get_addresses_of_topic(false, "topic_a").unwrap(),
+            vec!["127.0.0.1:1".to_string()]
+        );
+
+        struct DropFailTrigger(String);
+        impl Drop for DropFailTrigger {
+            fn drop(&mut self) {
+                if let Ok(mut c) = Postgres::connect_and_configure(&self.0) {
+                    let _ = c.batch_execute(
+                        "DROP TRIGGER IF EXISTS fail_sender_listener_delete ON sender_listener;
+                         DROP FUNCTION IF EXISTS fail_sender_listener_delete_fn();",
+                    );
+                }
+            }
+        }
+        let _drop_trigger = DropFailTrigger(url.clone());
+
+        listener
+            .with_client(|client| {
+                client.batch_execute(
+                    "DROP TRIGGER IF EXISTS fail_sender_listener_delete ON sender_listener;
+                     CREATE OR REPLACE FUNCTION fail_sender_listener_delete_fn()
+                     RETURNS trigger AS $$
+                     BEGIN
+                         RAISE EXCEPTION 'injected delete failure';
+                     END;
+                     $$ LANGUAGE plpgsql;
+                     CREATE TRIGGER fail_sender_listener_delete
+                     BEFORE DELETE ON sender_listener
+                     FOR EACH ROW EXECUTE FUNCTION fail_sender_listener_delete_fn();",
+                )
+            })
+            .unwrap();
+
+        let res = listener.unregist_topic_and_remove_routes("topic_a");
+        drop(_drop_trigger);
+
+        // `postgres` 0.19 formats server errors via Display as literal `"db error"`.
+        let err = res.expect_err("transaction must fail when sender_listener delete fails");
+        assert!(
+            err.to_string().contains("db error"),
+            "unexpected error: {err}"
+        );
+
+        assert_eq!(
+            listener.get_addresses_of_topic(true, "topic_a").unwrap(),
+            vec!["127.0.0.1:1".to_string()],
+            "topic_addr delete must be rolled back"
+        );
+        assert_eq!(
+            listener.get_addresses_of_topic(false, "topic_a").unwrap(),
+            vec!["127.0.0.1:1".to_string()],
+            "topic_addr cache must stay intact after rollback"
+        );
+        assert_eq!(
+            s1.get_listeners_of_sender().unwrap(),
+            vec![("127.0.0.1:1".to_string(), "topic_a".to_string())]
+        );
+
+        listener.regist_topic("topic_b").unwrap();
+        s1.save_listener_for_sender("127.0.0.1:1", "topic_b", "peer1")
+            .unwrap();
+        assert!(listener
+            .unregist_topic_and_remove_routes("topic_a")
+            .unwrap()
+            .is_none());
+        assert!(listener
+            .get_addresses_of_topic(false, "topic_a")
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            listener.get_addresses_of_topic(true, "topic_b").unwrap(),
+            vec!["127.0.0.1:1".to_string()]
+        );
+        assert_eq!(
+            s1.get_listeners_of_sender().unwrap(),
+            vec![("127.0.0.1:1".to_string(), "topic_b".to_string())]
+        );
     }
 
     #[test]

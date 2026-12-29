@@ -52,6 +52,18 @@ pub trait Store: Send {
     fn remove_peer_addr(&mut self, addr: &str) -> DbResult<bool>;
     fn unregist_topic(&mut self, topic: &str) -> DbResult<()>;
     fn remove_listener_routes_for_topic(&mut self, topic: &str) -> DbResult<()>;
+    /// Unregister `topic` from the catalog and remove all sender routes targeting
+    /// this client on `topic` in a single transaction where the backend supports it
+    /// (SQLite, PostgreSQL).
+    ///
+    /// Returns `Ok(None)` when both steps succeeded, `Ok(Some(err))` when `unregist_topic`
+    /// already committed and `remove_listener_routes_for_topic` failed afterward (default
+    /// non-transactional implementation, e.g. Redis), or `Err(err)` when nothing was changed
+    /// (failed before commit or rolled back).
+    fn unregist_topic_and_remove_routes(&mut self, topic: &str) -> DbResult<Option<DbError>> {
+        self.unregist_topic(topic)?;
+        Ok(self.remove_listener_routes_for_topic(topic).err())
+    }
     fn clear_addresses_of_topic(&mut self) -> DbResult<()>;
     /// Clear in-memory topic catalog caches (`topic_addr_cache` and `unique_name_cache`).
     /// `None` clears all topics; `Some(topic)` clears entries for that topic.

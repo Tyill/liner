@@ -1733,6 +1733,179 @@ fn shared_sqlite_unsubscribe_clears_offline_sender_routes() {
 
 #[cfg(feature = "sqlite")]
 #[test]
+fn shared_sqlite_unsubscribe_rollback_preserves_state_and_route() {
+    extern "C" fn recv_count(
+        _to: *const i8,
+        _from: *const i8,
+        _data: *const u8,
+        _dsize: usize,
+        udata: *mut libc::c_void,
+    ) {
+        unsafe {
+            if !udata.is_null() {
+                (*(udata as *const std::sync::atomic::AtomicUsize)).fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    let _run_lock = client_run_test_lock();
+    let dir = std::env::temp_dir().join(format!(
+        "liner_unsub_rb_{}_{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("shared.sqlite");
+    let db = db_path.to_str().unwrap();
+    let pid = std::process::id();
+    let sub_topic = format!("topic_sub_rb_{pid}");
+    let sender_name = format!("sender_rb_{pid}");
+    let sender_topic = format!("topic_s_rb_{pid}");
+
+    let received = Box::new(std::sync::atomic::AtomicUsize::new(0));
+    let raw_received = Box::into_raw(received);
+    let listener = Client::new_sqlite(
+        &format!("listener_rb_{pid}"),
+        &format!("topic_l_rb_{pid}"),
+        "127.0.0.1:0",
+        db,
+    )
+    .expect("listener");
+    assert!(listener.run(recv_count, UData(raw_received as *mut libc::c_void)));
+    assert!(listener.subscribe(&sub_topic));
+
+    let capture = Box::new(StatusCapture {
+        kinds: Mutex::new(Vec::new()),
+    });
+    let raw_capture = Box::into_raw(capture);
+    let sender =
+        Client::new_sqlite(&sender_name, &sender_topic, "127.0.0.1:0", db).expect("sender");
+    sender.set_status_cb(
+        Some(status_capture_cb),
+        UData(raw_capture as *mut libc::c_void),
+    );
+    assert!(sender.run(recv_noop, UData::null()));
+    assert!(sender.refresh_address_topic(&sub_topic));
+    assert!(sender.send_to(&sub_topic, b"before", true));
+    for _ in 0..200 {
+        if unsafe { (*raw_received).load(Ordering::SeqCst) } >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(unsafe { (*raw_received).load(Ordering::SeqCst) }, 1);
+    unsafe {
+        (*raw_capture).kinds.lock().unwrap().clear();
+    }
+
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER fail_sender_listener_delete
+         BEFORE DELETE ON sender_listener
+         BEGIN
+             SELECT RAISE(ABORT, 'injected delete failure');
+         END;",
+    )
+    .unwrap();
+
+    assert!(!listener.unsubscribe(&sub_topic));
+    assert_eq!(listener.last_error(), ErrorCode::Store);
+    assert!(
+        listener.list_subscriptions().contains(&sub_topic),
+        "subscription must remain after rollback"
+    );
+
+    assert!(sender.send_to(&sub_topic, b"during", true));
+    for _ in 0..200 {
+        if unsafe { (*raw_received).load(Ordering::SeqCst) } >= 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        unsafe { (*raw_received).load(Ordering::SeqCst) },
+        2,
+        "listener must keep receiving after failed unsubscribe"
+    );
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !unsafe { (*raw_capture).kinds.lock().unwrap() }
+            .iter()
+            .any(|(kind, topic, _)| *kind == LNR_PEER_UNSUBSCRIBED && topic == &sub_topic),
+        "LNR_PEER_UNSUBSCRIBED must not be emitted on rollback"
+    );
+
+    assert_eq!(
+        listener
+            .db
+            .lock()
+            .unwrap()
+            .get_addresses_of_topic(false, &sub_topic)
+            .unwrap()
+            .len(),
+        1,
+        "listener topic_addr cache must stay intact after rollback"
+    );
+    let mut inspect = crate::store::sqlite::Sqlite::new(&sender_name, db).unwrap();
+    inspect.set_source_topic(&sender_topic);
+    assert_eq!(
+        inspect
+            .get_addresses_of_topic(true, &sub_topic)
+            .unwrap()
+            .len(),
+        1,
+        "topic_addr row must stay intact after rollback"
+    );
+    assert!(
+        inspect
+            .get_listeners_of_sender()
+            .unwrap()
+            .iter()
+            .any(|(_, t)| t == &sub_topic),
+        "sender_listener route must stay intact after rollback"
+    );
+
+    conn.execute_batch("DROP TRIGGER fail_sender_listener_delete;")
+        .unwrap();
+    assert!(listener.unsubscribe(&sub_topic));
+    assert!(!listener.list_subscriptions().contains(&sub_topic));
+    let mut got_unsub = false;
+    for _ in 0..200 {
+        got_unsub = unsafe { (*raw_capture).kinds.lock().unwrap() }
+            .iter()
+            .any(|(kind, topic, _)| *kind == LNR_PEER_UNSUBSCRIBED && topic == &sub_topic);
+        if got_unsub {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        got_unsub,
+        "expected LNR_PEER_UNSUBSCRIBED after successful unsubscribe"
+    );
+    assert!(inspect
+        .get_addresses_of_topic(true, &sub_topic)
+        .unwrap()
+        .is_empty());
+    assert!(!inspect
+        .get_listeners_of_sender()
+        .unwrap()
+        .iter()
+        .any(|(_, t)| t == &sub_topic));
+
+    drop(inspect);
+    drop(conn);
+    drop(sender);
+    drop(listener);
+    unsafe {
+        drop(Box::from_raw(raw_capture));
+        drop(Box::from_raw(raw_received));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
 fn shared_sqlite_send_after_listener_restart_delivers() {
     let _run_lock = client_run_test_lock();
     let dir = std::env::temp_dir().join(format!(

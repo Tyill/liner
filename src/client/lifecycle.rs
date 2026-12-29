@@ -364,22 +364,16 @@ impl ClientRepr {
                 "you can't unsubscribe on internal channel topic",
             );
         }
-        if !unsubscribe_inner(
+        let Some(routes_err) = unsubscribe_inner(
             topic,
             &self.source_topic,
             &mut *self.db.lock().unwrap_or_else(|e| e.into_inner()),
             state.is_run,
             &mut state.listener,
             &mut state.subscriptions,
-        ) {
+        ) else {
             return client_fail!(state, ErrorCode::Store, "unsubscribe failed");
-        }
-        let routes_err = self
-            .db
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_listener_routes_for_topic(topic)
-            .err();
+        };
         if state.is_run {
             emit_internal_event(
                 state.is_run,
@@ -464,27 +458,33 @@ fn unsubscribe_inner(
     is_run: bool,
     listener: &mut Option<Listener>,
     subscriptions: &mut HashMap<i32, String>,
-) -> bool {
+) -> Option<Option<String>> {
     if topic == source_topic {
         print_error!("you can't unsubscribe on your own topic");
-        return false;
+        return None;
     }
     let topic_key = match db.get_topic_key(topic) {
         Ok(topic_key) => topic_key,
         Err(err) => {
             print_error!(&format!("{}", err));
-            return false;
+            return None;
         }
     };
-    if is_run {
-        if let Err(err) = db.unregist_topic(topic) {
-            print_error!(&format!("{}", err));
-            return false;
-        }
+    let routes_err = if is_run {
+        let err = match db.unregist_topic_and_remove_routes(topic) {
+            Ok(err) => err,
+            Err(err) => {
+                print_error!(&format!("{}", err));
+                return None;
+            }
+        };
         listener.as_mut().unwrap().unsubscribe(topic_key);
-    }
+        err
+    } else {
+        db.remove_listener_routes_for_topic(topic).err()
+    };
     subscriptions.remove(&topic_key);
-    true
+    Some(routes_err.map(|err| err.to_string()))
 }
 
 impl Drop for ClientRepr {
