@@ -128,8 +128,6 @@ impl<'a> MessageVecGuard<'a> {
 
 impl Drop for MessageVecGuard<'_> {
     fn drop(&mut self) {
-        for m in self.msgs.drain(..) {
-            m.free(self.mempool);
-        }
+        crate::message::Message::free_all(&mut self.msgs, self.mempool);
     }
 }

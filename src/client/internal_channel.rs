@@ -1,5 +1,130 @@
 use super::*;
 
+const INTERNAL_EVENT_MAGIC: [u8; 4] = *b"LNIC";
+const INTERNAL_EVENT_VERSION: u8 = 1;
+const INTERNAL_EVENT_HEADER_LEN: usize = 6; // magic (4) + version (1) + kind (1)
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum InternalEventKind {
+    ClientConnected = 1,
+    ClientDisconnected = 2,
+    Subscribed = 3,
+    Unsubscribed = 4,
+}
+
+impl InternalEventKind {
+    fn from_u8(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::ClientConnected),
+            2 => Some(Self::ClientDisconnected),
+            3 => Some(Self::Subscribed),
+            4 => Some(Self::Unsubscribed),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ClientConnected => "client_connected",
+            Self::ClientDisconnected => "client_disconnected",
+            Self::Subscribed => "subscribed",
+            Self::Unsubscribed => "unsubscribed",
+        }
+    }
+
+    fn status_kind(self) -> i32 {
+        match self {
+            Self::ClientConnected => LNR_PEER_CONNECTED,
+            Self::ClientDisconnected => LNR_PEER_DISCONNECTED,
+            Self::Subscribed => LNR_PEER_SUBSCRIBED,
+            Self::Unsubscribed => LNR_PEER_UNSUBSCRIBED,
+        }
+    }
+
+    fn has_addr(self) -> bool {
+        matches!(self, Self::ClientConnected | Self::Unsubscribed)
+    }
+
+    fn is_durable(self) -> bool {
+        // Durable for subscribe/unsubscribe: a fresh process may emit before TCP is up,
+        // and peers must clear sender_listener from "unsubscribed". Connect/disconnect
+        // stay best-effort to avoid filling the offline queue on teardown races.
+        matches!(self, Self::Subscribed | Self::Unsubscribed)
+    }
+}
+
+pub(super) struct InternalEvent<'a> {
+    pub(super) kind: InternalEventKind,
+    pub(super) client: &'a str,
+    pub(super) topic: &'a str,
+    pub(super) addr: &'a str,
+}
+
+fn push_len_str(out: &mut Vec<u8>, value: &str) -> Option<()> {
+    let len = u32::try_from(value.len()).ok()?;
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
+    Some(())
+}
+
+fn read_len_str<'a>(input: &mut &'a [u8]) -> Option<&'a str> {
+    if input.len() < 4 {
+        return None;
+    }
+    let len = u32::from_be_bytes(input[..4].try_into().unwrap()) as usize;
+    let rest = &input[4..];
+    if rest.len() < len {
+        return None;
+    }
+    let s = std::str::from_utf8(&rest[..len]).ok()?;
+    *input = &rest[len..];
+    Some(s)
+}
+
+/// Binary wire format for `__#internal_channel`:
+/// `magic ("LNIC", 4B) | version (1u8) | kind (1u8) | client (u32 BE + UTF-8) | topic (u32 BE + UTF-8) | addr (u32 BE + UTF-8)`.
+pub(super) fn encode_internal_event(
+    kind: InternalEventKind,
+    client: &str,
+    topic: &str,
+    addr: &str,
+) -> Option<Vec<u8>> {
+    let addr = if kind.has_addr() { addr } else { "" };
+    let cap = INTERNAL_EVENT_HEADER_LEN + 12 + client.len() + topic.len() + addr.len();
+    let mut out = Vec::with_capacity(cap);
+    out.extend_from_slice(&INTERNAL_EVENT_MAGIC);
+    out.push(INTERNAL_EVENT_VERSION);
+    out.push(kind as u8);
+    push_len_str(&mut out, client)?;
+    push_len_str(&mut out, topic)?;
+    push_len_str(&mut out, addr)?;
+    Some(out)
+}
+
+pub(super) fn decode_internal_event(data: &[u8]) -> Option<InternalEvent<'_>> {
+    if data.len() < INTERNAL_EVENT_HEADER_LEN {
+        return None;
+    }
+    if data[..4] != INTERNAL_EVENT_MAGIC || data[4] != INTERNAL_EVENT_VERSION {
+        return None;
+    }
+    let kind = InternalEventKind::from_u8(data[5])?;
+    let mut rest = &data[INTERNAL_EVENT_HEADER_LEN..];
+    let client = read_len_str(&mut rest)?;
+    let topic = read_len_str(&mut rest)?;
+    let addr = read_len_str(&mut rest)?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(InternalEvent {
+        kind,
+        client,
+        topic,
+        addr,
+    })
+}
+
 pub(super) fn emit_internal_event(
     is_run: bool,
     unique_name: &str,
@@ -9,23 +134,15 @@ pub(super) fn emit_internal_event(
     address_topic: &mut HashMap<String, TopicRoute>,
     db: &Arc<Mutex<dyn Store>>,
     sender: &mut Sender,
-    event: &str,
+    event: InternalEventKind,
     subscription_topic: Option<&str>,
 ) {
     if !is_run {
         return;
     }
     let topic_field = subscription_topic.unwrap_or(source_topic);
-    let mut value = serde_json::json!({
-        "event": event,
-        "client": unique_name,
-        "topic": topic_field,
-    });
-    if matches!(event, "client_connected" | "unsubscribed") {
-        let addr = published_listen_addr.unwrap_or("");
-        value["addr"] = serde_json::Value::String(addr.to_string());
-    }
-    let Ok(bytes) = serde_json::to_vec(&value) else {
+    let addr = published_listen_addr.unwrap_or("");
+    let Some(bytes) = encode_internal_event(event, unique_name, topic_field, addr) else {
         return;
     };
     let address = {
@@ -60,10 +177,7 @@ pub(super) fn emit_internal_event(
                 continue;
             }
         }
-        // Durable for subscribe/unsubscribe: a fresh process may emit before TCP is up,
-        // and peers must clear sender_listener from "unsubscribed". Connect/disconnect
-        // stay best-effort to avoid filling the offline queue on teardown races.
-        let durable = matches!(event, "subscribed" | "unsubscribed");
+        let durable = event.is_durable();
         let _ = sender.send_to(&addr, INTERNAL_CHANNEL_TOPIC, &bytes, durable);
     }
 }
@@ -102,24 +216,13 @@ pub(super) extern "C" fn client_receive_wrapper(
 }
 
 pub(super) fn apply_internal_channel_event(client: &ClientRepr, data: &[u8]) {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(data) else {
+    let Some(ev) = decode_internal_event(data) else {
         return;
     };
-    let Some(event) = value.get("event").and_then(|v| v.as_str()) else {
-        return;
-    };
-    let topic = value
-        .get("topic")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let peer = value
-        .get("client")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let peer_addr = value
-        .get("addr")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let event = ev.kind;
+    let topic = ev.topic;
+    let peer = ev.client;
+    let peer_addr = ev.addr;
     let pending_kind = {
         let mut guard = client.lock_state();
         let state = &mut *guard;
@@ -131,7 +234,7 @@ pub(super) fn apply_internal_channel_event(client: &ClientRepr, data: &[u8]) {
                 topic,
             );
             // Only the unsubscribing peer's route: other subscribers keep offline delivery.
-            if event == "unsubscribed" && !peer.is_empty() {
+            if event == InternalEventKind::Unsubscribed && !peer.is_empty() {
                 let _ = client
                     .db
                     .lock()
@@ -141,19 +244,22 @@ pub(super) fn apply_internal_channel_event(client: &ClientRepr, data: &[u8]) {
                 if let Some(sender) = state.sender.as_mut() {
                     sender.forget_routes_of_topic(topic);
                 }
-            } else if event == "subscribed" {
+            } else if event == InternalEventKind::Subscribed {
                 // A peer that subscribes again accepts the topic again: ask those that refused it.
                 if let Some(sender) = state.sender.as_mut() {
                     sender.topic_subscribed(topic);
                 }
-            } else if event == "client_connected" && !peer_addr.is_empty() {
+            } else if event == InternalEventKind::ClientConnected && !peer_addr.is_empty() {
                 if let Some(sender) = state.sender.as_mut() {
                     let mut db = client.db.lock().unwrap_or_else(|e| e.into_inner());
                     sender.ensure_peer_route(&mut *db, peer_addr, topic, peer);
                 }
             }
         }
-        if matches!(event, "client_connected" | "client_disconnected") {
+        if matches!(
+            event,
+            InternalEventKind::ClientConnected | InternalEventKind::ClientDisconnected
+        ) {
             let _ = refresh_address_topic_cache(
                 &mut state.address_topic,
                 &mut *client.db.lock().unwrap_or_else(|e| e.into_inner()),
@@ -161,19 +267,13 @@ pub(super) fn apply_internal_channel_event(client: &ClientRepr, data: &[u8]) {
             );
         }
         if related {
-            match event {
-                "client_connected" => Some(LNR_PEER_CONNECTED),
-                "client_disconnected" => Some(LNR_PEER_DISCONNECTED),
-                "subscribed" => Some(LNR_PEER_SUBSCRIBED),
-                "unsubscribed" => Some(LNR_PEER_UNSUBSCRIBED),
-                _ => None,
-            }
+            Some(event.status_kind())
         } else {
             None
         }
     };
     if let Some(kind) = pending_kind {
-        client.status_emitter.emit(kind, topic, peer, event);
+        client.status_emitter.emit(kind, topic, peer, event.as_str());
     }
 }
 

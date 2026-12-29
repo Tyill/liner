@@ -317,13 +317,12 @@ impl WriteStream {
         let written = self.unacked.len() + self.write_buf.message_count();
         self.unacked_count.written.store(written, Ordering::Release);
     }
-    /// Record the listener ACK; returns the unacked messages it covers (caller frees them).
-    fn apply_ack(&mut self, last_mess_number: u64) -> Vec<Message> {
+    /// Record the listener ACK; appends covered unacked messages to `out` (caller frees them).
+    fn apply_ack(&mut self, last_mess_number: u64, out: &mut Vec<Message>) {
         self.last_mess_number = last_mess_number;
         let acked = self.unacked.partition_point(|m| m.number_mess <= last_mess_number);
-        let drained = self.unacked.drain(..acked).collect();
+        out.extend(self.unacked.drain(..acked));
         self.sync_unacked_count();
-        drained
     }
 }
 

@@ -515,7 +515,8 @@ fn max_send_queue_counts_unacked_messages() {
         "unacked message must count toward max_send_queue"
     );
 
-    let mut freed = stream.apply_ack(1);
+    let mut freed = Vec::new();
+    stream.apply_ack(1, &mut freed);
     assert_eq!(freed.len(), 1);
     Message::free_all(&mut freed, &mempool);
     assert_eq!(slot_count_written(&unacked_count), 0);
@@ -611,7 +612,8 @@ fn write_stream_clears_at_least_once_after_confirmed_last_mess_number() {
     assert_eq!(unacked, vec![1, 2]);
 
     // Simulate confirmation from receiver (store update) covering only the first message.
-    let mut freed = stream.apply_ack(1);
+    let mut freed = Vec::new();
+    stream.apply_ack(1, &mut freed);
     assert_eq!(freed.iter().map(|m| m.number_mess).collect::<Vec<_>>(), vec![1]);
     Message::free_all(&mut freed, &mempool);
     let s = &stream;
@@ -895,7 +897,7 @@ fn pong_of_a_stream_with_unacked_is_read_by_the_poll_not_by_the_update() {
 
     std::io::Write::write_all(&mut live_client, hello::ping_frame()).unwrap();
     let was_waiting = streams[0].pong_wait_since;
-    update_last_mess_number(&mut streams, &ctx);
+    update_last_mess_number(&mut streams, &ctx, &mut Vec::new());
     assert_eq!(
         streams[0].pong_wait_since, was_waiting,
         "the update takes no socket: the pong is still in it"
@@ -929,6 +931,7 @@ fn update_last_mess_number_keeps_the_ping_wait_while_the_socket_is_silent() {
     update_last_mess_number(
         &mut streams,
         &test_ctx(db, messages.clone(), mempools.clone(), StatusEmitter::new()),
+        &mut Vec::new(),
     );
     let stream = &streams[0];
     assert_eq!(
@@ -1218,7 +1221,7 @@ fn closed_peer_is_reported_by_the_poll_for_every_stream_and_not_by_the_update() 
     let ctx = test_ctx(db, messages.clone(), mempools.clone(), StatusEmitter::new());
 
     // The update takes no socket: a closed peer is not its to see.
-    update_last_mess_number(&mut streams, &ctx);
+    update_last_mess_number(&mut streams, &ctx, &mut Vec::new());
     assert!(
         streams.iter().all(|s| !s.has_close_request),
         "the update does not see the peer's close"
@@ -1283,6 +1286,7 @@ fn peer_readable_requests_close_of_an_idle_stream_whose_peer_closed() {
     update_last_mess_number(
         &mut streams,
         &test_ctx(db.clone(), messages.clone(), mempools.clone(), StatusEmitter::new()),
+        &mut Vec::new(),
     );
     assert!(
         !streams[0].has_close_request,
@@ -2529,10 +2533,17 @@ fn update_last_mess_number_applies_the_ack_of_a_slot_to_its_own_slot_only() {
     // As the queue leaves them: every message of a slot is counted in the slot's count.
     slot_count_set_queued(&streams[0].unacked_count, 1);
     slot_count_set_queued(&streams[1].unacked_count, 2);
+    let mut free = Vec::with_capacity(4);
+    let cap_before = free.capacity();
+    let ptr_before = free.as_ptr();
     update_last_mess_number(
         &mut streams,
         &test_ctx(db, messages.clone(), mempools.clone(), StatusEmitter::new()),
+        &mut free,
     );
+    assert!(free.is_empty());
+    assert_eq!(free.capacity(), cap_before);
+    assert_eq!(free.as_ptr(), ptr_before);
 
     assert_eq!(streams[1].last_mess_number, 10);
     let ml = messages.lock().unwrap();
@@ -2570,6 +2581,7 @@ fn update_last_mess_number_spares_an_empty_slot_the_store_read() {
     update_last_mess_number(
         &mut streams,
         &test_ctx(db, messages, mempools, StatusEmitter::new()),
+        &mut Vec::new(),
     );
 
     assert_eq!(
@@ -2655,6 +2667,7 @@ fn poisoned_mempools_recovers_in_write_stream_and_ack() {
     update_last_mess_number(
         &mut streams,
         &test_ctx(db, messages.clone(), mempools.clone(), StatusEmitter::new()),
+        &mut Vec::new(),
     );
     assert!(
         streams[0].unacked.is_empty(),

@@ -23,7 +23,10 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
         // The ping step runs at most once per maintenance period: under load every send wakes
         // this loop, and the step costs a read on every open connection.
         let mut ping_turn_at = Instant::now();
-        let mut writable_ready: Vec<usize> = Vec::new();
+        let mut ready_gen: Vec<u32> = Vec::new();
+        let mut turn_gen: u32 = 0;
+        let mut any_close_requested = false;
+        let mut write_interest_dirty = false;
         let mut writable_work: Vec<usize> = Vec::new();
         // Messages for the pool after a write step: emptied by the step that has some, the
         // same vector for the whole run of the thread.
@@ -53,26 +56,41 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
             ctx.wake_pending.store(false, Ordering::SeqCst);
             // The clock of the turn: every timer of the loop.
             let now = Instant::now();
-            writable_ready.clear();
+            turn_gen = turn_gen.wrapping_add(1);
+            if turn_gen == 0 {
+                ready_gen.fill(0);
+                turn_gen = 1;
+            }
+            let mut did_connect_work = false;
             for event in &events {
                 let token = event.token();
                 if token == WAKE_TOKEN {
                     continue;
                 }
                 if token.0 >= CONNECT_TOKEN {
+                    did_connect_work = true;
                     if let Some(at) = connects.advance(token, &mut io, &mut streams, &ctx, now) {
                         retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
                     }
                     continue;
                 }
-                if event.is_writable() {
-                    writable_ready.push(token.0);
+                if event.is_writable() && token.0 < streams.len() {
+                    if token.0 >= ready_gen.len() {
+                        ready_gen.resize(streams.len(), 0);
+                    }
+                    ready_gen[token.0] = turn_gen;
                 }
                 if event.is_readable() || event.is_read_closed() || event.is_error() {
                     if let Some(stream) = streams.get_mut(token.0) {
                         peer_readable(stream, &ctx);
+                        if stream.has_close_request && !stream.is_closed {
+                            any_close_requested = true;
+                        }
                     }
                 }
+            }
+            if connects.next_deadline().is_some() {
+                did_connect_work = true;
             }
             if let Some(at) = connects.expire(&mut io, &mut streams, &ctx, now) {
                 // (`Option::min` is not it: it gives `None` when either side is `None`.)
@@ -81,6 +99,7 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
             if check_available_stream(&ctx.is_new_addr, now, &mut round_at)
                 || retry_at.is_some_and(|at| at <= now)
             {
+                did_connect_work = true;
                 // `start` returns the earliest retry left in the queue (the loop wakes for it);
                 // an address the round takes out of backoff is no longer waited for.
                 retry_at = connects.start(&mut io, &mut streams, &ctx, now);
@@ -91,6 +110,7 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
             writable_streams(&streams, &mut writable_work);
             // Whether a write step ran in this turn: then the scratch of the thread is in use.
             let mut stepped = false;
+            let turn_now = (!did_connect_work && writable_work.len() == 1).then_some(now);
             for n in 0..writable_work.len() {
                 let ix = writable_work[n];
                 let Some(stream) = streams.get_mut(ix) else {
@@ -100,28 +120,43 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
                 // the kernel reported it writable, avoiding EAGAIN spin on unrelated wakes.
                 let waiting_for_room =
                     io.write_interest.get(ix).copied().unwrap_or(false) && stream.is_active;
-                if waiting_for_room && !writable_ready.contains(&ix) {
+                if waiting_for_room && ready_gen.get(ix).copied().unwrap_or(0) != turn_gen {
                     continue;
                 }
-                write_slot(stream, &ctx, &mut scratch);
+                let was_active = stream.is_active;
+                write_slot_at(stream, &ctx, &mut scratch, turn_now);
+                if stream.is_active != was_active {
+                    write_interest_dirty = true;
+                }
+                if stream.has_close_request && !stream.is_closed {
+                    any_close_requested = true;
+                }
                 stepped = true;
             }
-            if timeout_update_last_mess_number(now, &mut ack_read_at){
-                update_last_mess_number(&mut streams, &ctx);
+            if timeout_update_last_mess_number(now, &mut ack_read_at) {
+                update_last_mess_number(&mut streams, &ctx, &mut scratch.free);
             }
-            check_streams_close(&mut streams, &ctx);
+            if any_close_requested {
+                check_streams_close(&mut streams, &ctx);
+                any_close_requested = false;
+                write_interest_dirty = true;
+            }
             if now.saturating_duration_since(ping_turn_at) >= MAINTENANCE {
                 // When to run the step is decided on the clock of the turn. The step reads
                 // the clock fresh: taken before the write steps and the store reads of the
                 // turn, it would send the next ping that much earlier than an interval after
                 // the last one.
                 ping_turn_at = Instant::now();
-                ping_idle_streams(&mut streams, ping_turn_at);
+                let (ping_close, ping_active) = ping_idle_streams(&mut streams, ping_turn_at);
+                any_close_requested |= ping_close;
+                write_interest_dirty |= ping_active;
                 if !stepped {
                     shrink_idle(&ctx, &mut scratch);
                 }
             }
-            sync_write_interest(&mut io, &mut streams);
+            if write_interest_dirty {
+                write_interest_dirty = !sync_write_interest(&mut io, &mut streams);
+            }
         }
     })) {
         ctx.is_alive.store(false, Ordering::Release);
@@ -209,7 +244,7 @@ impl WriteStream {
     /// go back to the head of the slot in order, to be persisted with the rest.
     pub(super) fn abort_pending(&mut self, ctx: &WriteCtx) {
         self.is_active = false;
-        let pending_mess = self.write_buf.take_messages();
+        let mut pending_mess = self.write_buf.take_messages();
         self.sync_unacked_count();
         if pending_mess.is_empty() {
             return;
@@ -219,13 +254,16 @@ impl WriteStream {
             slot_prepend(slot, pending_mess);
             slot_count_set_queued(&self.unacked_count, slot.len());
         } else {
+            drop(ml);
             print_error!(&format!("abort_pending: messages index out of bounds {}", self.ix));
-            match ctx.mempools.lock().unwrap_or_else(|e| e.into_inner()).get(self.ix) {
-                Some(mempool) => {
-                    for mess in pending_mess {
-                        mess.free(mempool);
-                    }
-                }
+            let mempool = ctx
+                .mempools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(self.ix)
+                .cloned();
+            match mempool {
+                Some(mempool) => Message::free_all(&mut pending_mess, &mempool),
                 None => print_error!(&format!("abort_pending: mempool index out of bounds {}", self.ix)),
             }
         }
@@ -234,8 +272,9 @@ impl WriteStream {
 
 /// Keeps the write interest of every socket equal to its state: a socket waits for room only
 /// while a frame is pending, the rest of the time it waits for the peer only.
-pub(super) fn sync_write_interest(io: &mut Io, streams: &mut WriteStreamList) {
+pub(super) fn sync_write_interest(io: &mut Io, streams: &mut WriteStreamList) -> bool {
     io.write_interest.resize(streams.len(), false);
+    let mut all_synced = true;
     for (ix, stream) in streams.iter_mut().enumerate() {
         let want = stream.is_active;
         if want == io.write_interest[ix] {
@@ -249,12 +288,15 @@ pub(super) fn sync_write_interest(io: &mut Io, streams: &mut WriteStreamList) {
             };
             if io.reregister(tcp, Token(ix), interest).is_ok() {
                 io.write_interest[ix] = want;
+            } else {
+                all_synced = false;
             }
         } else {
             // No socket: nothing is registered, so no writability interest either.
             io.write_interest[ix] = false;
         }
     }
+    all_synced
 }
 
 pub(super) fn check_available_stream(is_new_addr: &Arc<AtomicBool>, now: Instant, prev_time: &mut Instant)->bool{
@@ -285,7 +327,12 @@ pub(super) fn timeout_update_last_mess_number(now: Instant, prev_time: &mut Inst
 /// The listener's last acked number per connection, from the store: the messages it covers go
 /// back to their pool, the rest stays unacked, or in the slot for a later send. Runs on its
 /// own timeout ([`timeout_update_last_mess_number`]), not on the send path.
-pub(super) fn update_last_mess_number(streams: &mut WriteStreamList, ctx: &WriteCtx){
+pub(super) fn update_last_mess_number(
+    streams: &mut WriteStreamList,
+    ctx: &WriteCtx,
+    mess_for_free: &mut Vec<Message>,
+) {
+    debug_assert!(mess_for_free.is_empty());
     // No socket is read here: the poll reports the peer's close (`peer_readable`).
     for (ix, s) in streams.iter_mut().enumerate() {
         // Nothing of the slot waits for an ack: no store read and no queue lock. A message a
@@ -317,7 +364,7 @@ pub(super) fn update_last_mess_number(streams: &mut WriteStreamList, ctx: &Write
                 continue;
             }
         };
-        let mut mess_for_free = s.apply_ack(last_mess_number);
+        s.apply_ack(last_mess_number, mess_for_free);
         // The queue is not taken while its count says nothing was put there.
         if slot_count_queued(&s.unacked_count) != 0 {
             let mut mess_lock = ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
@@ -338,7 +385,7 @@ pub(super) fn update_last_mess_number(streams: &mut WriteStreamList, ctx: &Write
             // the copy is taken in a statement of its own: `ctx.mempools` is not held over the
             // freeing.
             match s.mempool.as_ref() {
-                Some(mempool) => Message::free_all(&mut mess_for_free, mempool),
+                Some(mempool) => Message::free_all(mess_for_free, mempool),
                 None => {
                     let mempool = ctx
                         .mempools
@@ -347,12 +394,13 @@ pub(super) fn update_last_mess_number(streams: &mut WriteStreamList, ctx: &Write
                         .get(ix)
                         .cloned();
                     match mempool {
-                        Some(mempool) => Message::free_all(&mut mess_for_free, &mempool),
+                        Some(mempool) => Message::free_all(mess_for_free, &mempool),
                         None => {
                             print_error!(&format!(
                                 "update_last_mess_number: mempool index out of bounds {}",
                                 ix
                             ));
+                            mess_for_free.clear();
                         }
                     }
                 }
@@ -780,9 +828,8 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
                     slot_prepend(slot, prev_unacked);
                     slot_count_set_queued(&addr.unacked_count, slot.len());
                 } else {
-                    for m in prev_unacked {
-                        m.free(&mempool);
-                    }
+                    drop(mess_lock);
+                    Message::free_all(&mut prev_unacked, &mempool);
                 }
             }
             print_error!(&format!("db.load_messages_for_sender, {} {}", addr.address, err));
@@ -1006,20 +1053,29 @@ impl Drop for WriteBatchGuard<'_> {
             slot_prepend(slot, recovered);
             slot_count_set_queued(self.count, slot.len());
         } else {
+            drop(ml);
             print_error!(&format!("write_stream: messages index out of bounds {}", self.ix));
-            for m in recovered {
-                m.free(self.mempool);
-            }
+            Message::free_all(&mut recovered, self.mempool);
         }
     }
 }
 
 /// One non-blocking step of writing through the data socket of a slot ([`step`]) on the
 /// scratch of the thread, with the thread's errors reported.
+#[cfg(test)]
 pub(super) fn write_slot(
     s: &mut WriteStream,
     ctx: &WriteCtx,
     scratch: &mut WriteScratch,
+) {
+    write_slot_at(s, ctx, scratch, None);
+}
+
+fn write_slot_at(
+    s: &mut WriteStream,
+    ctx: &WriteCtx,
+    scratch: &mut WriteScratch,
+    turn_now: Option<Instant>,
 ) {
     let env = StepEnv::from(ctx);
     let step = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1029,6 +1085,7 @@ pub(super) fn write_slot(
             &mut scratch.free,
             &mut scratch.buff,
             &mut scratch.batch,
+            turn_now,
         );
     }));
     if let Err(payload) = step {
@@ -1072,6 +1129,7 @@ pub(super) fn write_step(
         free,
         &mut VecDeque::new(),
         &mut VecDeque::new(),
+        None,
     );
 }
 
@@ -1086,6 +1144,7 @@ pub(super) fn write_stream(s: &mut WriteStream, ctx: &WriteCtx, free: &mut Vec<M
         free,
         &mut VecDeque::new(),
         &mut VecDeque::new(),
+        None,
     );
 }
 
@@ -1137,6 +1196,7 @@ fn step(
     free: &mut Vec<Message>,
     buff: &'_ mut VecDeque<Message>,
     batch: &'_ mut VecDeque<Message>,
+    turn_now: Option<Instant>,
 ) {
     if s.has_close_request || test_write_stream_paused(&s.address) {
         return;
@@ -1390,7 +1450,7 @@ fn step(
     s.last_send_mess_number = last_send_mess_number;
     // The clock of the turn is taken before the steps of the other slots: dated from it, the
     // first ping after a long turn would go out early by the length of the turn.
-    s.last_write = Instant::now();
+    s.last_write = turn_now.unwrap_or_else(Instant::now);
     s.is_active = !s.write_buf.is_empty();
     if is_shutdown {
         s.is_active = false;
@@ -1529,9 +1589,11 @@ fn write_frame(tcp_stream: &mut TcpStream, frame: &[u8], sent: &mut usize) -> st
 /// step is on the stream. `now` is the loop's clock.
 /// A connection that wrote nothing for a ping interval is pinged; a pong that does not come in
 /// time closes it. An idle one also gives back the buffer a burst of big frames grew.
-pub(super) fn ping_idle_streams(streams: &mut WriteStreamList, now: Instant) {
+pub(super) fn ping_idle_streams(streams: &mut WriteStreamList, now: Instant) -> (bool, bool) {
     let interval = Duration::from_millis(settings::SENDER_PING_INTERVAL_MS);
     let timeout = Duration::from_millis(settings::SENDER_PONG_TIMEOUT_MS);
+    let mut close_requested = false;
+    let mut activated = false;
     for stream in streams.iter_mut() {
         if stream.is_active || stream.has_close_request || stream.is_closed {
             continue;
@@ -1558,6 +1620,7 @@ pub(super) fn ping_idle_streams(streams: &mut WriteStreamList, now: Instant) {
                 }
             }
             stream.has_close_request = true;
+            close_requested = true;
             continue;
         }
         if now.saturating_duration_since(stream.last_write) < interval {
@@ -1574,10 +1637,17 @@ pub(super) fn ping_idle_streams(streams: &mut WriteStreamList, now: Instant) {
             }
             // The peer is not reading: a ping in part would corrupt the stream, so the rest
             // of it waits with the connection for room.
-            Some(Ok(false)) => stream.hold_ping(&ping, sent),
-            Some(Err(_)) | None => stream.has_close_request = true,
+            Some(Ok(false)) => {
+                stream.hold_ping(&ping, sent);
+                activated = true;
+            }
+            Some(Err(_)) | None => {
+                stream.has_close_request = true;
+                close_requested = true;
+            }
         }
     }
+    (close_requested, activated)
 }
 
 pub(super) fn check_streams_close(streams: &mut WriteStreamList, ctx: &WriteCtx){
@@ -1723,9 +1793,7 @@ pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
         }
     }
 
-    for m in to_free {
-        m.free(&mempool);
-    }
+    Message::free_all(&mut to_free, &mempool);
 }
 
 /// The store of a connection that dropped with messages in flight, against the listener's ack

@@ -152,7 +152,7 @@
 | `subscribed` | после **`subscribe`** в состоянии running | обновление кэша для **подписанного топика** |
 | `unsubscribed` | после **`unsubscribe`** в состоянии running | обновление кэша для топика (подписчиков нет ⇒ **`send_to`** не найдёт адрес после refresh) |
 
-Полезная нагрузка — JSON, например: `{"event":"subscribed","client":"peer_name","topic":"foo"}`.
+Полезная нагрузка — внутренний бинарный кадр: сигнатура **`LNIC`** (4 байта), версия **`1`** (1 байт), код события (1 байт: `1`=`client_connected`, `2`=`client_disconnected`, `3`=`subscribed`, `4`=`unsubscribed`), затем три UTF-8 строки с префиксом длины (`u32` big-endian): **`client`**, **`topic`** и **`addr`** (непустая только для `client_connected` и `unsubscribed`).
 
 **Типичная сеть (happy path):** продюсеру **не обязательно** вызывать **`refresh_address_topic`** перед каждым **`send_to`**, если пиры делают **`run`** или **`subscribe`**, пока продюсер уже работает — маршруты подтягиваются по этим событиям.
 

@@ -40,7 +40,7 @@ For operator / ops inspection without sending, use **`list_addresses(topic)`** (
 
 ### Internal channel (peer discovery)
 
-On **`run`**, each client auto-subscribes to **`__#internal_channel`**. The library exchanges JSON control events between peers and updates address caches **without** invoking the application receive callback. In the common case, senders do not need manual **`refresh_address_topic`** after peers **`run`** or **`subscribe`** at runtime. Edge cases are documented in [using-the-api.md](using-the-api.md).
+On **`run`**, each client auto-subscribes to **`__#internal_channel`**. The library exchanges compact binary control events (`LNIC` v1) between peers and updates address caches **without** invoking the application receive callback. In the common case, senders do not need manual **`refresh_address_topic`** after peers **`run`** or **`subscribe`** at runtime. Edge cases are documented in [using-the-api.md](using-the-api.md).
 
 You cannot subscribe or unsubscribe `__#internal_channel` through the public API (`LNR_ERR_INTERNAL_TOPIC`).
 

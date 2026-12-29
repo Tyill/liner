@@ -1724,9 +1724,66 @@ fn shared_sqlite_send_after_listener_restart_delivers() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn internal_channel_event_binary_roundtrip_and_rejects_malformed() {
+    for kind in [
+        InternalEventKind::ClientConnected,
+        InternalEventKind::ClientDisconnected,
+        InternalEventKind::Subscribed,
+        InternalEventKind::Unsubscribed,
+    ] {
+        let encoded =
+            encode_internal_event(kind, "peer_a", "topic_x", "127.0.0.1:9001").expect("encode");
+        let decoded = decode_internal_event(&encoded).expect("decode");
+        assert_eq!(decoded.kind, kind);
+        assert_eq!(decoded.client, "peer_a");
+        assert_eq!(decoded.topic, "topic_x");
+        if matches!(
+            kind,
+            InternalEventKind::ClientConnected | InternalEventKind::Unsubscribed
+        ) {
+            assert_eq!(decoded.addr, "127.0.0.1:9001");
+        } else {
+            assert_eq!(decoded.addr, "");
+        }
+
+        // Truncated payload is rejected.
+        assert!(decode_internal_event(&encoded[..encoded.len() - 1]).is_none());
+        // Trailing garbage byte is rejected.
+        let mut with_tail = encoded.clone();
+        with_tail.push(0);
+        assert!(decode_internal_event(&with_tail).is_none());
+    }
+
+    let valid = encode_internal_event(
+        InternalEventKind::Subscribed,
+        "peer_a",
+        "topic_x",
+        "",
+    )
+    .expect("encode");
+    // Bad magic.
+    let mut bad_magic = valid.clone();
+    bad_magic[0] ^= 0xff;
+    assert!(decode_internal_event(&bad_magic).is_none());
+    // Bad version.
+    let mut bad_version = valid.clone();
+    bad_version[4] = 99;
+    assert!(decode_internal_event(&bad_version).is_none());
+    // Unknown kind.
+    let mut bad_kind = valid.clone();
+    bad_kind[5] = 0;
+    assert!(decode_internal_event(&bad_kind).is_none());
+    // Invalid UTF-8 in client field.
+    let mut bad_utf8 = valid;
+    let first_str_offset = 6 + 4;
+    bad_utf8[first_str_offset] = 0xff;
+    assert!(decode_internal_event(&bad_utf8).is_none());
+}
+
 #[cfg(feature = "sqlite")]
 #[test]
-fn apply_internal_channel_event_ignores_invalid_json() {
+fn apply_internal_channel_event_ignores_invalid_payload() {
     let _run_lock = client_run_test_lock();
     let pid = std::process::id();
     let topic = format!("int_invalid_{pid}");
@@ -1738,8 +1795,9 @@ fn apply_internal_channel_event_ignores_invalid_json() {
     )
     .expect("client");
     assert!(client.run(recv_noop, UData::null()));
-    apply_internal_channel_event(&client, b"not-json");
-    apply_internal_channel_event(&client, br#"{"topic":"x"}"#);
+    apply_internal_channel_event(&client, b"not-a-valid-frame");
+    apply_internal_channel_event(&client, br#"{"event":"subscribed","topic":"x"}"#);
+    apply_internal_channel_event(&client, b"LNIC\x01\x09");
     drop(client);
 }
 
@@ -1766,10 +1824,14 @@ fn apply_internal_channel_event_unsubscribed_passes_peer_addr_to_store() {
     }
 
     // Event with addr removes only the matching peer's unnamed row.
-    apply_internal_channel_event(
-        &client,
-        br#"{"event":"unsubscribed","client":"peer1","topic":"news","addr":"127.0.0.1:1001"}"#,
-    );
+    let ev_with_addr = encode_internal_event(
+        InternalEventKind::Unsubscribed,
+        "peer1",
+        "news",
+        "127.0.0.1:1001",
+    )
+    .unwrap();
+    apply_internal_channel_event(&client, &ev_with_addr);
     let after_first = client.db.lock().unwrap().get_listeners_of_sender().unwrap();
     assert_eq!(
         after_first,
@@ -1779,11 +1841,10 @@ fn apply_internal_channel_event_unsubscribed_passes_peer_addr_to_store() {
         ]
     );
 
-    // Older peer event without addr removes named rows only and preserves unnamed rows.
-    apply_internal_channel_event(
-        &client,
-        br#"{"event":"unsubscribed","client":"peer2","topic":"news"}"#,
-    );
+    // Event without addr removes named rows only and preserves unnamed rows.
+    let ev_without_addr =
+        encode_internal_event(InternalEventKind::Unsubscribed, "peer2", "news", "").unwrap();
+    apply_internal_channel_event(&client, &ev_without_addr);
     let after_second = client.db.lock().unwrap().get_listeners_of_sender().unwrap();
     assert_eq!(
         after_second,
@@ -1836,7 +1897,7 @@ fn client_receive_wrapper_routes_internal_channel_without_user_cb() {
     let app_to = std::ffi::CString::new(topic.as_str()).unwrap();
     let from = std::ffi::CString::new("peer").unwrap();
     let internal_data =
-        br#"{"event":"subscribed","client":"peer","topic":"some_topic"}"#;
+        encode_internal_event(InternalEventKind::Subscribed, "peer", "some_topic", "").unwrap();
 
     unsafe {
         (*raw_called).store(false, Ordering::SeqCst);
@@ -2036,8 +2097,14 @@ fn status_cb_skips_unrelated_peer_events() {
     );
     assert!(client.run(recv_noop, UData::null()));
 
-    let payload = br#"{"event":"client_disconnected","client":"other","topic":"not_related_topic"}"#;
-    apply_internal_channel_event(&client, payload);
+    let payload = encode_internal_event(
+        InternalEventKind::ClientDisconnected,
+        "other",
+        "not_related_topic",
+        "",
+    )
+    .unwrap();
+    apply_internal_channel_event(&client, &payload);
     assert!(
         unsafe { (*raw).kinds.lock().unwrap().is_empty() },
         "unrelated peer events must not reach status callback"
@@ -2074,10 +2141,14 @@ fn status_cb_emits_related_peer_disconnect() {
     assert!(client.run(recv_noop, UData::null()));
     client.lock_state().related_topics.insert(peer_topic.clone());
 
-    let payload = format!(
-        r#"{{"event":"client_disconnected","client":"peer_x","topic":"{peer_topic}"}}"#
-    );
-    apply_internal_channel_event(&client, payload.as_bytes());
+    let payload = encode_internal_event(
+        InternalEventKind::ClientDisconnected,
+        "peer_x",
+        &peer_topic,
+        "",
+    )
+    .unwrap();
+    apply_internal_channel_event(&client, &payload);
     let events = unsafe { (*raw).kinds.lock().unwrap().clone() };
     assert!(
         events.iter().any(|(k, t, p)| {
@@ -5678,5 +5749,349 @@ fn set_status_cb_refused_after_run_and_stop_without_prior_install() {
         "set_status_cb must be refused after the first run even once stopped"
     );
     assert_eq!(client.last_error(), crate::error::ErrorCode::InvalidArg);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sender_resumes_promptly_after_would_block_backpressure() {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
+    const ROUNDS: usize = 8;
+    const FRAMES_PER_ROUND: usize = 48; // 48 * 512 KiB = 24 MiB > loopback TCP buffers
+    const PAYLOAD_LEN: usize = 512 * 1024;
+    const PAUSE_BEFORE_DRAIN: Duration = Duration::from_millis(20);
+    const MAX_TOTAL_GAP: Duration = Duration::from_millis(250);
+
+    struct RoundDone {
+        total_gap: Duration,
+        stalls: usize,
+    }
+
+    let _run_lock = client_run_test_lock();
+    let dir = std::env::temp_dir().join(format!(
+        "liner_bp_{}_{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_s = dir.join("s.sqlite");
+    let addr_s = format!(
+        "127.0.0.1:{}",
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    );
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_addr = peer.local_addr().unwrap().to_string();
+    peer.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (cmd_tx, cmd_rx) = mpsc::channel::<usize>();
+    let (done_tx, done_rx) = mpsc::channel::<RoundDone>();
+
+    let peer_thread = {
+        let (peer_addr, stop) = (peer_addr.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut tcp = loop {
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let Ok((mut tcp, _)) = peer.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut hello = vec![0u8; crate::hello::HELLO_FRAME_LEN];
+                if tcp.read_exact(&mut hello).is_err() {
+                    continue;
+                }
+                let mut ack = crate::hello::HelloAck::ok(7, "peer", &peer_addr).unwrap();
+                assert!(ack.push_topic(70, "t_bp"));
+                let mut wire = Vec::new();
+                ack.encode(&mut wire);
+                if tcp.write_all(&wire).is_err() {
+                    continue;
+                }
+                // `probe_peer` closes right after HelloAck; skip it and wait for the data stream.
+                let mut hdr = [0u8; 4];
+                if tcp.read_exact(&mut hdr).is_err() {
+                    continue;
+                }
+                let warmup_len = u32::from_be_bytes(hdr) as usize;
+                let mut warmup_body = vec![0u8; warmup_len];
+                tcp.read_exact(&mut warmup_body).unwrap();
+                tcp.set_nonblocking(true).unwrap();
+                break tcp;
+            };
+            ready_tx.send(()).unwrap();
+
+            let mut hdr = [0u8; 4];
+            let mut scratch = vec![0u8; 256 * 1024];
+            let mut hdr_pos = 0usize;
+            let mut rem = 0usize;
+            let mut cur_is_data = false;
+
+            while let Ok(expected_frames) = cmd_rx.recv() {
+                let mut got_frames = 0usize;
+                let mut stalls = 0usize;
+                let mut gap_start: Option<std::time::Instant> = None;
+                let mut round_gap = Duration::ZERO;
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+
+                while got_frames < expected_frames {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out draining backpressured frames ({got_frames}/{expected_frames})"
+                    );
+                    match tcp.read(&mut scratch) {
+                        Ok(0) => panic!("sender closed socket mid-drain"),
+                        Ok(n) => {
+                            if let Some(start) = gap_start.take() {
+                                round_gap += start.elapsed();
+                            }
+                            let mut off = 0usize;
+                            while off < n {
+                                if rem == 0 {
+                                    let need = 4 - hdr_pos;
+                                    let take = need.min(n - off);
+                                    hdr[hdr_pos..hdr_pos + take]
+                                        .copy_from_slice(&scratch[off..off + take]);
+                                    hdr_pos += take;
+                                    off += take;
+                                    if hdr_pos == 4 {
+                                        let len = u32::from_be_bytes(hdr) as usize;
+                                        hdr_pos = 0;
+                                        rem = len;
+                                        // Ping frames are tiny; data frames carry 512 KiB payloads.
+                                        cur_is_data = len > 64;
+                                    }
+                                } else {
+                                    let take = rem.min(n - off);
+                                    rem -= take;
+                                    off += take;
+                                    if rem == 0 && cur_is_data {
+                                        got_frames += 1;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            if gap_start.is_none() {
+                                stalls += 1;
+                                gap_start = Some(std::time::Instant::now());
+                            }
+                            std::thread::sleep(Duration::from_micros(200));
+                        }
+                        Err(err) => panic!("peer read failed: {err}"),
+                    }
+                }
+                done_tx
+                    .send(RoundDone {
+                        total_gap: round_gap,
+                        stalls,
+                    })
+                    .unwrap();
+            }
+        })
+    };
+
+    let sender = Client::new_sqlite(
+        "unique_bp_s",
+        "topic_bp_s",
+        &addr_s,
+        db_s.to_str().unwrap(),
+    )
+    .expect("sender");
+    assert!(sender.add_peer_addr(&peer_addr));
+    assert!(sender.run(recv_noop, UData::null()));
+
+    let warmup_sent = (0..200).any(|_| {
+        if sender.send_to("t_bp", b"init", false) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        false
+    });
+    assert!(warmup_sent, "the peer takes the route");
+    ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("warmup frame received");
+
+    let payload = vec![0xABu8; PAYLOAD_LEN];
+    let mut total_gap = Duration::ZERO;
+    let mut total_stalls = 0usize;
+    for _ in 0..ROUNDS {
+        for _ in 0..FRAMES_PER_ROUND {
+            assert!(sender.send_to("t_bp", &payload, false));
+        }
+        // Let the sender finish its current write turn and park in poll before draining.
+        std::thread::sleep(PAUSE_BEFORE_DRAIN);
+        cmd_tx.send(FRAMES_PER_ROUND).unwrap();
+        let res = done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("round drained");
+        total_stalls += res.stalls;
+        total_gap += res.total_gap;
+    }
+
+    drop(cmd_tx);
+    stop.store(true, Ordering::SeqCst);
+    drop(sender);
+    peer_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        total_gap < MAX_TOTAL_GAP,
+        "sender waited {total_gap:?} across {total_stalls} read stalls in {ROUNDS} rounds (expected < {MAX_TOTAL_GAP:?}; WRITABLE interest missing?)"
+    );
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sender_closes_connection_when_pong_times_out() {
+    use std::io::{Read, Write};
+
+    let _run_lock = client_run_test_lock();
+    let dir = std::env::temp_dir().join(format!(
+        "liner_nopong_{}_{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_s = dir.join("s.sqlite");
+    let addr_s = format!(
+        "127.0.0.1:{}",
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    );
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let peer_addr = peer.local_addr().unwrap().to_string();
+    peer.set_nonblocking(true).unwrap();
+    let data_closed = Arc::new(Mutex::new(None::<(usize, Duration)>));
+    let stop = Arc::new(AtomicBool::new(false));
+    let peer_thread = {
+        let (data_closed, stop, peer_addr) =
+            (data_closed.clone(), stop.clone(), peer_addr.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let Ok((mut tcp, _)) = peer.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                tcp.set_read_timeout(Some(Duration::from_millis(500)))
+                    .unwrap();
+                let mut hello = vec![0u8; crate::hello::HELLO_FRAME_LEN];
+                if tcp.read_exact(&mut hello).is_err() {
+                    continue;
+                }
+                let mut ack = crate::hello::HelloAck::ok(7, "peer", &peer_addr).unwrap();
+                assert!(ack.push_topic(70, "t_nopong"));
+                let mut wire = Vec::new();
+                ack.encode(&mut wire);
+                if tcp.write_all(&wire).is_err() {
+                    continue;
+                }
+                let _ = tcp.set_nonblocking(true);
+                let accepted_at = std::time::Instant::now();
+                let mut total_bytes = 0usize;
+                let mut pings = 0usize;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Never reply to pings: sender must close the data connection on pong timeout.
+                while !stop.load(Ordering::SeqCst) {
+                    if buf.len() >= 4 {
+                        let len = u32::from_be_bytes(buf[..4].try_into().unwrap()) as usize;
+                        if buf.len() >= 4 + len {
+                            if buf[..4 + len] == *crate::hello::ping_frame() {
+                                pings += 1;
+                            }
+                            buf.drain(..4 + len);
+                            continue;
+                        }
+                    }
+                    match tcp.read(&mut chunk) {
+                        Ok(0) => {
+                            // `probe_peer` closes with 0 bytes right after HelloAck.
+                            if total_bytes > 0 {
+                                let mut slot =
+                                    data_closed.lock().unwrap_or_else(|e| e.into_inner());
+                                if slot.is_none() {
+                                    *slot = Some((pings, accepted_at.elapsed()));
+                                }
+                            }
+                            break;
+                        }
+                        Ok(n) => {
+                            total_bytes += n;
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        })
+    };
+
+    let sender = Client::new_sqlite(
+        "unique_nopong_s",
+        "topic_nopong_s",
+        &addr_s,
+        db_s.to_str().unwrap(),
+    )
+    .expect("sender");
+    assert!(sender.add_peer_addr(&peer_addr));
+    assert!(sender.run(recv_noop, UData::null()));
+
+    let taken = (0..200).any(|_| {
+        if sender.send_to("t_nopong", b"alo", false) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        false
+    });
+    assert!(taken, "the peer takes the route");
+
+    let limit = Duration::from_millis(
+        crate::settings::SENDER_PING_INTERVAL_MS + crate::settings::SENDER_PONG_TIMEOUT_MS,
+    ) + Duration::from_secs(3);
+    let deadline = std::time::Instant::now() + limit;
+    while data_closed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_none()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let closed = *data_closed.lock().unwrap_or_else(|e| e.into_inner());
+
+    stop.store(true, Ordering::SeqCst);
+    drop(sender);
+    peer_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (pings, closed_after) = closed.unwrap_or_else(|| {
+        panic!("sender did not close the data connection within {limit:?} despite missing pongs")
+    });
+    assert!(
+        pings >= 1,
+        "data connection closed after {closed_after:?} before any ping was sent"
+    );
+    let min_timeout = Duration::from_millis(crate::settings::SENDER_PONG_TIMEOUT_MS);
+    assert!(
+        closed_after >= min_timeout,
+        "data connection closed after {closed_after:?} (< {min_timeout:?} pong timeout)"
+    );
 }
 

@@ -174,7 +174,7 @@ impl ClientRepr {
             &mut state.address_topic,
             &self.db,
             state.sender.as_mut().unwrap(),
-            "client_connected",
+            InternalEventKind::ClientConnected,
             None,
         );
 
@@ -248,7 +248,7 @@ impl ClientRepr {
                         &mut state.address_topic,
                         &self.db,
                         sender,
-                        "client_disconnected",
+                        InternalEventKind::ClientDisconnected,
                         None,
                     );
                 }
@@ -315,7 +315,7 @@ impl ClientRepr {
                 &mut state.address_topic,
                 &self.db,
                 state.sender.as_mut().unwrap(),
-                "subscribed",
+                InternalEventKind::Subscribed,
                 Some(topic),
             );
         }
@@ -373,7 +373,7 @@ impl ClientRepr {
                 &mut state.address_topic,
                 &self.db,
                 state.sender.as_mut().unwrap(),
-                "unsubscribed",
+                InternalEventKind::Unsubscribed,
                 Some(topic),
             );
         }

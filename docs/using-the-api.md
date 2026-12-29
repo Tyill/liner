@@ -152,7 +152,7 @@ Every running client is subscribed to the reserved topic **`__#internal_channel`
 | `subscribed` | after **`subscribe`** while running | refresh cache for the **subscribed topic** |
 | `unsubscribed` | after **`unsubscribe`** while running | refresh cache for that topic (no subscribers left ⇒ **`send_to`** fails after refresh) |
 
-Payloads are JSON, for example: `{"event":"subscribed","client":"peer_name","topic":"foo"}`.
+Payloads use an internal binary frame: magic **`LNIC`** (4 bytes), version **`1`** (1 byte), event kind (1 byte: `1`=`client_connected`, `2`=`client_disconnected`, `3`=`subscribed`, `4`=`unsubscribed`), followed by length-prefixed (`u32` big-endian) UTF-8 strings **`client`**, **`topic`**, and **`addr`** (non-empty only for `client_connected` and `unsubscribed`).
 
 **Typical mesh (happy path):** a producer does **not** need **`refresh_address_topic`** before every **`send_to`** when peers **`run`** or **`subscribe`** while the producer is already running — peers learn each other’s routes via these events.
 
