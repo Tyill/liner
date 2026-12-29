@@ -46,7 +46,6 @@ fn route_label(topic: &RouteTopic) -> String {
 struct PeerWire{
     connection_key: i32,
     topics: HashMap<String, i32>, // topic -> key in the listener's store
-    topic_keys: Arc<TopicKeys>, // topic -> key in the sender's store
     /// sender's key -> listener's key, rebuilt when `topic_keys` grows. Kept behind the
     /// wire's own lock: a batch reads a snapshot of it ([`PeerWire::topic_map`]).
     topic_map: TopicMap,
@@ -70,6 +69,15 @@ impl TopicKeys{
         let mut map = self.lock();
         map.entry(topic.to_owned()).or_insert(key);
         self.len.store(map.len(), Ordering::Release);
+    }
+
+    /// The local name of the topic stored under `local_key`; `None` for a key that is not a
+    /// topic of this store.
+    fn topic_name(&self, local_key: i32) -> Option<String> {
+        self.lock()
+            .iter()
+            .find(|(_, key)| **key == local_key)
+            .map(|(topic, _)| topic.clone())
     }
 }
 
@@ -96,11 +104,10 @@ impl TopicMap{
 }
 
 impl PeerWire{
-    fn new(ack: &HelloAck, topic_keys: Arc<TopicKeys>) -> PeerWire{
+    fn new(ack: &HelloAck) -> PeerWire{
         PeerWire{
             connection_key: ack.key,
             topics: ack.topics.iter().map(|(key, topic)| (topic.clone(), *key)).collect(),
-            topic_keys,
             topic_map: TopicMap{ built_for: 0, map: Arc::from(Vec::new()) },
         }
     }
@@ -114,10 +121,10 @@ impl PeerWire{
     /// peer did not list. Sender's key -> the peer's key, for the topics the peer listed.
     /// Rebuilt when a topic was added to `topic_keys` since the previous take. A snapshot:
     /// the caller holds the wire only to take it, and reads it for the whole batch.
-    fn topic_map(&mut self) -> TopicMap{
-        let keys_len = self.topic_keys.len.load(Ordering::Acquire);
+    fn topic_map(&mut self, topic_keys: &TopicKeys) -> TopicMap{
+        let keys_len = topic_keys.len.load(Ordering::Acquire);
         if self.topic_map.built_for != keys_len{
-            let local = self.topic_keys.lock();
+            let local = topic_keys.lock();
             let mut map: Vec<(i32, i32)> = local
                 .iter()
                 .filter_map(|(topic, key)| self.topics.get(topic).map(|peer| (*key, *peer)))
@@ -129,16 +136,6 @@ impl PeerWire{
             self.topic_map.built_for = local.len();
         }
         self.topic_map.clone()
-    }
-
-    /// The local name of the topic stored under `local_key`; `None` for a key that is not a
-    /// topic of this store.
-    fn topic_name(&self, local_key: i32) -> Option<String> {
-        self.topic_keys
-            .lock()
-            .iter()
-            .find(|(_, key)| **key == local_key)
-            .map(|(topic, _)| topic.clone())
     }
 }
 
@@ -576,7 +573,7 @@ struct WriteCtx {
     /// The thread is down (panicked, or never started): sends are refused.
     is_alive: Arc<AtomicBool>,
     /// listener_topic -> key in the sender's store.
-    topic_keys: Arc<TopicKeys>,
+    topic_keys: TopicKeys,
     /// Every connection opens with this hello; the listener answers with the wire keys.
     hello_frame: Vec<u8>,
     /// Hello-acks of the connected peers; a route serves only a topic its peer listed.
@@ -603,7 +600,7 @@ impl WriteCtx {
             is_new_addr: AtomicBool::new(false),
             is_close: AtomicBool::new(false),
             is_alive: Arc::new(AtomicBool::new(true)),
-            topic_keys: Arc::new(TopicKeys{ map: Mutex::new(HashMap::new()), len: std::sync::atomic::AtomicUsize::new(0) }),
+            topic_keys: TopicKeys::default(),
             hello_frame,
             peers: PeerTables::default(),
             status_emitter,

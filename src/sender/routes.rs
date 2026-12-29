@@ -439,7 +439,7 @@ impl Sender {
                     // stale and is replaced by its own reconnect.
                     return RouteCheck::Unreachable;
                 }
-                *wire.lock().unwrap_or_else(|e| e.into_inner()) = PeerWire::new(&ack, self.ctx.topic_keys.clone());
+                *wire.lock().unwrap_or_else(|e| e.into_inner()) = PeerWire::new(&ack);
                 self.ctx.peers.wire_changed();
                 self.ctx.peers.refused.lock().unwrap_or_else(|e| e.into_inner()).retain(|(slot, _), _| *slot != ix);
                 RouteCheck::Ready

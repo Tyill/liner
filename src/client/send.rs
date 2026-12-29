@@ -598,7 +598,7 @@ pub(super) fn get_address_topic(
 /// route is checked once more.
 pub(super) fn ensure_peer_route(
     sender: &mut Sender,
-    db: &Arc<Mutex<dyn Store>>,
+    db: &Mutex<dyn Store>,
     address_topic: &mut HashMap<String, TopicRoute>,
     topic: &str,
     addr: &str,

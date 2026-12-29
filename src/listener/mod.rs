@@ -168,10 +168,10 @@ impl PeerSlot {
 /// index for the life of the listener. The receive thread works on a snapshot of the list: one
 /// take of the lock per pass, none per slot and none while `receive_cb` runs.
 struct PeerSlots {
-    /// Bumped under `list` after every append so `receive_thread` can keep a cached snapshot
+    /// Bumped under `list` after every append so `receive_thread` can keep a cached prefix
     /// without locking `list` or cloning/dropping `Arc`s when the peer list has not changed.
     gen: std::sync::atomic::AtomicU64,
-    list: Mutex<Arc<[Arc<PeerSlot>]>>,
+    list: Mutex<Vec<Arc<PeerSlot>>>,
     /// Slots with frames queued for `receive_thread`: the thread asks this before it sleeps,
     /// instead of walking every slot. A queue counts once, however many flushes went into it
     /// before it was taken.
@@ -192,12 +192,12 @@ impl PeerSlots {
         let slots: Vec<Arc<PeerSlot>> = slots.into_iter().collect();
         Self {
             gen: std::sync::atomic::AtomicU64::new(0),
-            list: Mutex::new(slots.into()),
+            list: Mutex::new(slots),
             pending: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Arc<[Arc<PeerSlot>]>>> {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Vec<Arc<PeerSlot>>>> {
         self.list.lock()
     }
 
@@ -206,30 +206,32 @@ impl PeerSlots {
         self.list.is_poisoned()
     }
 
-    /// Appends a slot. The list is copied: a snapshot taken earlier keeps the slots it has.
+    /// Appends a slot in place; readers keep their own cached prefix.
     fn push(&self, slot: Arc<PeerSlot>) {
         let mut list = self.lock().unwrap_or_else(|e| e.into_inner());
-        let mut grown: Vec<Arc<PeerSlot>> = list.iter().cloned().collect();
-        grown.push(slot);
-        *list = grown.into();
-        // Release after replacing `*list` so an Acquire load seeing this generation observes
-        // the appended slot when `snapshot_with_gen` is skipped.
+        list.push(slot);
+        // Release after appending to `*list` so an Acquire load seeing this generation observes
+        // the appended slot when `snapshot_if_stale` skips locking.
         self.gen.fetch_add(1, Ordering::Release);
     }
 
     #[cfg(test)]
-    fn snapshot(&self) -> Arc<[Arc<PeerSlot>]> {
+    fn snapshot(&self) -> Vec<Arc<PeerSlot>> {
         self.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    fn snapshot_with_gen(&self) -> (Arc<[Arc<PeerSlot>]>, u64) {
+    fn snapshot_with_gen(&self) -> (Vec<Arc<PeerSlot>>, u64) {
         let list = self.lock().unwrap_or_else(|e| e.into_inner());
         (list.clone(), self.gen.load(Ordering::Acquire))
     }
 
-    fn snapshot_if_stale<'a>(&self, cache: &'a mut (Arc<[Arc<PeerSlot>]>, u64)) -> &'a [Arc<PeerSlot>] {
+    fn snapshot_if_stale<'a>(&self, cache: &'a mut (Vec<Arc<PeerSlot>>, u64)) -> &'a [Arc<PeerSlot>] {
         if self.gen.load(Ordering::Acquire) != cache.1 {
-            *cache = self.snapshot_with_gen();
+            let list = self.lock().unwrap_or_else(|e| e.into_inner());
+            if list.len() > cache.0.len() {
+                cache.0.extend(list[cache.0.len()..].iter().cloned());
+            }
+            cache.1 = self.gen.load(Ordering::Acquire);
         }
         &cache.0
     }
@@ -303,14 +305,14 @@ impl TopicTable {
         let mut topics: Vec<(i32, Arc<CString>)> =
             map.iter().map(|(key, topic)| (*key, topic.clone())).collect();
         topics.sort_unstable_by_key(|(key, _)| *key);
-        (topics.into(), self.gen.load(Ordering::Relaxed))
+        (topics, self.gen.load(Ordering::Relaxed))
     }
 }
 
 /// The receive thread's copy of [`TopicTable`], by key. A copy goes stale while an earlier
 /// `receive_cb` runs, and the slots appended since are visited by the same `do_receive_cb` call: a key
 /// missing from the copy is looked up in the table itself before its frame is dropped.
-type TopicCopy = Arc<[(i32, Arc<CString>)]>;
+type TopicCopy = Vec<(i32, Arc<CString>)>;
 
 struct TopicCache {
     /// The copy, by key: looked up by halving, and a topic is borrowed, not cloned per frame.

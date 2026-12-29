@@ -3949,9 +3949,10 @@ fn flush_received_messages_skips_lock_when_awake_and_wakes_when_sleeping() {
 
 #[test]
 fn peer_slots_snapshot_if_stale_skips_lock_and_refreshes_on_push() {
-    let peers = PeerSlots::from_slots(vec![PeerSlot::new(1, "a")]);
+    let first = PeerSlot::new(1, "a");
+    let peers = PeerSlots::from_slots(vec![first.clone()]);
     let mut cache = peers.snapshot_with_gen();
-    let ptr1 = Arc::as_ptr(&cache.0);
+    let ptr1 = cache.0.as_ptr();
 
     // Holding list.lock() on this thread proves snapshot_if_stale does not acquire it
     // while gen is unchanged.
@@ -3960,19 +3961,19 @@ fn peer_slots_snapshot_if_stale_skips_lock_and_refreshes_on_push() {
         let snap = peers.snapshot_if_stale(&mut cache);
         assert_eq!(snap.len(), 1);
         assert_eq!(snap[0].connection_key, 1);
-        assert_eq!(Arc::as_ptr(&cache.0), ptr1);
+        assert_eq!(cache.0.as_ptr(), ptr1);
     }
 
     peers.push(PeerSlot::new(2, "b"));
     let snap2 = peers.snapshot_if_stale(&mut cache);
     assert_eq!(snap2.len(), 2);
     assert_eq!((snap2[0].connection_key, snap2[1].connection_key), (1, 2));
-    let ptr2 = Arc::as_ptr(&cache.0);
-    assert_ne!(ptr2, ptr1);
+    assert!(Arc::ptr_eq(&snap2[0], &first));
+    let ptr2 = cache.0.as_ptr();
 
     let _guard = peers.list.lock().unwrap();
     let snap3 = peers.snapshot_if_stale(&mut cache);
     assert_eq!(snap3.len(), 2);
-    assert_eq!(Arc::as_ptr(&cache.0), ptr2);
+    assert_eq!(cache.0.as_ptr(), ptr2);
 }
 

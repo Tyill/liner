@@ -132,7 +132,7 @@ pub(super) fn emit_internal_event(
     // Must be the published (advertised) listen address stored in topic_addr / sender_listener.
     published_listen_addr: Option<&str>,
     address_topic: &mut HashMap<String, TopicRoute>,
-    db: &Arc<Mutex<dyn Store>>,
+    db: &Mutex<dyn Store>,
     sender: &mut Sender,
     event: InternalEventKind,
     subscription_topic: Option<&str>,

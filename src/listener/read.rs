@@ -276,13 +276,13 @@ pub(super) fn timeout_update_last_mess_number(ctime: u64, prev_time: &mut u64)->
 }
 
 pub(super) fn update_last_mess_number(peers: &PeerSlots,
-                           peer_cache: &mut (Arc<[Arc<PeerSlot>]>, u64),
-                           db: &Arc<Mutex<dyn Store>>,
+                           peer_cache: &mut (Vec<Arc<PeerSlot>>, u64),
+                           db: &Mutex<dyn Store>,
                            status_emitter: &StatusEmitter,
                            is_close: &AtomicBool){
     let snapshot = peers.snapshot_if_stale(peer_cache);
     // (slot, ack saved, ack to save, epoch)
-    let mut updates: Vec<(Arc<PeerSlot>, u64, u64, u64)> = Vec::new();
+    let mut updates: Vec<(&PeerSlot, u64, u64, u64)> = Vec::new();
     for slot in snapshot.iter() {
         let state = slot.state.lock().unwrap_or_else(|e| e.into_inner());
         if slot.connection_key >= 0
@@ -290,7 +290,7 @@ pub(super) fn update_last_mess_number(peers: &PeerSlots,
             && state.last_mess_num_saved < state.last_mess_num
         {
             updates.push((
-                slot.clone(),
+                slot.as_ref(),
                 state.last_mess_num_saved,
                 state.last_mess_num,
                 state.epoch,
@@ -301,11 +301,11 @@ pub(super) fn update_last_mess_number(peers: &PeerSlots,
         return;
     }
     // (slot, epoch, written ack or `None` when the store was reset under us)
-    let mut succeeded: Vec<(Arc<PeerSlot>, u64, Option<u64>)> = Vec::with_capacity(updates.len());
+    let mut succeeded: Vec<(&PeerSlot, u64, Option<u64>)> = Vec::with_capacity(updates.len());
     // Store errors, reported after the store lock is released with no status deferral left on
     // this thread: the log callback may call back into the store, and a status it raises is
     // delivered at once.
-    let mut failed: Vec<(Arc<PeerSlot>, String)> = Vec::new();
+    let mut failed: Vec<(&PeerSlot, String)> = Vec::new();
     {
         let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
         for (slot, saved, last_mess_num, epoch) in updates {

@@ -18,12 +18,12 @@ pub(super) fn advances_ack_cursor(listener_topic_key: i32, internal_topic_key: i
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn do_receive_cb(peers: &PeerSlots,
-                 peer_cache: &mut (Arc<[Arc<PeerSlot>]>, u64),
+                 peer_cache: &mut (Vec<Arc<PeerSlot>>, u64),
                  listener_topic: &super::TopicTable,
                  topic_cache: &mut super::TopicCache,
                  internal_topic_key: &AtomicI32,
                  is_close: &AtomicBool,
-                 db: Option<&Arc<Mutex<dyn Store>>>,
+                 db: Option<&Mutex<dyn Store>>,
                  status_emitter: Option<&StatusEmitter>,
                  receive_cb: UCbackIntern,
                  buff_data: &mut Vec<u8>,
@@ -176,7 +176,7 @@ pub(super) fn drop_oversized_frame(
     epoch: u64,
     ack_num: u64,
     number_mess: u64,
-    db: Option<&Arc<Mutex<dyn Store>>>,
+    db: Option<&Mutex<dyn Store>>,
     status_emitter: Option<&StatusEmitter>,
     is_close: &AtomicBool,
 ) {

@@ -2054,7 +2054,7 @@ fn hello_ack_of_another_session_leaves_the_live_connection_alone() {
     // The live connection is of the session with key 7; it never listed `new`.
     let mut old = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
     assert!(old.push_topic(70, "old"));
-    let live = Arc::new(Mutex::new(PeerWire::new(&old, sender.ctx.topic_keys.clone())));
+    let live = Arc::new(Mutex::new(PeerWire::new(&old)));
     sender.ctx.peers.connected(0, &addr, &old, &live);
     sender.addrs_for.insert(addr.clone(), 0);
 
@@ -2226,7 +2226,7 @@ fn sender_with_listed_peers(name: &str, peers: usize) -> (Sender, Vec<String>) {
         sender.peer_mempools.push(Arc::new(Mutex::new(Mempool::new())));
         sender.ctx.messages.lock().unwrap().push(VecDeque::new());
         sender.add_topic_key("t_peer", 70);
-        let wire = Arc::new(Mutex::new(PeerWire::new(&ack, sender.ctx.topic_keys.clone())));
+        let wire = Arc::new(Mutex::new(PeerWire::new(&ack)));
         sender.ctx.peers.connected(ix, &addr, &ack, &wire);
         addrs.push(addr);
     }
@@ -2280,7 +2280,7 @@ fn a_dropped_route_is_logged_without_the_refused_lock() {
     // The peer lists `t_peer`, not `t_gone`.
     let mut ack = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
     assert!(ack.push_topic(70, "t_peer"));
-    let wire = Arc::new(Mutex::new(PeerWire::new(&ack, ctx.topic_keys.clone())));
+    let wire = Arc::new(Mutex::new(PeerWire::new(&ack)));
     crate::log::set_log_cb(Some(on_log), UData(std::ptr::from_ref(&ctx) as *mut libc::c_void));
     let _restore = RestoreLogCb;
 
@@ -2309,7 +2309,7 @@ fn listed_cache_follows_a_new_connection_of_the_slot() {
     let mut ack = crate::hello::HelloAck::ok(9, "peer", "127.0.0.1:1").unwrap();
     assert!(ack.push_topic(80, "other"));
     sender.add_topic_key("other", 80);
-    let wire = Arc::new(Mutex::new(PeerWire::new(&ack, sender.ctx.topic_keys.clone())));
+    let wire = Arc::new(Mutex::new(PeerWire::new(&ack)));
     sender.ctx.peers.connected(0, &addrs[0], &ack, &wire);
 
     let again = sender.prepare_route(&addrs[0], "t_peer").expect("the route is prepared");
@@ -2353,7 +2353,7 @@ fn peer_keys_are_taken_again_for_a_topic_key_added_after_the_first_batch() {
     let mut ack = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
     assert!(ack.push_topic(70, "t_peer"));
     assert!(ack.push_topic(80, "other"));
-    let wire = Arc::new(Mutex::new(PeerWire::new(&ack, sender.ctx.topic_keys.clone())));
+    let wire = Arc::new(Mutex::new(PeerWire::new(&ack)));
     sender.ctx.peers.connected(0, addr, &ack, &wire);
 
     let events = Box::new(Mutex::new(Vec::<(i32, String, String, String)>::new()));
@@ -2444,7 +2444,7 @@ fn listed_cache_follows_a_hello_ack_that_replaces_the_wire_of_the_slot() {
     });
     let mut old = crate::hello::HelloAck::ok(7, "peer", "127.0.0.1:1").unwrap();
     assert!(old.push_topic(70, "old"));
-    let live = Arc::new(Mutex::new(PeerWire::new(&old, sender.ctx.topic_keys.clone())));
+    let live = Arc::new(Mutex::new(PeerWire::new(&old)));
     sender.ctx.peers.connected(0, &addr, &old, &live);
     sender.addrs_for.insert(addr.clone(), 0);
     sender.add_topic_key("old", 70);
@@ -3199,10 +3199,10 @@ fn write_buffer_shrinks_once_the_connection_is_idle() {
 /// topic the peer did not list has no mapping; a new topic of the store rebuilds the map.
 #[test]
 fn peer_wire_maps_local_topic_keys_to_the_peer_keys() {
-    let topic_keys = Arc::new(TopicKeys {
+    let topic_keys = TopicKeys {
         map: Mutex::new(HashMap::new()),
         len: std::sync::atomic::AtomicUsize::new(0),
-    });
+    };
     let listed = |step: i32| step % 2 == 0;
     let local_key = |step: i32| (step * 977) % 4099 + 1;
     for step in 0..64 {
@@ -3215,11 +3215,10 @@ fn peer_wire_maps_local_topic_keys_to_the_peer_keys() {
     let mut wire = PeerWire {
         connection_key: 3,
         topics,
-        topic_keys,
         topic_map: TopicMap { built_for: 0, map: Arc::from(Vec::new()) },
     };
 
-    let map = wire.topic_map();
+    let map = wire.topic_map(&topic_keys);
     for step in 0..64 {
         assert_eq!(
             map.get(local_key(step)),
@@ -3229,9 +3228,9 @@ fn peer_wire_maps_local_topic_keys_to_the_peer_keys() {
     }
     assert_eq!(map.get(4099), None, "a key that is not a topic of this store");
     // Nothing was added to the store: the same snapshot, the table is not built again.
-    assert!(Arc::ptr_eq(&map.map, &wire.topic_map().map));
-    wire.topic_keys.get_or_insert("later", 4099);
-    let rebuilt = wire.topic_map();
+    assert!(Arc::ptr_eq(&map.map, &wire.topic_map(&topic_keys).map));
+    topic_keys.get_or_insert("later", 4099);
+    let rebuilt = wire.topic_map(&topic_keys);
     assert!(
         !Arc::ptr_eq(&map.map, &rebuilt.map) && rebuilt.get(4099).is_none(),
         "a new topic of the store rebuilds the map; the peer did not list this one"

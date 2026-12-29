@@ -876,7 +876,7 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
         drop(mess_lock);
         Message::free_all(&mut acked, &mempool);
     }
-    let wire = Arc::new(Mutex::new(PeerWire::new(&ack, ctx.topic_keys.clone())));
+    let wire = Arc::new(Mutex::new(PeerWire::new(&ack)));
     ctx.peers.connected(ix, &addr.address, &ack, &wire);
     let wstream = WriteStream {
         ix,
@@ -1179,7 +1179,7 @@ fn peer_keys<'a>(
     {
         *keys = wire.as_ref().map(|wire| {
             let mut w = wire.lock().unwrap_or_else(|e| e.into_inner());
-            (w.connection_key, w.topic_map())
+            (w.connection_key, w.topic_map(topic_keys))
         });
         *gen = now_gen;
     }
@@ -1319,11 +1319,9 @@ fn step(
                             // The status names the topic of the message: one stream
                             // carries every topic of the peer, the route's label is only
                             // the first of them.
-                            let topic_name = s
-                                .wire
-                                .as_ref()
-                                .and_then(|w| w.lock().ok())
-                                .and_then(|w| w.topic_name(mess.listener_topic_key))
+                            let topic_name = env
+                                .topic_keys
+                                .topic_name(mess.listener_topic_key)
                                 .unwrap_or_else(|| route_label(&s.topic));
                             print_error!(&format!(
                                 "message #{} to {} dropped: topic {} is not in the peer's hello-ack",
@@ -1726,7 +1724,7 @@ pub(super) fn check_streams_close(streams: &mut WriteStreamList, ctx: &WriteCtx)
     }
 }
 
-pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
+pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Mutex<dyn Store>,
                    ix: usize, connection_key: i32, mempools: &Mutex<MempoolList>,
                    status_emitter: &StatusEmitter){
     let mut last_send_mess_number: u64 = 0;
@@ -1801,7 +1799,7 @@ pub(super) fn save_mess_to_db(mess: Vec<Message>, db: &Arc<Mutex<dyn Store>>,
 
 /// The store of a connection that dropped with messages in flight, against the listener's ack
 /// of now: what the ack covers is freed, the rest is put back for the next connect.
-fn ack_stored_messages(db: &Arc<Mutex<dyn Store>>, mempools: &Mutex<MempoolList>,
+fn ack_stored_messages(db: &Mutex<dyn Store>, mempools: &Mutex<MempoolList>,
                        ix: usize, connection_key: i32, status_emitter: &StatusEmitter) {
     let mempool = match mempools.lock().unwrap_or_else(|e| e.into_inner()).get(ix) {
         Some(mp) => mp.clone(),
