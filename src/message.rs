@@ -41,13 +41,8 @@ pub struct FrameHeader {
 }
 
 impl FrameHeader {
-    /// The header of the frame at `mem_alloc_pos`, `mem_alloc_length` long. The caller leaves
-    /// room for it: the reader refuses a shorter frame before an allocation. `Err` when the
-    /// payload overruns the frame: the frame is freed by the read, its line goes to the caller,
-    /// which logs it once it holds no pool lock.
-    pub(crate) fn read(mp: &mut Mempool, mem_alloc_pos: usize, mem_alloc_length: usize) -> Result<Self, FeedRefused> {
-        let mut buf = [0u8; FRAME_PREFIX_LEN];
-        mp.read_data(mem_alloc_pos, &mut buf);
+    /// Parses the 21-byte frame prefix and verifies `payload_len` fits within `mem_alloc_length`.
+    fn from_prefix_bytes(buf: &[u8; FRAME_PREFIX_LEN], mem_alloc_length: usize) -> Result<Self, FeedRefused> {
         let number_mess = u64::from_be_bytes(buf[0..8].try_into().unwrap());
         let connection_key = i32::from_be_bytes(buf[8..12].try_into().unwrap());
         let listener_topic_key = i32::from_be_bytes(buf[12..16].try_into().unwrap());
@@ -56,8 +51,6 @@ impl FrameHeader {
         // Saturating: a length near `u32::MAX` overflows on a 32-bit target, and is an overrun.
         let need = FRAME_PREFIX_LEN.saturating_add(payload_len as usize);
         if need > mem_alloc_length {
-            // Freed under the pool lock the header was read with.
-            mp.free(mem_alloc_pos, mem_alloc_length);
             return Err(FeedRefused::PayloadOverrunsAlloc { need, have: mem_alloc_length });
         }
         Ok(FrameHeader {
@@ -67,6 +60,23 @@ impl FrameHeader {
             flags,
             payload_len,
         })
+    }
+
+    /// The header of the frame at `mem_alloc_pos`, `mem_alloc_length` long. The caller leaves
+    /// room for it: the reader refuses a shorter frame before an allocation. `Err` when the
+    /// payload overruns the frame: the frame is freed by the read, its line goes to the caller,
+    /// which logs it once it holds no pool lock.
+    pub(crate) fn read(mp: &mut Mempool, mem_alloc_pos: usize, mem_alloc_length: usize) -> Result<Self, FeedRefused> {
+        let mut buf = [0u8; FRAME_PREFIX_LEN];
+        mp.read_data(mem_alloc_pos, &mut buf);
+        match Self::from_prefix_bytes(&buf, mem_alloc_length) {
+            Ok(header) => Ok(header),
+            // Freed under the pool lock the header was read with.
+            Err(refused) => {
+                mp.free(mem_alloc_pos, mem_alloc_length);
+                Err(refused)
+            }
+        }
     }
 }
 
@@ -206,7 +216,7 @@ impl Message{
     }
 
     /// `self` is over once this returns: its allocation is back in `mp` or it never had one.
-    fn free_locked(&self, mp: &mut Mempool) {
+    pub(crate) fn free_locked(&self, mp: &mut Mempool) {
         if self.freed.get() {
             return;
         }
@@ -280,6 +290,35 @@ impl Message{
             mem_alloc_length,
             freed: Cell::new(false),
         }
+    }
+
+    /// Decodes one length-prefixed wire frame already in memory under a held `mempool` lock.
+    /// Returns `None` on invalid length, short/truncated frame, or header overrun without
+    /// allocating or logging under the lock.
+    pub(crate) fn from_wire_slice_locked(
+        mp: &mut Mempool,
+        bytes: &[u8],
+        max_msg_size: usize,
+    ) -> Option<Message> {
+        let prefix_len = std::mem::size_of::<u32>();
+        if bytes.len() < prefix_len {
+            return None;
+        }
+        let msg_len = u32::from_be_bytes(bytes[..prefix_len].try_into().ok()?) as usize;
+        if msg_len < FRAME_PREFIX_LEN || msg_len > max_msg_size {
+            return None;
+        }
+        let rest = &bytes[prefix_len..];
+        if rest.len() < msg_len {
+            return None;
+        }
+        let body = &rest[..msg_len];
+        let prefix: &[u8; FRAME_PREFIX_LEN] = body[..FRAME_PREFIX_LEN].try_into().ok()?;
+        let header = FrameHeader::from_prefix_bytes(prefix, msg_len).ok()?;
+        let (mem_alloc_pos, mem_alloc_length) = mp.alloc(msg_len);
+        assert_eq!(msg_len, mem_alloc_length);
+        mp.write_data(mem_alloc_pos, body);
+        Some(Self::from_header(mem_alloc_pos, mem_alloc_length, header))
     }
 
     pub fn from_stream<T>(mempool: &Mutex<Mempool>, stream: &mut T, is_shutdown: &mut bool) -> Option<Message>
@@ -1273,5 +1312,67 @@ mod tests {
             "unexpected capacity bloat: {}",
             out_1m.capacity()
         );
+    }
+
+    #[test]
+    fn from_wire_slice_locked_validates_bounds_without_allocating_on_error() {
+        let pool = Mutex::new(Mempool::new());
+        let max_msg = 64 * 1024;
+        let payload = vec![0x5Au8; 10_000];
+        let src = Message::new(&pool, 7, 11, 42, &payload, true).unwrap();
+        let valid = src.wire_frame(&pool, None).unwrap();
+        src.free(&pool);
+
+        let mut mp = pool.lock().unwrap();
+        let free_before = mp.debug_free_len();
+        let count_before = mp.debug_free_count();
+
+        // Short length prefix, zero length, shorter than header, over limit, truncated body.
+        assert!(Message::from_wire_slice_locked(&mut mp, &valid[..3], max_msg).is_none());
+        assert!(Message::from_wire_slice_locked(&mut mp, &0u32.to_be_bytes(), max_msg).is_none());
+        let mut short_hdr = vec![0u8; FRAME_PREFIX_LEN - 1];
+        let mut short_frame = ((short_hdr.len()) as u32).to_be_bytes().to_vec();
+        short_frame.append(&mut short_hdr);
+        assert!(Message::from_wire_slice_locked(&mut mp, &short_frame, max_msg).is_none());
+        assert!(Message::from_wire_slice_locked(&mut mp, &valid, FRAME_PREFIX_LEN).is_none());
+        assert!(Message::from_wire_slice_locked(&mut mp, &valid, valid.len() - 5).is_none());
+        assert!(
+            Message::from_wire_slice_locked(&mut mp, &valid[..valid.len() - 1], max_msg).is_none()
+        );
+
+        // Header payload_len overruns frame length -> rejected without touching the pool.
+        let mut overrun = valid.clone();
+        overrun[4 + 17..4 + 21].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(Message::from_wire_slice_locked(&mut mp, &overrun, max_msg).is_none());
+
+        assert_eq!(mp.debug_free_len(), free_before);
+        assert_eq!(mp.debug_free_count(), count_before);
+
+        // Exact max_message_size boundary (`valid.len() - 4` is the frame body length).
+        let exact = Message::from_wire_slice_locked(&mut mp, &valid, valid.len() - 4).unwrap();
+        assert_eq!(exact.number_mess, 42);
+        exact.free_locked(&mut mp);
+
+        // Valid frame (including trailing bytes, matching `from_stream`).
+        let mut with_tail = valid.clone();
+        with_tail.extend_from_slice(b"tail");
+        let decoded = Message::from_wire_slice_locked(&mut mp, &with_tail, max_msg).unwrap();
+        assert_eq!(decoded.number_mess, 42);
+        assert_eq!(decoded.listener_topic_key, 11);
+        decoded.free_locked(&mut mp);
+        drop(mp);
+
+        // Payload matches byte-for-byte on roundtrip via `from_wire_slice_locked`.
+        let decoded = {
+            let mut mp = pool.lock().unwrap();
+            Message::from_wire_slice_locked(&mut mp, &valid, max_msg).unwrap()
+        };
+        let mut out = Vec::new();
+        let mut scratch = Vec::new();
+        let n = decoded
+            .take_data_result(&pool, &mut out, &mut scratch)
+            .unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(out, payload);
     }
 }

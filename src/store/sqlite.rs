@@ -89,21 +89,6 @@ fn cache_name_key(topic: &str, address: &str) -> String {
     format!("{}{}", cache_name_topic_prefix(topic), address)
 }
 
-fn encode_and_free_messages(mempool: &Mutex<Mempool>, mess: Vec<Message>) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(mess.len());
-    for m in mess {
-        let mut buf: Vec<u8> = Vec::new();
-        let ok = m.to_stream(mempool, &mut buf);
-        m.free(mempool);
-        if ok {
-            out.push(buf);
-        } else {
-            print_error!("!Message::to_stream");
-        }
-    }
-    out
-}
-
 pub struct Sqlite {
     unique_name: String,
     source_topic: String,
@@ -778,13 +763,18 @@ impl Store for Sqlite {
         connection_key: i32,
         mess: Vec<Message>,
     ) -> DbResult<()> {
-        let encoded = encode_and_free_messages(mempool, mess);
+        let encoded = crate::store::encode_and_free_messages(mempool, mess);
+        if encoded.is_empty() {
+            return Ok(());
+        }
         let tx = map_sql(self.conn.transaction())?;
-        for buf in encoded {
-            map_sql(tx.execute(
+        {
+            let mut stmt = map_sql(tx.prepare_cached(
                 "INSERT INTO conn_messages (connection_key, payload) VALUES (?1, ?2)",
-                params![connection_key, buf],
             ))?;
+            for buf in &encoded {
+                map_sql(stmt.execute(params![connection_key, buf]))?;
+            }
         }
         map_sql(tx.commit())?;
         Ok(())
@@ -802,7 +792,7 @@ impl Store for Sqlite {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate),
         )?;
         let pairs: Vec<(i64, Vec<u8>)> = {
-            let mut stmt = map_sql(tx.prepare(
+            let mut stmt = map_sql(tx.prepare_cached(
                 "SELECT id, payload FROM conn_messages WHERE connection_key = ?1 ORDER BY id ASC",
             ))?;
             let rows = map_sql(stmt.query_map(params![connection_key], |r| {
@@ -817,25 +807,22 @@ impl Store for Sqlite {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
-        let mut out = crate::store::MessageVecGuard::with_capacity(mempool, pairs.len());
-        let mut last_ok_id: i64 = 0;
-        for (id, b) in &pairs {
-            let mut is_shutdown = false;
-            if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
-                out.push(mess);
-                last_ok_id = *id;
-            } else {
-                print_error!("sqlite load_messages_for_sender: !Message::from_stream");
-                if !out.is_empty() {
-                    break;
-                }
+        let (out, saw_corrupt) =
+            crate::store::decode_messages(mempool, &pairs, |(_, b)| b.as_slice())
+                .map_err(DbError::new)?;
+        if saw_corrupt {
+            print_error!("sqlite load_messages_for_sender: !Message::from_stream");
+            if out.is_empty() {
                 return Err(DbError::new("failed to decode stored message in conn_messages"));
             }
         }
-        map_sql(tx.execute(
-            "DELETE FROM conn_messages WHERE connection_key = ?1 AND id <= ?2",
-            params![connection_key, last_ok_id],
-        ))?;
+        let last_ok_id = pairs[out.len() - 1].0;
+        {
+            let mut del_stmt = map_sql(tx.prepare_cached(
+                "DELETE FROM conn_messages WHERE connection_key = ?1 AND id <= ?2",
+            ))?;
+            map_sql(del_stmt.execute(params![connection_key, last_ok_id]))?;
+        }
         map_sql(tx.commit())?;
         Ok(out.into_inner())
     }
@@ -845,25 +832,25 @@ impl Store for Sqlite {
         mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Option<Message>> {
-        let row: Option<Vec<u8>> = map_sql(
-            self.conn
-                .query_row(
-                    "SELECT payload FROM conn_messages WHERE connection_key = ?1 ORDER BY id DESC LIMIT 1",
-                    params![connection_key],
-                    |r| r.get(0),
-                )
-                .optional(),
-        )?;
+        let row: Option<Vec<u8>> = {
+            let mut stmt = map_sql(self.conn.prepare_cached(
+                "SELECT payload FROM conn_messages WHERE connection_key = ?1 ORDER BY id DESC LIMIT 1",
+            ))?;
+            map_sql(
+                stmt.query_row(params![connection_key], |r| r.get(0))
+                    .optional(),
+            )?
+        };
         let mut out = None;
         if let Some(b) = row {
-            let mut is_shutdown = false;
-            if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
-                out = Some(mess);
-            } else {
-                print_error!("sqlite load_last_message_for_sender: !Message::from_stream");
-                return Err(DbError::new(
-                    "failed to decode stored last message in conn_messages",
-                ));
+            match crate::store::decode_one_message(mempool, &b).map_err(DbError::new)? {
+                Some(mess) => out = Some(mess),
+                None => {
+                    print_error!("sqlite load_last_message_for_sender: !Message::from_stream");
+                    return Err(DbError::new(
+                        "failed to decode stored last message in conn_messages",
+                    ));
+                }
             }
         }
         Ok(out)
@@ -966,22 +953,33 @@ mod tests {
         db.set_source_topic("st");
         let ck = 42i32;
         let pool = Arc::new(Mutex::new(Mempool::new()));
+        db.save_messages_from_sender(&pool, ck, vec![]).unwrap();
+        assert_eq!(db.count_pending_messages(ck).unwrap(), 0);
+        let big = vec![0xABu8; 20_000];
         let m1 = Message::new(&pool, ck, 10, 1, b"a", true).unwrap();
-        let m2 = Message::new(&pool, ck, 10, 2, b"b", true).unwrap();
-        db.save_messages_from_sender(&pool, ck, vec![m1, m2]).unwrap();
+        let m2 = Message::new(&pool, ck, 10, 2, &big, true).unwrap();
+        let m3 = Message::new(&pool, ck, 10, 3, b"c", true).unwrap();
+        db.save_messages_from_sender(&pool, ck, vec![m1, m2, m3])
+            .unwrap();
 
-        assert_eq!(db.count_pending_messages(ck).unwrap(), 2);
+        assert_eq!(db.count_pending_messages(ck).unwrap(), 3);
 
         let peek = db
             .load_last_message_for_sender(&pool, ck)
             .unwrap()
             .unwrap();
-        assert_eq!(peek.number_mess, 2);
+        assert_eq!(peek.number_mess, 3);
 
-        let loaded = db.load_messages_for_sender(&pool, ck).unwrap();
-        assert_eq!(loaded.len(), 2);
+        let mut loaded = db.load_messages_for_sender(&pool, ck).unwrap();
+        assert_eq!(loaded.len(), 3);
         assert_eq!(loaded[0].number_mess, 1);
         assert_eq!(loaded[1].number_mess, 2);
+        assert_eq!(loaded[2].number_mess, 3);
+        let mut out = Vec::new();
+        let mut scratch = Vec::new();
+        let mid = loaded.remove(1);
+        let n = mid.take_data_result(&pool, &mut out, &mut scratch).unwrap();
+        assert_eq!(&out[..n], big.as_slice());
 
         assert_eq!(db.count_pending_messages(ck).unwrap(), 0);
 
@@ -992,7 +990,6 @@ mod tests {
             .unwrap()
             .is_none());
         peek.free(&pool);
-        let mut loaded = loaded;
         Message::free_all(&mut loaded, &pool);
     }
 
@@ -1394,6 +1391,34 @@ mod tests {
             store.count_pending_messages(ck).unwrap(),
             1,
             "corrupt row must remain in store"
+        );
+
+        // Corrupt row in the middle: [valid1, corrupt, valid2] must stop at corrupt, not skip it.
+        let ck2 = 78i32;
+        let m1 = Message::new(&pool, ck2, 10, 1, b"mid-valid-1", true).unwrap();
+        store.save_messages_from_sender(&pool, ck2, vec![m1]).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO conn_messages(connection_key, payload) VALUES (?1, ?2)",
+                rusqlite::params![ck2, b"corrupt-middle".as_slice()],
+            )
+            .unwrap();
+        let m2 = Message::new(&pool, ck2, 10, 2, b"mid-valid-2", true).unwrap();
+        store.save_messages_from_sender(&pool, ck2, vec![m2]).unwrap();
+
+        let mut mid_prefix = store
+            .load_messages_for_sender(&pool, ck2)
+            .expect("prefix before middle corrupt row should be returned");
+        assert_eq!(mid_prefix.len(), 1);
+        assert_eq!(mid_prefix[0].number_mess, 1);
+        for m in mid_prefix.drain(..) {
+            m.free(&pool);
+        }
+        assert_eq!(
+            store.count_pending_messages(ck2).unwrap(),
+            2,
+            "middle corrupt row and trailing valid row must remain"
         );
     }
 

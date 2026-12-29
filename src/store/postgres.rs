@@ -62,21 +62,6 @@ fn cache_name_key(topic: &str, address: &str) -> String {
     format!("{}{}", cache_name_topic_prefix(topic), address)
 }
 
-fn encode_and_free_messages(mempool: &Mutex<Mempool>, mess: Vec<Message>) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(mess.len());
-    for m in mess {
-        let mut buf: Vec<u8> = Vec::new();
-        let ok = m.to_stream(mempool, &mut buf);
-        m.free(mempool);
-        if ok {
-            out.push(buf);
-        } else {
-            print_error!("!Message::to_stream");
-        }
-    }
-    out
-}
-
 const SCHEMA: &str = r"
 CREATE TABLE IF NOT EXISTS seq (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -157,22 +142,26 @@ const SELECT_MESS_NUMBER_SQL: &str =
     "SELECT v FROM conn_mess_number WHERE connection_key = $1";
 
 #[derive(Default)]
-struct AckStatements {
+struct CachedStatements {
     update: Option<Statement>,
     insert: Option<Statement>,
     select: Option<Statement>,
+    insert_messages: Option<Statement>,
+    select_messages: Option<Statement>,
+    delete_messages: Option<Statement>,
+    select_last_message: Option<Statement>,
 }
 
 struct PgSession {
     client: Client,
-    ack_stmts: AckStatements,
+    stmts: CachedStatements,
 }
 
 impl PgSession {
     fn new(client: Client) -> Self {
         Self {
             client,
-            ack_stmts: AckStatements::default(),
+            stmts: CachedStatements::default(),
         }
     }
 }
@@ -270,14 +259,14 @@ impl Postgres {
 
     fn with_session<T, F>(&mut self, mut f: F) -> DbResult<T>
     where
-        F: FnMut(&mut Client, &mut AckStatements) -> std::result::Result<T, Error>,
+        F: FnMut(&mut Client, &mut CachedStatements) -> std::result::Result<T, Error>,
     {
         if self.session.as_ref().is_none_or(|s| s.client.is_closed()) {
             self.session = Some(PgSession::new(Self::connect_and_configure(&self.url)?));
         }
         let res = {
             let session = self.session.as_mut().expect("postgres session initialized");
-            f(&mut session.client, &mut session.ack_stmts)
+            f(&mut session.client, &mut session.stmts)
         };
         match res {
             Ok(v) => Ok(v),
@@ -286,7 +275,7 @@ impl Postgres {
                 if closed || is_connection_error(&err) {
                     self.session = None;
                     let mut new_session = PgSession::new(Self::connect_and_configure(&self.url)?);
-                    let retry = f(&mut new_session.client, &mut new_session.ack_stmts);
+                    let retry = f(&mut new_session.client, &mut new_session.stmts);
                     if !new_session.client.is_closed() {
                         self.session = Some(new_session);
                     }
@@ -897,16 +886,17 @@ impl Store for Postgres {
         connection_key: i32,
         mess: Vec<Message>,
     ) -> DbResult<()> {
-        let encoded = encode_and_free_messages(mempool, mess);
-        self.with_client(|client| {
-            let mut tx = client.transaction()?;
-            for buf in &encoded {
-                tx.execute(
-                    "INSERT INTO conn_messages (connection_key, payload) VALUES ($1, $2)",
-                    &[&connection_key, buf],
-                )?;
-            }
-            tx.commit()?;
+        const INSERT_MESSAGES_SQL: &str =
+            "INSERT INTO conn_messages (connection_key, payload) \
+             SELECT $1, p FROM unnest($2::bytea[]) WITH ORDINALITY AS t(p, ord) ORDER BY ord";
+        let encoded = crate::store::encode_and_free_messages(mempool, mess);
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        self.with_session(|client, stmts| {
+            let insert_stmt =
+                cached_stmt(client, &mut stmts.insert_messages, INSERT_MESSAGES_SQL)?;
+            client.execute(insert_stmt, &[&connection_key, &encoded])?;
             Ok(())
         })
     }
@@ -916,38 +906,39 @@ impl Store for Postgres {
         mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Vec<Message>> {
-        self.with_client(|client| {
+        const SELECT_MESSAGES_SQL: &str =
+            "SELECT id, payload FROM conn_messages WHERE connection_key = $1 ORDER BY id ASC";
+        const DELETE_MESSAGES_SQL: &str =
+            "DELETE FROM conn_messages WHERE connection_key = $1 AND id <= $2";
+        self.with_session(|client, stmts| {
+            let select_stmt =
+                cached_stmt(client, &mut stmts.select_messages, SELECT_MESSAGES_SQL)?;
+            let delete_stmt =
+                cached_stmt(client, &mut stmts.delete_messages, DELETE_MESSAGES_SQL)?;
             let mut tx = client.transaction()?;
-            let rows = tx.query(
-                "SELECT id, payload FROM conn_messages WHERE connection_key = $1 ORDER BY id ASC",
-                &[&connection_key],
-            )?;
+            let rows = tx.query(select_stmt, &[&connection_key])?;
             if rows.is_empty() {
                 return Ok(Ok(Vec::new()));
             }
-            let mut last_ok_id: i64 = 0;
-            let mut out = crate::store::MessageVecGuard::with_capacity(mempool, rows.len());
-            for row in rows {
-                let id: i64 = row.try_get(0)?;
-                let b: Vec<u8> = row.try_get(1)?;
-                let mut is_shutdown = false;
-                if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
-                    out.push(mess);
-                    last_ok_id = id;
-                } else {
-                    print_error!("postgres load_messages_for_sender: !Message::from_stream");
-                    if !out.is_empty() {
-                        break;
-                    }
+            let mut pairs: Vec<(i64, &[u8])> = Vec::with_capacity(rows.len());
+            for row in &rows {
+                pairs.push((row.try_get(0)?, row.try_get(1)?));
+            }
+            let (out, saw_corrupt) =
+                match crate::store::decode_messages(mempool, &pairs, |(_, b)| *b) {
+                    Ok(v) => v,
+                    Err(msg) => return Ok(Err(DbError::new(msg))),
+                };
+            if saw_corrupt {
+                print_error!("postgres load_messages_for_sender: !Message::from_stream");
+                if out.is_empty() {
                     return Ok(Err(DbError::new(
                         "failed to decode stored message in conn_messages",
                     )));
                 }
             }
-            tx.execute(
-                "DELETE FROM conn_messages WHERE connection_key = $1 AND id <= $2",
-                &[&connection_key, &last_ok_id],
-            )?;
+            let last_ok_id = pairs[out.len() - 1].0;
+            tx.execute(delete_stmt, &[&connection_key, &last_ok_id])?;
             tx.commit()?;
             Ok(Ok(out.into_inner()))
         })?
@@ -958,11 +949,12 @@ impl Store for Postgres {
         mempool: &Mutex<Mempool>,
         connection_key: i32,
     ) -> DbResult<Option<Message>> {
-        let payload: Option<Vec<u8>> = self.with_client(|client| {
-            if let Some(row) = client.query_opt(
-                "SELECT payload FROM conn_messages WHERE connection_key = $1 ORDER BY id DESC LIMIT 1",
-                &[&connection_key],
-            )? {
+        const SELECT_LAST_MESSAGE_SQL: &str =
+            "SELECT payload FROM conn_messages WHERE connection_key = $1 ORDER BY id DESC LIMIT 1";
+        let payload: Option<Vec<u8>> = self.with_session(|client, stmts| {
+            let stmt =
+                cached_stmt(client, &mut stmts.select_last_message, SELECT_LAST_MESSAGE_SQL)?;
+            if let Some(row) = client.query_opt(stmt, &[&connection_key])? {
                 Ok(Some(row.try_get(0)?))
             } else {
                 Ok(None)
@@ -970,14 +962,14 @@ impl Store for Postgres {
         })?;
         let mut out = None;
         if let Some(b) = payload {
-            let mut is_shutdown = false;
-            if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
-                out = Some(mess);
-            } else {
-                print_error!("postgres load_last_message_for_sender: !Message::from_stream");
-                return Err(DbError::new(
-                    "failed to decode stored last message in conn_messages",
-                ));
+            match crate::store::decode_one_message(mempool, &b).map_err(DbError::new)? {
+                Some(mess) => out = Some(mess),
+                None => {
+                    print_error!("postgres load_last_message_for_sender: !Message::from_stream");
+                    return Err(DbError::new(
+                        "failed to decode stored last message in conn_messages",
+                    ));
+                }
             }
         }
         Ok(out)
@@ -1096,21 +1088,32 @@ mod tests {
         db.set_source_topic("st");
         let ck = 42i32;
         let pool = Arc::new(Mutex::new(Mempool::new()));
-        let m1 = Message::new(&pool, ck, 10, 1, b"a", true).unwrap();
-        let m2 = Message::new(&pool, ck, 10, 2, b"b", true).unwrap();
-        db.save_messages_from_sender(&pool, ck, vec![m1, m2]).unwrap();
+        db.save_messages_from_sender(&pool, ck, vec![]).unwrap();
+        let big = vec![0xCDu8; 20_000];
+        let msgs = vec![
+            Message::new(&pool, ck, 10, 1, b"a", true).unwrap(),
+            Message::new(&pool, ck, 10, 2, &big, true).unwrap(),
+            Message::new(&pool, ck, 10, 3, b"c", true).unwrap(),
+            Message::new(&pool, ck, 10, 4, b"d", true).unwrap(),
+            Message::new(&pool, ck, 10, 5, b"e", true).unwrap(),
+        ];
+        db.save_messages_from_sender(&pool, ck, msgs).unwrap();
 
         let peek = db
             .load_last_message_for_sender(&pool, ck)
             .unwrap()
             .unwrap();
-        assert_eq!(peek.number_mess, 2);
+        assert_eq!(peek.number_mess, 5);
         peek.free(&pool);
 
         let mut loaded = db.load_messages_for_sender(&pool, ck).unwrap();
-        assert_eq!(loaded.len(), 2);
-        assert_eq!(loaded[0].number_mess, 1);
-        assert_eq!(loaded[1].number_mess, 2);
+        let nums: Vec<u64> = loaded.iter().map(|m| m.number_mess).collect();
+        assert_eq!(nums, vec![1, 2, 3, 4, 5]);
+        let mut out = Vec::new();
+        let mut scratch = Vec::new();
+        let mid = loaded.remove(1);
+        let n = mid.take_data_result(&pool, &mut out, &mut scratch).unwrap();
+        assert_eq!(&out[..n], big.as_slice());
         Message::free_all(&mut loaded, &pool);
 
         let empty = db.load_messages_for_sender(&pool, ck).unwrap();

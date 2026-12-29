@@ -30,6 +30,16 @@ fn mess_number_key(connection_key: i32, buf: &mut [u8; 40]) -> &str {
     std::str::from_utf8(&buf[..len]).expect("ASCII key")
 }
 
+/// Formats `lnr_connection:{connection_key}:messages` into a stack buffer (max 35 bytes).
+fn messages_key(connection_key: i32, buf: &mut [u8; 40]) -> &str {
+    use std::io::Write;
+    let mut cur = std::io::Cursor::new(&mut buf[..]);
+    write!(cur, "lnr_connection:{connection_key}:messages")
+        .expect("messages key fits in 40 bytes");
+    let len = cur.position() as usize;
+    std::str::from_utf8(&buf[..len]).expect("ASCII key")
+}
+
 fn map_db<T>(r: RedisResult<T>) -> DbResult<T> {
     r.map_err(|e| DbError::new(e.to_string()))
 }
@@ -279,9 +289,10 @@ impl Redis {
         connection_keys.dedup();
         {
             let dbconn = self.get_dbconn()?;
+            let mut key_buf = [0u8; 40];
             for connection_key in connection_keys {
-                let () = dbconn.del(&format!("lnr_connection:{connection_key}:messages"))?;
-                let () = dbconn.del(&format!("lnr_connection:{connection_key}:mess_number"))?;
+                let () = dbconn.del(messages_key(connection_key, &mut key_buf))?;
+                let () = dbconn.del(mess_number_key(connection_key, &mut key_buf))?;
             }
             let () = dbconn.del(&format!("lnr_sender:{key}:listener"))?;
         }
@@ -374,8 +385,8 @@ impl Redis {
 
     pub fn count_pending_messages(&mut self, connection_key: i32) -> RedisResult<usize> {
         let dbconn = self.get_dbconn()?;
-        let llen: Option<usize> =
-            dbconn.llen(&format!("lnr_connection:{}:messages", connection_key))?;
+        let mut key_buf = [0u8; 40];
+        let llen: Option<usize> = dbconn.llen(messages_key(connection_key, &mut key_buf))?;
         Ok(llen.unwrap_or(0))
     }
 
@@ -622,33 +633,29 @@ impl Redis {
     }
 
     pub fn save_messages_from_sender(&mut self, mempool: &Mutex<Mempool>, connection_key: i32, mess: Vec<Message>)->RedisResult<()>{
-        let encoded = encode_and_free_messages(mempool, mess);
+        let encoded = crate::store::encode_and_free_messages(mempool, mess);
         if encoded.is_empty() {
             return Ok(());
         }
         let dbconn = self.get_dbconn()?;
-        let () = dbconn.rpush(&format!("lnr_connection:{}:messages", connection_key), encoded)?;
+        let mut key_buf = [0u8; 40];
+        let () = dbconn.rpush(messages_key(connection_key, &mut key_buf), encoded)?;
         Ok(())
     }
 
     pub fn load_messages_for_sender(&mut self, mempool: &Mutex<Mempool>, connection_key: i32)->RedisResult<Vec<Message>>{
         let dbconn = self.get_dbconn()?;
-        let key = format!("lnr_connection:{}:messages", connection_key);
-        let llen: usize = dbconn.llen(&key)?;
-        if llen == 0 {
+        let mut key_buf = [0u8; 40];
+        let key = messages_key(connection_key, &mut key_buf);
+        let buff: Vec<Vec<u8>> = dbconn.lrange(key, 0, -1)?;
+        if buff.is_empty() {
             return Ok(Vec::new());
         }
-        let buff: Vec<Vec<u8>> = dbconn.lrange(&key, 0, (llen as isize) - 1)?;
-        let mut out = crate::store::MessageVecGuard::with_capacity(mempool, buff.len());
-        for b in buff {
-            let mut is_shutdown = false;
-            if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown) {
-                out.push(mess);
-            } else {
-                print_error!("redis load_messages_for_sender: !Message::from_stream");
-                if !out.is_empty() {
-                    break;
-                }
+        let (out, saw_corrupt) = crate::store::decode_messages(mempool, &buff, |b| b.as_slice())
+            .map_err(|e| redis::RedisError::from((redis::ErrorKind::IoError, e)))?;
+        if saw_corrupt {
+            print_error!("redis load_messages_for_sender: !Message::from_stream");
+            if out.is_empty() {
                 return Err(redis::RedisError::from((
                     redis::ErrorKind::TypeError,
                     "failed to decode stored message",
@@ -657,34 +664,31 @@ impl Redis {
         }
         let loaded = out.len();
         if loaded > 0 {
-            let _: () = dbconn.ltrim(&key, loaded as isize, -1)?;
+            let _: () = dbconn.ltrim(key, loaded as isize, -1)?;
         }
         Ok(out.into_inner())
     }
 
     pub fn load_last_message_for_sender(&mut self, mempool: &Mutex<Mempool>, connection_key: i32)->RedisResult<Option<Message>>{
-        let dbconn = self.get_dbconn()?; 
-        let llen: Option<usize> = dbconn.llen(&format!("lnr_connection:{}:messages", connection_key))?;
-        let mut out = None;
-        if let Some(llen) = llen{
-            if llen == 0{
-                return Ok(None)
+        let dbconn = self.get_dbconn()?;
+        let mut key_buf = [0u8; 40];
+        let key = messages_key(connection_key, &mut key_buf);
+        let mut buff: Vec<Vec<u8>> = dbconn.lrange(key, -1, -1)?;
+        let Some(b) = buff.pop() else {
+            return Ok(None);
+        };
+        match crate::store::decode_one_message(mempool, &b)
+            .map_err(|e| redis::RedisError::from((redis::ErrorKind::IoError, e)))?
+        {
+            Some(mess) => Ok(Some(mess)),
+            None => {
+                print_error!("redis load_last_message_for_sender: !Message::from_stream");
+                Err(redis::RedisError::from((
+                    redis::ErrorKind::TypeError,
+                    "failed to decode stored last message in conn_messages",
+                )))
             }
-            let buff: Vec<Vec<u8>> = dbconn.lrange(&format!("lnr_connection:{}:messages", connection_key), -1, -1)?;
-            for b in buff{
-                let mut is_shutdown = false;
-                if let Some(mess) = Message::from_stream(mempool, &mut &b[..], &mut is_shutdown){
-                    out = Some(mess);
-                }else{
-                    print_error!("redis load_last_message_for_sender: !Message::from_stream");
-                    return Err(redis::RedisError::from((
-                        redis::ErrorKind::TypeError,
-                        "failed to decode stored last message in conn_messages",
-                    )));
-                }
-            }
-        }        
-        Ok(out)
+        }
     }
           
     fn get_dbconn(&mut self)->RedisResult<&mut redis::Connection>{
@@ -933,21 +937,6 @@ impl Store for Redis {
     }
 }
 
-fn encode_and_free_messages(mempool: &Mutex<Mempool>, mess: Vec<Message>) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = Vec::with_capacity(mess.len());
-    for m in mess {
-        let mut buf: Vec<u8> = Vec::new();
-        let ok = m.to_stream(mempool, &mut buf);
-        m.free(mempool);
-        if ok {
-            out.push(buf);
-        } else {
-            print_error!("!Message::to_stream");
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,6 +1041,19 @@ mod tests {
             assert_eq!(llen, 2);
         }
 
+        // Peek tail on a non-empty list with >= 2 messages without removing it.
+        let last = c
+            .load_last_message_for_sender(&mempool, connection_key)
+            .expect("load_last_message_for_sender")
+            .expect("expected last message");
+        assert_eq!(last.number_mess, 2);
+        last.free(&mempool);
+        {
+            let db = c.get_dbconn().expect("get_dbconn");
+            let llen: usize = db.llen(&list_key).expect("llen");
+            assert_eq!(llen, 2);
+        }
+
         let mut loaded = c
             .load_messages_for_sender(&mempool, connection_key)
             .expect("load_messages_for_sender");
@@ -1059,6 +1061,15 @@ mod tests {
         assert_eq!(loaded[0].number_mess, 1);
         assert_eq!(loaded[1].number_mess, 2);
         Message::free_all(&mut loaded, &mempool);
+
+        assert!(c
+            .load_messages_for_sender(&mempool, connection_key)
+            .unwrap()
+            .is_empty());
+        assert!(c
+            .load_last_message_for_sender(&mempool, connection_key)
+            .unwrap()
+            .is_none());
 
         {
             let db = c.get_dbconn().expect("get_dbconn");
@@ -1084,7 +1095,7 @@ mod tests {
         let m1 = Message::new(&mempool, 1, 10, 1, b"hello", true).unwrap();
         let m2 = Message::new(&mempool, 1, 10, 2, b"world", true).unwrap();
 
-        let encoded = encode_and_free_messages(&mempool, vec![m1, m2]);
+        let encoded = crate::store::encode_and_free_messages(&mempool, vec![m1, m2]);
         assert_eq!(encoded.len(), 2);
 
         let free_after = mempool.lock().unwrap().debug_free_len();
@@ -1308,6 +1319,16 @@ mod tests {
         assert_eq!(
             mess_number_key(i32::MAX, &mut buf),
             "lnr_connection:2147483647:mess_number"
+        );
+        assert_eq!(messages_key(0, &mut buf), "lnr_connection:0:messages");
+        assert_eq!(messages_key(42, &mut buf), "lnr_connection:42:messages");
+        assert_eq!(
+            messages_key(i32::MIN, &mut buf),
+            "lnr_connection:-2147483648:messages"
+        );
+        assert_eq!(
+            messages_key(i32::MAX, &mut buf),
+            "lnr_connection:2147483647:messages"
         );
     }
 
