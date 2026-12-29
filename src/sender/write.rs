@@ -589,8 +589,8 @@ impl Connects {
     /// retry time of the address when the attempt failed.
     fn advance(&mut self, token: Token, io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, now: Instant) -> Option<Instant> {
         let ix = self.by_token.get(&token).copied()?;
-        let Attempt { step, deadline, .. } = &mut self.attempts[ix];
-        let outcome: std::io::Result<Option<(TcpStream, HelloAck)>> = loop {
+        let Attempt { step, deadline, addr, .. } = &mut self.attempts[ix];
+        let mut outcome: std::io::Result<Option<(TcpStream, HelloAck)>> = loop {
             match std::mem::replace(step, Step::Done) {
                 Step::Done => break Ok(None),
                 Step::Connecting { stream, rest, refused } => {
@@ -650,7 +650,10 @@ impl Connects {
         };
         // The handshake reads now: the socket waits for the peer, not for room.
         if let Step::Ack { stream, .. } = step {
-            let _ = io.reregister(stream, token, Interest::READABLE);
+            if let Err(err) = io.reregister(stream, token, Interest::READABLE) {
+                print_error!(&format!("connect reregister {} failed: {}", addr.address, err));
+                outcome = Err(err);
+            }
         }
         match outcome {
             Ok(None) => None,

@@ -130,7 +130,7 @@ Status callback **не** заменяет sync-коды возврата. Вид
 
 ## Rust-обёртка `Liner` (`liner_broker::Liner`)
 
-`Liner::new` / `Liner::new_sqlite` / `Liner::new_postgres` используют C-конструкторы. Если вернулся null handle, обёртка делает **`panic!`** (`error create client`). Также используется `CString::new(...).unwrap()` — строки со **встроенным NUL**-байтом вызовут панику.
+`Liner::new` / `Liner::new_sqlite` / `Liner::new_postgres` используют C-конструкторы. Строки со **встроенным NUL**-байтом превращаются в пустую C-строку (`cstring_or_empty`), C-конструктор возвращает null handle, и обёртка делает **`panic!`** (`error create client`).
 
 Если нужно непаникующее создание и типизированный `ErrorCode` после sync-вызовов, предпочитайте напрямую **`Client::new_*`**.
 

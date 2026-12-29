@@ -188,6 +188,9 @@ fn keep_c_exports_live() {
     std::hint::black_box(lnr_advertise_addr);
     std::hint::black_box(lnr_bound_listen_addr);
     std::hint::black_box(lnr_published_addr);
+    std::hint::black_box(lnr_add_peer_addr);
+    std::hint::black_box(lnr_del_peer_addr);
+    std::hint::black_box(lnr_list_peer_addrs);
     #[cfg(feature = "postgres")]
     {
         std::hint::black_box(lnr_new_client_postgres);

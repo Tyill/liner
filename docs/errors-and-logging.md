@@ -128,7 +128,7 @@ Internal store errors are wrapped as `DbError` (string message from Redis or SQL
 
 ## Rust `Liner` wrapper (`liner_broker::Liner`)
 
-`Liner::new` / `Liner::new_sqlite` / `Liner::new_postgres` use the C constructors. If the returned handle is null, the wrapper **`panic!`**s (`error create client`). They also use `CString::new(...).unwrap()` — strings with an **embedded NUL** byte will panic.
+`Liner::new` / `Liner::new_sqlite` / `Liner::new_postgres` use the C constructors. Strings with an **embedded NUL** byte are turned into an empty C string (`cstring_or_empty`), so the C constructor returns null and the wrapper **`panic!`**s (`error create client`).
 
 Prefer **`Client::new_*` directly** if you need non-panicking construction and typed `ErrorCode` after sync calls.
 

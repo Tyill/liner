@@ -730,22 +730,27 @@ pub enum EnqueueResult {
 impl Sender {
     pub fn new(db: Arc<Mutex<dyn Store>>, source_topic: &str, status_emitter: StatusEmitter)->Sender{
         // Every connection opens with this hello; the listener answers with the wire keys.
-        let hello_frame: Vec<u8> = {
+        let (hello_frame, hello_err): (Vec<u8>, Option<String>) = {
             let db_guard = db.lock().unwrap_or_else(|e| e.into_inner());
-            Hello::new(db_guard.unique_name(), source_topic, db_guard.source_localhost(), 0)
-                .map(|hello| {
+            let unique_name = db_guard.unique_name();
+            match Hello::new(unique_name, source_topic, db_guard.source_localhost(), 0) {
+                Ok(hello) => {
                     let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
                     hello.encode(&mut frame);
-                    frame
-                })
-                .inspect_err(|err| {
-                    print_error!(&format!(
+                    (frame, None)
+                }
+                Err(err) => (
+                    Vec::new(),
+                    Some(format!(
                         "hello (unique name {}, source topic {}): {:?}",
-                        db_guard.unique_name(), source_topic, err
-                    ));
-                })
-                .unwrap_or_default()
+                        unique_name, source_topic, err
+                    )),
+                ),
+            }
         };
+        if let Some(msg) = hello_err {
+            print_error!(&msg);
+        }
         db.lock().unwrap_or_else(|e| e.into_inner()).set_source_topic(source_topic);
         let mut ctx = WriteCtx::new(db, hello_frame, status_emitter.clone());
         // The thread polls its sockets and a waker the API thread signals. Without them there

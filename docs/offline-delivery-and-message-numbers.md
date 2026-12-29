@@ -8,6 +8,8 @@ Persistence to the store (Redis or SQLite) for disconnected peers applies only t
 
 If **`at_least_once_delivery` is false**, the stack does not treat those messages as durable: on TCP failure or while the peer is down, they may be dropped and are **not** written to the store by the sender’s save path.
 
+Delivery also requires the peer to list the message's destination topic in a hello-ack: if it does not, the sender logs an error, emits **`LNR_SENDER_SEND_ERROR`** (`TopicNotListedByPeer`), and drops the message even when **`at_least_once_delivery == true`**.
+
 ## What happens when a peer (listener) is down or TCP fails
 
 **Sender side** (background thread in `src/sender/mod.rs`):
@@ -94,6 +96,7 @@ Together, **`number_mess`** plus the stored **last acknowledged number per `conn
 |-------|-----------|
 | Listener offline / TCP down (at-least-once) | Unacknowledged messages can be **saved in Redis/SQLite**; sender **retries TCP with a growing pause: 100 ms, then doubling, up to 10 s**; on success, **loads queued messages** from the store and sends them. |
 | Best-effort sends | **No** guarantee of persistence across disconnects. |
+| Topic missing from peer hello-ack | Dropped without retry (logged + `LNR_SENDER_SEND_ERROR` / `TopicNotListedByPeer`), even with **`at_least_once_delivery == true`**. |
 | Duplicate wire deliveries | **Suppressed** on the listener when `number_mess` is not greater than the last accepted value for that `connection_key` (across its TCPs). |
 | Listener accept index | Sticky **`connection_key → ix`** from the first frame header; never recycle `ix` across keys (mempool / ACK state). |
 | Sender `clear_stored_messages` | Detected on a shared store (compare-and-set ack); the slot restarts from the stored ack. Not detected before the listener has saved its first ack for the slot, or with isolated SQLite files. |
