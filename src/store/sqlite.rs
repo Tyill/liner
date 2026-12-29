@@ -397,10 +397,16 @@ impl Store for Sqlite {
             let listener_name = if !client_name.is_empty() {
                 Some(client_name)
             } else {
-                self.get_listener_unique_name(&listener_topic, &addr).ok()
+                // Read the topic catalog directly so DB errors propagate while a missing entry is None.
+                if !self.topic_addr_cache.contains_key(&listener_topic) {
+                    self.init_addresses_of_topic(&listener_topic)?;
+                }
+                self.unique_name_cache
+                    .get(&cache_name_key(&listener_topic, &addr))
+                    .cloned()
             };
             if let Some(listener_name) = listener_name {
-                if let Ok(Some(connection_key)) = self.find_connection_key_for_sender(&listener_name) {
+                if let Some(connection_key) = self.find_connection_key_for_sender(&listener_name)? {
                     connection_keys.push(connection_key);
                 }
             }
@@ -489,13 +495,15 @@ impl Store for Sqlite {
             return Ok(name.clone());
         }
         let sk = sender_key(&self.unique_name, &self.source_topic);
-        if let Ok(name) = map_sql(
-            self.conn.query_row(
-                "SELECT client_name FROM sender_listener WHERE sender_key = ?1 AND addr = ?2 AND listener_topic = ?3",
-                params![sk, address, topic],
-                |r| r.get::<_, String>(0),
-            ),
-        ) {
+        if let Some(name) = map_sql(
+            self.conn
+                .query_row(
+                    "SELECT client_name FROM sender_listener WHERE sender_key = ?1 AND addr = ?2 AND listener_topic = ?3",
+                    params![sk, address, topic],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional(),
+        )? {
             if !name.is_empty() {
                 self.unique_name_cache.insert(ck, name.clone());
                 return Ok(name);
@@ -1441,5 +1449,76 @@ mod tests {
         assert!(db.set_last_mess_number_from_listener(ck2, 0, 2).unwrap());
         assert_eq!(db.get_last_mess_number_for_sender(ck2).unwrap(), 2);
         assert_eq!(db.get_last_mess_number_for_sender(ck3).unwrap(), 0);
+    }
+
+    #[test]
+    fn sqlite_clear_stored_messages_propagates_catalog_error_for_legacy_row() {
+        // Missing catalog entry for legacy row still succeeds and removes the route.
+        let mut db = Sqlite::new("r8_sender", ":memory:").unwrap();
+        db.set_source_topic("r8_src");
+        db.save_listener_for_sender("127.0.0.1:9", "r8_missing", "").unwrap();
+        db.clear_stored_messages().unwrap();
+        assert!(db.get_listeners_of_sender().unwrap().is_empty());
+
+        // Real DB error during catalog lookup must propagate and preserve sender_listener.
+        let mut db = Sqlite::new("r8_sender", ":memory:").unwrap();
+        db.set_source_topic("r8_src");
+        db.save_listener_for_sender("127.0.0.1:9", "r8_news", "").unwrap();
+        db.conn.execute_batch("DROP TABLE topic_addr").unwrap();
+
+        assert!(
+            db.clear_stored_messages().is_err(),
+            "catalog error must not be swallowed"
+        );
+        assert_eq!(
+            db.get_listeners_of_sender().unwrap(),
+            vec![("127.0.0.1:9".to_string(), "r8_news".to_string())]
+        );
+    }
+
+    #[test]
+    fn sqlite_clear_stored_messages_propagates_find_connection_key_error() {
+        let mut db = Sqlite::new("r8_ck_sender", ":memory:").unwrap();
+        db.set_source_topic("r8_ck_src");
+        db.save_listener_for_sender("127.0.0.1:9", "r8_news", "peer_bad")
+            .unwrap();
+        let composite = connection_composite("r8_ck_sender", "r8_ck_src", "peer_bad");
+        db.conn
+            .execute(
+                "INSERT INTO conn_key_map (composite, connection_key) VALUES (?1, 'not_an_int')",
+                params![composite],
+            )
+            .unwrap();
+
+        assert!(
+            db.clear_stored_messages().is_err(),
+            "find_connection_key_for_sender error must not be swallowed"
+        );
+        assert_eq!(
+            db.get_listeners_of_sender().unwrap(),
+            vec![("127.0.0.1:9".to_string(), "r8_news".to_string())]
+        );
+    }
+
+    #[test]
+    fn sqlite_get_listener_unique_name_propagates_db_error() {
+        let mut db = Sqlite::new("r8_name_sender", ":memory:").unwrap();
+        db.set_source_topic("r8_name_src");
+        // Warm topic_addr_cache so get_listener_unique_name reaches the sender_listener query.
+        assert!(db.get_addresses_of_topic(false, "r8_news").unwrap().is_empty());
+
+        let missing = db
+            .get_listener_unique_name("r8_news", "127.0.0.1:9")
+            .unwrap_err();
+        assert_eq!(missing.to_string(), "!unique_name_cache.contains_key");
+
+        db.conn.execute_batch("DROP TABLE sender_listener").unwrap();
+        let err = db
+            .get_listener_unique_name("r8_news", "127.0.0.1:9")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("sender_listener"),
+            "unexpected error: {err}"
+        );
     }
 }

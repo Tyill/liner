@@ -242,16 +242,25 @@ impl Redis {
         for t in &addr_topic {
             // Prefer persisted listener name (topic\x1fname); fall back to catalog lookup.
             let listener_topic = t.1.split('\x1f').next().unwrap_or(t.1.as_str());
-            let listener_name = t
+            let listener_name = match t
                 .1
                 .split_once('\x1f')
                 .map(|(_, n)| n.to_string())
                 .filter(|n| !n.is_empty())
-                .or_else(|| {
-                    self.get_listener_unique_name(listener_topic, listener_field_addr(&t.0)).ok()
-                });
+            {
+                Some(name) => Some(name),
+                None => {
+                    // Read the topic catalog directly so Redis errors propagate while a missing entry is None.
+                    if !self.topic_addr_cache.contains_key(listener_topic) {
+                        self.init_addresses_of_topic(listener_topic)?;
+                    }
+                    self.unique_name_cache
+                        .get(&cache_name_key(listener_topic, listener_field_addr(&t.0)))
+                        .cloned()
+                }
+            };
             if let Some(listener_name) = listener_name {
-                if let Ok(Some(connection_key)) = self.find_connection_key_for_sender(&listener_name) {
+                if let Some(connection_key) = self.find_connection_key_for_sender(&listener_name)? {
                     connection_keys.push(connection_key);
                 }
             }
@@ -1376,5 +1385,87 @@ mod tests {
 
         let dbconn = store.get_dbconn().unwrap();
         let _: i64 = dbconn.del(&[k1, k2, k3]).unwrap();
+    }
+
+    #[test]
+    #[ignore]
+    fn redis_clear_stored_messages_propagates_catalog_error_for_legacy_row_via_real_redis() {
+        let redis_url =
+            std::env::var("LINER_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        );
+        let sender_name = format!("it_r8_s_{suffix}");
+        let sender_topic = format!("it_r8_t_{suffix}");
+        let missing_topic = format!("it_r8_missing_{suffix}");
+        let bad_topic = format!("it_r8_bad_{suffix}");
+        let hash_key = format!("lnr_sender:{sender_name}:{sender_topic}:listener");
+        let bad_catalog_key = format!("lnr_topic:{bad_topic}:addr");
+
+        // Missing catalog entry for legacy row still succeeds and removes the route.
+        let mut db = Redis::new(&sender_name, &redis_url).expect("redis connect");
+        db.set_source_topic(&sender_topic);
+        {
+            let dbconn = db.get_dbconn().unwrap();
+            let () = dbconn.hset(&hash_key, "127.0.0.1:9", &missing_topic).unwrap();
+        }
+        db.clear_stored_messages().unwrap();
+        assert!(db.get_listeners_of_sender().unwrap().is_empty());
+
+        // Real Redis error (WRONGTYPE) during catalog lookup must propagate and preserve route.
+        let mut db = Redis::new(&sender_name, &redis_url).expect("redis connect");
+        db.set_source_topic(&sender_topic);
+        {
+            let dbconn = db.get_dbconn().unwrap();
+            let () = dbconn.hset(&hash_key, "127.0.0.1:9", &bad_topic).unwrap();
+            let () = dbconn.set(&bad_catalog_key, "not_a_hash").unwrap();
+        }
+        let res = db.clear_stored_messages();
+        let left = db.get_listeners_of_sender().unwrap();
+        {
+            let dbconn = db.get_dbconn().unwrap();
+            let _: i64 = dbconn.del(&[&hash_key, &bad_catalog_key]).unwrap();
+        }
+        assert!(res.is_err(), "catalog error must not be swallowed");
+        assert_eq!(left, vec![("127.0.0.1:9".to_string(), bad_topic)]);
+    }
+
+    #[test]
+    #[ignore]
+    fn redis_clear_stored_messages_propagates_find_connection_key_error_via_real_redis() {
+        let redis_url =
+            std::env::var("LINER_TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1/".into());
+        let suffix = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        );
+        let sender_name = format!("it_r8ck_s_{suffix}");
+        let sender_topic = format!("it_r8ck_t_{suffix}");
+        let peer_topic = format!("it_r8ck_pt_{suffix}");
+        let hash_key = format!("lnr_sender:{sender_name}:{sender_topic}:listener");
+        let conn_key = format!("lnr_connection:{sender_name}:{sender_topic}:peer_bad:key");
+
+        let mut db = Redis::new(&sender_name, &redis_url).expect("redis connect");
+        db.set_source_topic(&sender_topic);
+        db.save_listener_for_sender("127.0.0.1:9", &peer_topic, "peer_bad")
+            .unwrap();
+        {
+            let dbconn = db.get_dbconn().unwrap();
+            let () = dbconn.set(&conn_key, "not_an_int").unwrap();
+        }
+        let res = db.clear_stored_messages();
+        let left = db.get_listeners_of_sender().unwrap();
+        {
+            let dbconn = db.get_dbconn().unwrap();
+            let _: i64 = dbconn.del(&[&hash_key, &conn_key]).unwrap();
+        }
+        assert!(
+            res.is_err(),
+            "find_connection_key_for_sender error must not be swallowed"
+        );
+        assert_eq!(left, vec![("127.0.0.1:9".to_string(), peer_topic)]);
     }
 }

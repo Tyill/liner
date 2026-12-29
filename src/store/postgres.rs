@@ -470,10 +470,16 @@ impl Store for Postgres {
             let listener_name = if !client_name.is_empty() {
                 Some(client_name)
             } else {
-                self.get_listener_unique_name(&listener_topic, &addr).ok()
+                // Read the topic catalog directly so DB errors propagate while a missing entry is None.
+                if !self.topic_addr_cache.contains_key(&listener_topic) {
+                    self.init_addresses_of_topic(&listener_topic)?;
+                }
+                self.unique_name_cache
+                    .get(&cache_name_key(&listener_topic, &addr))
+                    .cloned()
             };
             if let Some(listener_name) = listener_name {
-                if let Ok(Some(connection_key)) = self.find_connection_key_for_sender(&listener_name) {
+                if let Some(connection_key) = self.find_connection_key_for_sender(&listener_name)? {
                     connection_keys.push(connection_key);
                 }
             }
@@ -1510,5 +1516,50 @@ mod tests {
             .with_client(|c| c.query_one("SELECT pg_backend_pid()", &[])?.try_get(0))
             .expect("query backend pid after reconnect");
         assert_ne!(old_pid, new_pid);
+    }
+
+    #[test]
+    fn postgres_clear_stored_messages_propagates_catalog_error_for_legacy_row() {
+        let url = require_pg_url!();
+        let _lock = test_db_lock();
+        test_reset_tables_inner(&url);
+
+        // Missing catalog entry for legacy row still succeeds and removes the route.
+        let mut db = Postgres::new("r8_sender", &url).unwrap();
+        db.set_source_topic("r8_src");
+        db.save_listener_for_sender("127.0.0.1:9", "r8_missing", "").unwrap();
+        db.clear_stored_messages().unwrap();
+        assert!(db.get_listeners_of_sender().unwrap().is_empty());
+
+        // Real DB error during catalog lookup must propagate and preserve sender_listener.
+        let mut db = Postgres::new("r8_sender", &url).unwrap();
+        db.set_source_topic("r8_src");
+        db.save_listener_for_sender("127.0.0.1:9", "r8_news", "").unwrap();
+
+        struct RestoreTopicAddr(String);
+        impl Drop for RestoreTopicAddr {
+            fn drop(&mut self) {
+                if let Ok(mut c) = Postgres::connect_and_configure(&self.0) {
+                    let _ = c.batch_execute(
+                        "ALTER TABLE IF EXISTS topic_addr_r8 RENAME TO topic_addr",
+                    );
+                }
+            }
+        }
+        let _restore = RestoreTopicAddr(url.clone());
+        db.with_client(|c| {
+            c.batch_execute("ALTER TABLE topic_addr RENAME TO topic_addr_r8")?;
+            Ok(())
+        })
+        .unwrap();
+
+        let res = db.clear_stored_messages();
+        let left = db.get_listeners_of_sender().unwrap();
+        drop(_restore);
+        assert!(res.is_err(), "catalog error must not be swallowed");
+        assert_eq!(
+            left,
+            vec![("127.0.0.1:9".to_string(), "r8_news".to_string())]
+        );
     }
 }
