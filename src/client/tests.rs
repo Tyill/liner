@@ -1339,7 +1339,7 @@ fn messages_taken_while_the_peer_is_away_are_dropped_under_their_own_topic() {
             .collect()
     };
     assert!(
-        wait_for_cond(Duration::from_secs(15), || drops().len() >= QUEUED + 1),
+        wait_for_cond(Duration::from_secs(15), || drops().len() > QUEUED),
         "one status per dropped message: {:?}",
         statuses()
     );
@@ -1941,6 +1941,7 @@ fn apply_internal_channel_event_unsubscribed_passes_peer_addr_to_store() {
     drop(client);
 }
 
+#[cfg(feature = "redis")]
 extern "C" fn recv_track_user_cb(
     _to: *const i8,
     _from: *const i8,
@@ -4388,7 +4389,7 @@ fn store_error_of_connect_reaches_callbacks_without_the_store_lock() {
     // reports a store error.
     let key = {
         let mut store = send.db.lock().unwrap();
-        crate::store::Store::get_connection_key_for_sender(&mut *store, &recv.unique_name())
+        crate::store::Store::get_connection_key_for_sender(&mut *store, recv.unique_name())
             .expect("connection key")
     };
     rusqlite::Connection::open(db)
@@ -4517,7 +4518,7 @@ fn store_error_of_a_new_route_reaches_status_cb_after_the_state_lock() {
     // a store error while the route is restored.
     let key = {
         let mut store = send.db.lock().unwrap();
-        crate::store::Store::get_connection_key_for_sender(&mut *store, &recv.unique_name())
+        crate::store::Store::get_connection_key_for_sender(&mut *store, recv.unique_name())
             .expect("connection key")
     };
     rusqlite::Connection::open(db)
@@ -5236,7 +5237,7 @@ fn subscribe_before_run_publishes_bound_and_advertised_addrs_and_survives_restar
     let db_path = dir.join("shared.sqlite");
     let db_str = db_path.to_str().unwrap();
 
-    let received: Arc<Mutex<Vec<(String, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let received = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
 
     extern "C" fn noop_cb(
         _to: *const i8,

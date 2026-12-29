@@ -936,6 +936,7 @@ fn second_ping_keeps_the_wait_of_the_first_unanswered_one() {
 /// A data connection in the state the update reads sockets in: the stream (`0` of the list)
 /// has an unacked message and waits for a pong. The peer's end of the socket comes first.
 #[cfg(feature = "sqlite")]
+#[allow(clippy::type_complexity)]
 fn unacked_stream_waiting_for_a_pong() -> (
     StdTcpStream,
     WriteStreamList,
@@ -1747,7 +1748,7 @@ fn idle_turn_shrinks_the_queue_of_an_empty_slot_and_the_scratch() {
     let streams: WriteStreamList = vec![WriteStream::new(), WriteStream::new()];
     let burst = |mempool: &Arc<Mutex<Mempool>>| {
         (1..=1000u64)
-            .map(|n| Message::new(&mempool, 5, 7, n, b"x", false).unwrap())
+            .map(|n| Message::new(mempool, 5, 7, n, b"x", false).unwrap())
             .collect::<Vec<_>>()
     };
     {
@@ -3025,7 +3026,7 @@ fn poisoned_mempools_and_cvar_recover_in_sender_helpers() {
             tcp.read_exact(&mut hello_bytes).unwrap();
             let mut ack = Vec::with_capacity(hello::ack_frame_len(0));
             HelloAck::ok(55, "peer", "").unwrap().encode(&mut ack);
-            tcp.write_all(&mut ack).unwrap();
+            tcp.write_all(&ack).unwrap();
         });
         append_streams(&mut poll, &mut streams, &ctx, Duration::from_secs(5));
     });

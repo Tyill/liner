@@ -65,13 +65,11 @@ impl Sender {
                 && !self
                     .saved_routes
                     .contains(&(new_addr.to_string(), listener_topic.to_string()))
-            {
-                if db
+                && db
                     .save_listener_for_sender(new_addr, listener_topic, &peer_name)
                     .is_ok()
-                {
-                    self.note_route(ix, new_addr, listener_topic);
-                }
+            {
+                self.note_route(ix, new_addr, listener_topic);
             }
             return;
         }

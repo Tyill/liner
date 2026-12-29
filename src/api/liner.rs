@@ -86,6 +86,7 @@ impl Liner {
     /// Passing `None`, calling again after a successful call, calling during or after the first
     /// `run` (including after `stop`), or calling from inside a callback returns `false` with
     /// `LNR_ERR_INVALID_ARG` and leaves the current callback unchanged.
+    #[allow(clippy::type_complexity)]
     pub fn set_status_callback(
         &mut self,
         cb: Option<Box<dyn FnMut(i32, &str, &str, &str) + Send>>,

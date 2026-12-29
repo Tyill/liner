@@ -163,7 +163,7 @@ impl ClientRepr {
             sender.load_prev_connects(&mut *self.db.lock().unwrap_or_else(|e| e.into_inner()));
         }
         for addr in state.bootstrap_addrs.drain(..) {
-            if !peers.iter().any(|p| *p == addr) {
+            if !peers.contains(&addr) {
                 peers.push(addr);
             }
         }

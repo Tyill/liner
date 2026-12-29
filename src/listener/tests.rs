@@ -1132,7 +1132,7 @@ fn frame_under_foreign_connection_key_closes_the_connection() {
 
     // The cursor stayed at 1: the next frame of the right slot is 3, 2 was never taken.
     let mut again = connect_and_send(h.addr(), 42, 1);
-    h.pump_until(|h| h.conns.len() == 1 && h.received(42).len() >= 1);
+    h.pump_until(|h| h.conns.len() == 1 && !h.received(42).is_empty());
     again.write_all(&wire_frame(42, 3)).unwrap();
     h.pump_until(|h| h.received(42).len() == 2);
     assert_eq!(h.received(42), vec![1, 3]);
@@ -4542,6 +4542,7 @@ fn do_receive_cb_batched_handles_mixed_split_close_and_internal_frames() {
     }
 
     struct Capture {
+        #[allow(clippy::type_complexity)]
         events: Mutex<Vec<(bool, String, bool, Vec<u8>)>>,
         is_close: Option<Arc<AtomicBool>>,
         calls: AtomicUsize,

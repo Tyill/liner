@@ -152,7 +152,7 @@ impl Redis {
         let unique: String = self.unique_name.to_string();
         let topic_k = redis_safe(topic);
         let dbconn = self.get_dbconn()?;
-        let () = dbconn.hset(&format!("lnr_topic:{topic_k}:addr"), localhost, unique)?;
+        let () = dbconn.hset(format!("lnr_topic:{topic_k}:addr"), localhost, unique)?;
         self.init_addresses_of_topic(topic)?;
         Ok(())
     }
@@ -160,7 +160,7 @@ impl Redis {
         let localhost = self.source_localhost.to_string();
         let topic_k = redis_safe(topic);
         let dbconn = self.get_dbconn()?;
-        let () = dbconn.hdel(&format!("lnr_topic:{topic_k}:addr"), &localhost)?;
+        let () = dbconn.hdel(format!("lnr_topic:{topic_k}:addr"), localhost)?;
         self.init_addresses_of_topic(topic)?;
         Ok(())
     }
@@ -207,7 +207,7 @@ impl Redis {
         let topic = self.source_topic.clone();
         let topic_k = redis_safe(&topic);
         let dbconn = self.get_dbconn()?;
-        let () = dbconn.del(&format!("lnr_topic:{topic_k}:addr"))?;
+        let () = dbconn.del(format!("lnr_topic:{topic_k}:addr"))?;
         self.clear_topic_cache_inner(Some(&topic));
         Ok(())
     }
@@ -239,7 +239,7 @@ impl Redis {
         );
         {
             let dbconn = self.get_dbconn()?;
-            addr_topic = dbconn.hgetall(&format!("lnr_sender:{key}:listener"))?;
+            addr_topic = dbconn.hgetall(format!("lnr_sender:{key}:listener"))?;
         }
         let mut connection_keys: Vec<i32> = Vec::new();
         for t in &addr_topic {
@@ -306,7 +306,7 @@ impl Redis {
                 let () = dbconn.del(messages_key(connection_key, &mut key_buf))?;
                 let () = dbconn.del(mess_number_key(connection_key, &mut key_buf))?;
             }
-            let () = dbconn.del(&format!("lnr_sender:{key}:listener"))?;
+            let () = dbconn.del(format!("lnr_sender:{key}:listener"))?;
         }
         Ok(())
     }
@@ -346,7 +346,7 @@ impl Redis {
             redis_safe(&self.source_topic)
         );
         let dbconn = self.get_dbconn()?;
-        let raw: Vec<(String, String)> = dbconn.hgetall(&format!("lnr_sender:{key}:listener"))?;
+        let raw: Vec<(String, String)> = dbconn.hgetall(format!("lnr_sender:{key}:listener"))?;
         let mut addr_topic = Vec::new();
         for (field, value) in raw {
             let listener_topic = value
@@ -401,7 +401,7 @@ impl Redis {
     pub fn get_topic_directory(&mut self, topic: &str) -> RedisResult<Vec<(String, String)>> {
         let dbconn = self.get_dbconn()?;
         let topic_k = redis_safe(topic);
-        let rows: Vec<(String, String)> = dbconn.hgetall(&format!("lnr_topic:{topic_k}:addr"))?;
+        let rows: Vec<(String, String)> = dbconn.hgetall(format!("lnr_topic:{topic_k}:addr"))?;
         let prefix = cache_name_topic_prefix(topic);
         self.unique_name_cache
             .retain(|k, _| !k.starts_with(&prefix));
@@ -534,7 +534,7 @@ impl Redis {
         let dbconn = self.get_dbconn()?;
         let topic_k = redis_safe(topic);
         let addrs_names: Vec<(String, String)> =
-            dbconn.hgetall(&format!("lnr_topic:{topic_k}:addr"))?;
+            dbconn.hgetall(format!("lnr_topic:{topic_k}:addr"))?;
         let prefix = cache_name_topic_prefix(topic);
         self.unique_name_cache
             .retain(|k, _| !k.starts_with(&prefix));
@@ -592,7 +592,7 @@ impl Redis {
         } else {
             let dbconn = self.get_dbconn()?;
             let topic_k = redis_safe(topic);
-            let res: Option<String> = dbconn.get(&format!("lnr_topic:{topic_k}:key"))?;
+            let res: Option<String> = dbconn.get(format!("lnr_topic:{topic_k}:key"))?;
             if let Some(key) = res {
                 let value = parse_i32_res(&key, "invalid topic key")?;
                 self.topic_key_cache.insert(topic.to_owned(), value);
@@ -628,7 +628,7 @@ impl Redis {
         let source_topic: String = self.source_topic.clone();
         let dbconn = self.get_dbconn()?;
         let () = dbconn.set(
-            &format!("lnr_connection:{}:sender", connection_key),
+            format!("lnr_connection:{}:sender", connection_key),
             source_topic,
         )?;
         Ok(())
@@ -639,7 +639,7 @@ impl Redis {
     ) -> RedisResult<String> {
         let dbconn = self.get_dbconn()?;
         let topic: Option<String> =
-            dbconn.get(&format!("lnr_connection:{}:sender", connection_key))?;
+            dbconn.get(format!("lnr_connection:{}:sender", connection_key))?;
         Ok(topic.unwrap_or_default())
     }
 

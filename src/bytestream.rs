@@ -417,7 +417,6 @@ where
     let mut buff = [0; settings::BYTESTREAM_READ_BUFFER_SIZE];
     let mut len_hdr = [0u8; 4];
     let mut hdr_offs: usize = 0;
-    let msg_len: usize;
     let mem_pos: usize;
     let mem_alloc_length: usize;
     let mut mem_fill_length: usize = 0;
@@ -457,7 +456,7 @@ where
         }
     }
 
-    msg_len = u32::from_be_bytes(len_hdr) as usize;
+    let msg_len = u32::from_be_bytes(len_hdr) as usize;
     if msg_len == 0 || msg_len > settings::max_message_size() {
         print_error!(&format!(
             "invalid bytestream length: {} (max {})",
@@ -618,7 +617,7 @@ mod tests {
     impl Read for WouldBlockReader {
         fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
             if self.step < self.plan.len() {
-                let a = self.plan[self.step].clone();
+                let a = self.plan[self.step];
                 self.step += 1;
                 match a {
                     Err(k) => return Err(Error::from(k)),
@@ -669,7 +668,7 @@ mod tests {
     impl Write for WouldBlockWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             if self.step < self.plan.len() {
-                let a = self.plan[self.step].clone();
+                let a = self.plan[self.step];
                 self.step += 1;
                 match a {
                     Err(k) => return Err(Error::from(k)),
@@ -822,7 +821,7 @@ mod tests {
     #[test]
     fn read_eof_mid_payload_shutdown_and_frees() {
         let mp = mp();
-        let payload = vec![1u8; 32];
+        let payload = [1u8; 32];
         let mut msg = Vec::new();
         msg.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         msg.extend_from_slice(&payload[..10]); // truncated payload => EOF mid-message

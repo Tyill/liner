@@ -549,7 +549,7 @@ mod tests {
             let line = unsafe { std::ffi::CStr::from_ptr(msg) }
                 .to_bytes()
                 .get(..10)
-                .map_or(false, |prefix| prefix == b"own-burst-");
+                .is_some_and(|prefix| prefix == b"own-burst-");
             if line {
                 unsafe { &*(udata as *const AtomicUsize) }.fetch_add(1, Ordering::Relaxed);
             }

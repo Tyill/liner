@@ -2,8 +2,9 @@
 
 /// Stable `i32` values shared with [`include/liner.h`](../../include/liner.h).
 #[repr(i32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum ErrorCode {
+    #[default]
     Ok = 0,
     NotRunning = 1,
     AlreadyRunning = 2,
@@ -25,11 +26,5 @@ pub enum ErrorCode {
 impl ErrorCode {
     pub fn as_i32(self) -> i32 {
         self as i32
-    }
-}
-
-impl Default for ErrorCode {
-    fn default() -> Self {
-        ErrorCode::Ok
     }
 }

@@ -82,7 +82,7 @@ pub fn is_ping_body(body: &[u8]) -> bool {
 /// Number of table entries of a hello-ack with body length `body_len`; `None` when no valid
 /// hello-ack has that length. Checked before anything is allocated for the frame.
 pub fn ack_topics_count(body_len: usize) -> Option<usize> {
-    if body_len < HELLO_ACK_BODY_MIN_LEN || body_len > HELLO_ACK_BODY_MAX_LEN {
+    if !(HELLO_ACK_BODY_MIN_LEN..=HELLO_ACK_BODY_MAX_LEN).contains(&body_len) {
         return None;
     }
     match (body_len - HELLO_ACK_BODY_MIN_LEN) % ACK_ENTRY_LEN {

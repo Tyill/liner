@@ -154,6 +154,7 @@ struct PeerTables {
     wires: Mutex<Vec<Option<Arc<Mutex<PeerWire>>>>>,
     /// `(slot, topic)`: the peer's hello-ack did not list the topic, with the wire that refused it
     /// (a later hello-ack decides again).
+    #[allow(clippy::type_complexity)]
     refused: Mutex<HashMap<(usize, String), Arc<Mutex<PeerWire>>>>,
     /// `(slot, topic)`: routes used before the connection answered; its hello-ack decides them.
     unverified: Mutex<HashSet<(usize, String)>>,

@@ -119,8 +119,7 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
             // Whether a write step ran in this turn: then the scratch of the thread is in use.
             let mut stepped = false;
             let turn_now = (!did_connect_work && writable_work.len() == 1).then_some(now);
-            for n in 0..writable_work.len() {
-                let ix = writable_work[n];
+            for &ix in &writable_work {
                 let Some(stream) = streams.get_mut(ix) else {
                     continue;
                 };
@@ -504,17 +503,12 @@ pub(super) fn hello_handshake(
     })?;
     let mut frame: Vec<u8> = vec![0; hello::ack_frame_len(count)];
     frame[..std::mem::size_of::<u32>()].copy_from_slice(&prefix);
-    if let Err(err) = stream.read_exact(&mut frame[std::mem::size_of::<u32>()..]) {
-        return Err(err);
-    }
+    stream.read_exact(&mut frame[std::mem::size_of::<u32>()..])?;
     let _ = stream.set_read_timeout(None);
     let ack = HelloAck::decode(&frame)
         .map_err(|err| Error::new(ErrorKind::InvalidData, format!("hello-ack: {:?}", err)))?;
     if ack.result != HelloResult::Ok {
-        return Err(Error::new(
-            ErrorKind::Other,
-            format!("hello-ack: {:?}", ack.result),
-        ));
+        return Err(Error::other(format!("hello-ack: {:?}", ack.result)));
     }
     Ok(ack)
 }
@@ -1096,10 +1090,10 @@ fn decode_ack(frame: &[u8]) -> std::io::Result<HelloAck> {
         )
     })?;
     if ack.result != HelloResult::Ok {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            format!("hello-ack: {:?}", ack.result),
-        ));
+        return Err(std::io::Error::other(format!(
+            "hello-ack: {:?}",
+            ack.result
+        )));
     }
     Ok(ack)
 }
@@ -2086,7 +2080,7 @@ pub(super) fn ping_idle_streams(streams: &mut WriteStreamList, now: Instant) -> 
         let res = stream
             .stream
             .as_mut()
-            .map(|tcp| write_frame(tcp, &ping, &mut sent));
+            .map(|tcp| write_frame(tcp, ping, &mut sent));
         match res {
             Some(Ok(true)) => {
                 stream.last_write = now;
@@ -2095,7 +2089,7 @@ pub(super) fn ping_idle_streams(streams: &mut WriteStreamList, now: Instant) -> 
             // The peer is not reading: a ping in part would corrupt the stream, so the rest
             // of it waits with the connection for room.
             Some(Ok(false)) => {
-                stream.hold_ping(&ping, sent);
+                stream.hold_ping(ping, sent);
                 activated = true;
             }
             Some(Err(_)) | None => {

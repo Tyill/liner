@@ -38,6 +38,12 @@ pub struct Mempool {
     glued_scratch: Vec<(usize, usize)>,
 }
 
+impl Default for Mempool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Mempool {
     pub fn new() -> Mempool {
         Mempool {
@@ -754,7 +760,7 @@ mod tests {
         // Grow beyond resize threshold (in bytes).
         let total_mb = settings::MEMPOOL_OVER_SIZE_MB + 16;
         let total_bytes = total_mb * 1024 * 1024;
-        let total_chunks = (total_bytes + chunk - 1) / chunk;
+        let total_chunks = total_bytes.div_ceil(chunk);
 
         let mut positions = Vec::with_capacity(total_chunks);
         for _ in 0..total_chunks {
@@ -795,7 +801,7 @@ mod tests {
         // We should shrink 2 chunks: from 4 -> 2.
         assert_eq!(mp.buff.len(), 2);
         assert_eq!(mp.free_len, 0);
-        assert!(mp.free_mem.get(&chunk).is_none());
+        assert!(!mp.free_mem.contains_key(&chunk));
     }
 
     #[test]
@@ -806,7 +812,7 @@ mod tests {
         // Grow beyond resize threshold.
         let total_mb = settings::MEMPOOL_OVER_SIZE_MB + 16;
         let total_bytes = total_mb * 1024 * 1024;
-        let total_chunks = (total_bytes + chunk - 1) / chunk;
+        let total_chunks = total_bytes.div_ceil(chunk);
 
         let mut positions = Vec::with_capacity(total_chunks);
         for _ in 0..total_chunks {
@@ -836,7 +842,7 @@ mod tests {
 
         let total_mb = settings::MEMPOOL_OVER_SIZE_MB + 16;
         let total_bytes = total_mb * 1024 * 1024;
-        let total_chunks = (total_bytes + chunk - 1) / chunk;
+        let total_chunks = total_bytes.div_ceil(chunk);
 
         let mut positions = Vec::with_capacity(total_chunks);
         for _ in 0..total_chunks {
@@ -897,8 +903,8 @@ mod tests {
         // Free a large contiguous tail; it should coalesce into one big block.
         // Need enough free_len so the internal guard passes: (free_len - req) >= 0.2 * csz.
         let ix = 10;
-        for i in ix..total_chunks {
-            mp.free(pos[i], chunk);
+        for &p in &pos[ix..total_chunks] {
+            mp.free(p, chunk);
         }
 
         // Request 1 chunk from that coalesced region.

@@ -547,8 +547,7 @@ fn cstr_ptr(
 }
 
 fn empty_cstr() -> &'static CStr {
-    // SAFETY: single trailing NUL, no interior NUL.
-    unsafe { CStr::from_bytes_with_nul_unchecked(b"\0") }
+    c""
 }
 
 impl Default for StatusEmitter {

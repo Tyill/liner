@@ -890,7 +890,7 @@ fn ffi_stop_inside_callbacks_is_refused_and_is_busy_while_a_call_is_in_flight() 
             .to_string_lossy()
             .contains("probe: a log line raised inside an enumeration callback");
         if own && crate::status::in_user_callback() {
-            unsafe { (&*(ud as *const Probe)).run() };
+            unsafe { (*(ud as *const Probe)).run() };
         }
     }
 
@@ -901,7 +901,7 @@ fn ffi_stop_inside_callbacks_is_refused_and_is_busy_while_a_call_is_in_flight() 
         _: usize,
         ud: *mut libc::c_void,
     ) {
-        unsafe { (&*(ud as *const Probe)).run() };
+        unsafe { (*(ud as *const Probe)).run() };
     }
 
     extern "C" fn noop_recv(
@@ -1216,7 +1216,7 @@ fn log_hook_raised_under_the_client_state_lock_can_call_back_into_the_client() {
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
     std::thread::spawn(move || {
         // SAFETY: the wrapper outlives this thread; the test thread only reads its handle.
-        let ok = unsafe { (&mut *(liner_addr as *mut Liner)).add_peer_addr("") };
+        let ok = unsafe { (*(liner_addr as *const Liner)).add_peer_addr("") };
         let _ = tx.send(ok);
     });
     let ok = rx

@@ -741,12 +741,12 @@ impl Store for Postgres {
         let key: i32 = self.with_client(|client| {
             let mut tx = client.transaction()?;
             let bound = |c: &mut postgres::Transaction<'_>| -> std::result::Result<Option<i32>, Error> {
-                Ok(c.query_opt(
+                c.query_opt(
                     "SELECT connection_key FROM conn_key_map WHERE composite = $1",
                     &[&composite],
                 )?
                 .map(|r| r.try_get(0))
-                .transpose()?)
+                .transpose()
             };
             let key = match bound(&mut tx)? {
                 Some(k) => k,

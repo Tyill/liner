@@ -43,7 +43,7 @@ pub const SENDER_HELLO_TIMEOUT_MS: u64 = 5 * 1000; // 5s
 /// on the next call.
 pub const SENDER_HELLO_RETRY_THROTTLE_MS: u64 = 5 * 1000; // 5s
 /// Silence on a data connection after which the sender writes a ping; the listener answers with a pong.
-pub const SENDER_PING_INTERVAL_MS: u64 = 1 * 1000; // 1s
+pub const SENDER_PING_INTERVAL_MS: u64 = 1000; // 1s
 /// How long the oldest ping without a pong may stay unanswered before the connection is redone.
 pub const SENDER_PONG_TIMEOUT_MS: u64 = 3 * 1000; // 3s
 

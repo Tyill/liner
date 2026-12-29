@@ -125,6 +125,7 @@ pub(super) fn decode_internal_event(data: &[u8]) -> Option<InternalEvent<'_>> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_internal_event(
     is_run: bool,
     unique_name: &str,

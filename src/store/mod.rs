@@ -10,6 +10,7 @@
 pub mod redis;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
+#[allow(clippy::module_inception)]
 pub mod store;
 
 #[cfg(feature = "postgres")]

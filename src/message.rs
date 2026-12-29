@@ -624,8 +624,7 @@ fn data_pos() -> usize {
     let listener_topic_key_len = std::mem::size_of::<u32>();
     let flags_pos = listener_topic_key_pos + listener_topic_key_len;
     let flags_len = std::mem::size_of::<u8>();
-    let data_pos = flags_pos + flags_len;
-    data_pos
+    flags_pos + flags_len
 }
 
 thread_local! {

@@ -21,12 +21,7 @@ impl ClientRepr {
             );
         }
         match addr {
-            None => {
-                state.advertise = None;
-                client_ok!(state);
-                true
-            }
-            Some(s) if s.is_empty() => {
+            None | Some("") => {
                 state.advertise = None;
                 client_ok!(state);
                 true
@@ -158,7 +153,6 @@ impl ClientRepr {
         if topic_known || !sender.has_pending_peers() {
             return;
         }
-        let sender = sender;
         let acks = sender.greet_pending_peers();
         if acks.is_empty() {
             return;
