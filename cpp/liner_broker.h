@@ -311,6 +311,10 @@ public:
         std::fflush(stderr);
         m_receiveCb.release();
         m_statusCb.release();
+        for (auto& cb : m_retiredReceiveCbs){
+            cb.release();
+        }
+        m_retiredReceiveCbs.clear();
         return false;
     }
     explicit LinerBroker(lnr_hClient h) : m_hClient(h) {}

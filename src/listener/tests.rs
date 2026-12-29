@@ -744,6 +744,7 @@ fn test_ctx() -> ReadCtx {
             internal_topic_key: AtomicI32::new(-1),
             is_close: AtomicBool::new(false),
             is_stream_close: AtomicBool::new(false),
+            test_name: String::new(),
         }),
         db,
         status_emitter: StatusEmitter::new(),
@@ -1598,6 +1599,7 @@ fn store_error_on_hello_registration_closes_connection_without_slot() {
             internal_topic_key: AtomicI32::new(-1),
             is_close: AtomicBool::new(false),
             is_stream_close: AtomicBool::new(false),
+            test_name: String::new(),
         }),
         db: Arc::new(Mutex::new(
             crate::store::sqlite::Sqlite::new("listener_conns_test", db_path.to_str().unwrap())
@@ -2490,6 +2492,7 @@ fn listener_store_errors_reach_log_cb_without_the_store_lock() {
             internal_topic_key: AtomicI32::new(-1),
             is_close: AtomicBool::new(false),
             is_stream_close: AtomicBool::new(false),
+            test_name: String::new(),
         }),
         db: db.clone(),
         status_emitter: StatusEmitter::new(),
@@ -3552,31 +3555,40 @@ fn oversized_frame_after_valid_does_not_advance_cursor_on_mid_batch_stop() {
 }
 
 #[cfg(test)]
-pub(crate) struct ListenerPanicInjectGuard(&'static AtomicBool);
+pub(crate) struct ListenerPanicInjectGuard(&'static ListenerInjectSet, String);
 
 #[cfg(test)]
 impl Drop for ListenerPanicInjectGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Some(m) = self.0.get() {
+            m.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        }
     }
 }
 
 #[cfg(test)]
-pub(crate) fn test_inject_listener_stream_panic() -> ListenerPanicInjectGuard {
-    INJECT_LISTENER_STREAM_PANIC.store(true, Ordering::Release);
-    ListenerPanicInjectGuard(&INJECT_LISTENER_STREAM_PANIC)
+fn inject_listener_for(set: &'static ListenerInjectSet, name: &str) -> ListenerPanicInjectGuard {
+    let owned = name.to_owned();
+    set.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(owned.clone());
+    ListenerPanicInjectGuard(set, owned)
 }
 
 #[cfg(test)]
-pub(crate) fn test_inject_listener_recv_panic() -> ListenerPanicInjectGuard {
-    INJECT_LISTENER_RECV_PANIC.store(true, Ordering::Release);
-    ListenerPanicInjectGuard(&INJECT_LISTENER_RECV_PANIC)
+pub(crate) fn test_inject_listener_stream_panic(name: &str) -> ListenerPanicInjectGuard {
+    inject_listener_for(&INJECT_LISTENER_STREAM_PANIC, name)
 }
 
 #[cfg(test)]
-pub(crate) fn test_inject_listener_poll_err() -> ListenerPanicInjectGuard {
-    INJECT_LISTENER_POLL_ERR.store(true, Ordering::Release);
-    ListenerPanicInjectGuard(&INJECT_LISTENER_POLL_ERR)
+pub(crate) fn test_inject_listener_recv_panic(name: &str) -> ListenerPanicInjectGuard {
+    inject_listener_for(&INJECT_LISTENER_RECV_PANIC, name)
+}
+
+#[cfg(test)]
+pub(crate) fn test_inject_listener_poll_err(name: &str) -> ListenerPanicInjectGuard {
+    inject_listener_for(&INJECT_LISTENER_POLL_ERR, name)
 }
 /// Clears the inject flag on drop.
 #[cfg(test)]
@@ -3678,6 +3690,7 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
             internal_topic_key: AtomicI32::new(-1),
             is_close: AtomicBool::new(false),
             is_stream_close: AtomicBool::new(false),
+            test_name: String::new(),
         }),
         db: db.clone(),
         status_emitter: emitter.clone(),

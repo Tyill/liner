@@ -572,6 +572,8 @@ struct ListenerShared {
     internal_topic_key: AtomicI32,
     is_close: AtomicBool,
     is_stream_close: AtomicBool,
+    #[cfg(test)]
+    test_name: String,
 }
 
 /// Shared state the stream thread delivers into.
@@ -616,6 +618,12 @@ impl Listener {
         let status_emitter_stream = status_emitter.clone();
         let status_emitter_recv = status_emitter;
 
+        #[cfg(test)]
+        let test_name = db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unique_name()
+            .to_owned();
         let shared = Arc::new(ListenerShared {
             peers: PeerSlots::default(),
             receive_thread_cvar: ReceiveWake::new_raw(),
@@ -623,6 +631,8 @@ impl Listener {
             internal_topic_key: AtomicI32::new(-1),
             is_close: AtomicBool::new(false),
             is_stream_close: AtomicBool::new(false),
+            #[cfg(test)]
+            test_name,
         });
         let topic_key = db
             .lock()
@@ -665,7 +675,7 @@ impl Listener {
                 let mut events = Events::with_capacity(settings::EPOLL_LISTEN_EVENTS_COUNT);
                 let mut poll_err_msg: Option<String> = None;
                 loop{ 
-                    let poll_res = if test_take_err_listener_poll() {
+                    let poll_res = if test_take_err_listener_poll(&ctx.shared) {
                         Err(std::io::Error::other("injected poll.poll error"))
                     } else {
                         poll.poll(&mut events, conns.next_handshake_timeout())
@@ -682,7 +692,7 @@ impl Listener {
                     for ev in &events {
                         match ev.token() {                    
                             SERVER => {
-                                if test_take_panic_listener_stream() {
+                                if test_take_panic_listener_stream(&ctx.shared) {
                                     panic!("injected listener stream panic");
                                 }
                                 conns.accept(&poll, &listener);
@@ -694,7 +704,7 @@ impl Listener {
                                 }
                             }
                             token => {
-                                if test_take_panic_listener_stream() {
+                                if test_take_panic_listener_stream(&ctx.shared) {
                                     panic!("injected listener stream panic");
                                 }
                                 conns.on_ready(&poll, token, ev.is_read_closed(), &ctx, &mut slots);
@@ -780,7 +790,7 @@ impl Listener {
                         wake.sleeping.store(false, Ordering::SeqCst);
                     }
                     if has_new_mess && !shared_recv.is_close.load(Ordering::Acquire){
-                        if test_take_panic_listener_recv() {
+                        if test_take_panic_listener_recv(&shared_recv) {
                             panic!("injected listener recv panic");
                         }
                         if topic_cache.is_stale(&shared_recv.listener_topic) {
@@ -874,39 +884,49 @@ thread_local! {
     static FORCE_LISTENER_NEW_ERR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 #[cfg(test)]
-static INJECT_LISTENER_STREAM_PANIC: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static INJECT_LISTENER_RECV_PANIC: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static INJECT_LISTENER_POLL_ERR: AtomicBool = AtomicBool::new(false);
+type ListenerInjectSet = std::sync::OnceLock<Mutex<std::collections::HashSet<String>>>;
 
 #[cfg(test)]
-fn test_take_panic_listener_stream() -> bool {
-    INJECT_LISTENER_STREAM_PANIC.swap(false, Ordering::AcqRel)
+static INJECT_LISTENER_STREAM_PANIC: ListenerInjectSet = std::sync::OnceLock::new();
+#[cfg(test)]
+static INJECT_LISTENER_RECV_PANIC: ListenerInjectSet = std::sync::OnceLock::new();
+#[cfg(test)]
+static INJECT_LISTENER_POLL_ERR: ListenerInjectSet = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn test_take_listener_injected(set: &ListenerInjectSet, name: &str) -> bool {
+    set.get()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).remove(name))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+fn test_take_panic_listener_stream(shared: &ListenerShared) -> bool {
+    test_take_listener_injected(&INJECT_LISTENER_STREAM_PANIC, &shared.test_name)
 }
 #[cfg(not(test))]
 #[inline]
-fn test_take_panic_listener_stream() -> bool {
+fn test_take_panic_listener_stream(_shared: &ListenerShared) -> bool {
     false
 }
 
 #[cfg(test)]
-fn test_take_panic_listener_recv() -> bool {
-    INJECT_LISTENER_RECV_PANIC.swap(false, Ordering::AcqRel)
+fn test_take_panic_listener_recv(shared: &ListenerShared) -> bool {
+    test_take_listener_injected(&INJECT_LISTENER_RECV_PANIC, &shared.test_name)
 }
 #[cfg(not(test))]
 #[inline]
-fn test_take_panic_listener_recv() -> bool {
+fn test_take_panic_listener_recv(_shared: &ListenerShared) -> bool {
     false
 }
 
 #[cfg(test)]
-fn test_take_err_listener_poll() -> bool {
-    INJECT_LISTENER_POLL_ERR.swap(false, Ordering::AcqRel)
+fn test_take_err_listener_poll(shared: &ListenerShared) -> bool {
+    test_take_listener_injected(&INJECT_LISTENER_POLL_ERR, &shared.test_name)
 }
 #[cfg(not(test))]
 #[inline]
-fn test_take_err_listener_poll() -> bool {
+fn test_take_err_listener_poll(_shared: &ListenerShared) -> bool {
     false
 }
 

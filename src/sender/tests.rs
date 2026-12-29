@@ -1540,7 +1540,7 @@ fn panicked_step_gives_its_batch_back_and_publishes_the_slot_count() {
 
     // The panic comes with the batch off the slot and written: what was written is the
     // step's to give back.
-    let _inject = test_inject_write_lock_panic();
+    let _inject = test_inject_write_lock_panic("sender_panic_count_test");
     write_slot(&mut streams[0], &ctx, &mut WriteScratch::default());
 
     let s = &streams[0];
@@ -3238,37 +3238,45 @@ fn peer_wire_maps_local_topic_keys_to_the_peer_keys() {
 }
 
 #[cfg(test)]
-pub(crate) struct SenderPanicInjectGuard(&'static AtomicBool);
+pub(crate) struct SenderPanicInjectGuard(&'static InjectSet, String);
 
 #[cfg(test)]
 impl Drop for SenderPanicInjectGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        if let Some(m) = self.0.get() {
+            m.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.1);
+        }
     }
 }
 
 #[cfg(test)]
-pub(crate) fn test_inject_wdelay_panic() -> SenderPanicInjectGuard {
-    INJECT_WDELAY_PANIC.store(true, Ordering::Release);
-    SenderPanicInjectGuard(&INJECT_WDELAY_PANIC)
+fn inject_for(set: &'static InjectSet, name: &str) -> SenderPanicInjectGuard {
+    let owned = name.to_owned();
+    set.get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(owned.clone());
+    SenderPanicInjectGuard(set, owned)
 }
 
 #[cfg(test)]
-pub(crate) fn test_inject_write_task_panic() -> SenderPanicInjectGuard {
-    INJECT_WRITE_TASK_PANIC.store(true, Ordering::Release);
-    SenderPanicInjectGuard(&INJECT_WRITE_TASK_PANIC)
+pub(crate) fn test_inject_wdelay_panic(name: &str) -> SenderPanicInjectGuard {
+    inject_for(&INJECT_WDELAY_PANIC, name)
 }
 
 #[cfg(test)]
-pub(crate) fn test_inject_write_lock_panic() -> SenderPanicInjectGuard {
-    INJECT_WRITE_LOCK_PANIC.store(true, Ordering::Release);
-    SenderPanicInjectGuard(&INJECT_WRITE_LOCK_PANIC)
+pub(crate) fn test_inject_write_task_panic(name: &str) -> SenderPanicInjectGuard {
+    inject_for(&INJECT_WRITE_TASK_PANIC, name)
 }
 
 #[cfg(test)]
-pub(crate) fn test_inject_write_messages_panic() -> SenderPanicInjectGuard {
-    INJECT_WRITE_MESSAGES_PANIC.store(true, Ordering::Release);
-    SenderPanicInjectGuard(&INJECT_WRITE_MESSAGES_PANIC)
+pub(crate) fn test_inject_write_lock_panic(name: &str) -> SenderPanicInjectGuard {
+    inject_for(&INJECT_WRITE_LOCK_PANIC, name)
+}
+
+#[cfg(test)]
+pub(crate) fn test_inject_write_messages_panic(name: &str) -> SenderPanicInjectGuard {
+    inject_for(&INJECT_WRITE_MESSAGES_PANIC, name)
 }
 
 #[cfg(test)]

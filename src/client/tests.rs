@@ -2687,7 +2687,7 @@ fn worker_panic_wdelay_persists_queued_messages_and_marks_not_running() {
     }));
     delivered.lock().unwrap().clear();
 
-    let _inject = crate::sender::test_inject_wdelay_panic();
+    let _inject = crate::sender::test_inject_wdelay_panic("p_wd_tx_c");
     let mut accepted = Vec::new();
     for i in 0..3 {
         let payload = format!("m{i}");
@@ -2739,7 +2739,7 @@ fn worker_panic_wdelay_persists_queued_messages_and_marks_not_running() {
 #[cfg(feature = "sqlite")]
 fn run_write_task_panic_scenario(
     tag: &str,
-    inject: fn() -> crate::sender::SenderPanicInjectGuard,
+    inject: fn(&str) -> crate::sender::SenderPanicInjectGuard,
 ) {
     let _run_lock = client_run_test_lock();
     let dir = panic_test_dir(tag);
@@ -2768,7 +2768,7 @@ fn run_write_task_panic_scenario(
     }));
     delivered.lock().unwrap().clear();
 
-    let _inject = inject();
+    let _inject = inject(&tx_name);
     let expected: Vec<String> = (0..5).map(|i| format!("m{i}")).collect();
     for payload in &expected {
         assert!(tx.send_to(&rx_topic, payload.as_bytes(), true));
@@ -2886,9 +2886,9 @@ fn run_listener_panic_scenario(tag: &str, inject_recv: bool) {
     delivered.lock().unwrap().clear();
 
     let _inject = if inject_recv {
-        crate::listener::test_inject_listener_recv_panic()
+        crate::listener::test_inject_listener_recv_panic(&rx_name)
     } else {
-        crate::listener::test_inject_listener_stream_panic()
+        crate::listener::test_inject_listener_stream_panic(&rx_name)
     };
     let expected: Vec<String> = (0..3).map(|i| format!("m{i}")).collect();
     for payload in &expected {
@@ -2976,7 +2976,7 @@ fn worker_listener_poll_error_emits_status_and_preserves_messages() {
     }));
     delivered.lock().unwrap().clear();
 
-    let _inject = crate::listener::test_inject_listener_poll_err();
+    let _inject = crate::listener::test_inject_listener_poll_err(rx_name);
     let expected: Vec<String> = (0..3).map(|i| format!("m{i}")).collect();
     for payload in &expected {
         assert!(tx.send_to(rx_topic, payload.as_bytes(), true));

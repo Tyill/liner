@@ -105,7 +105,7 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
                 // an address the round takes out of backoff is no longer waited for.
                 retry_at = connects.start(&mut io, &mut streams, &ctx, now);
             }
-            if test_take_panic_wdelay() {
+            if test_take_panic_wdelay(&ctx) {
                 panic!("injected wdelay panic");
             }
             writable_streams(&streams, &mut writable_work);
@@ -1002,6 +1002,20 @@ struct StepEnv<'a> {
     status_emitter: &'a StatusEmitter,
     peers: &'a PeerTables,
     topic_keys: &'a TopicKeys,
+    #[cfg(test)]
+    test_name: &'a str,
+}
+
+impl StepEnv<'_> {
+    #[cfg(test)]
+    fn test_name(&self) -> &str {
+        self.test_name
+    }
+    #[cfg(not(test))]
+    #[inline]
+    fn test_name(&self) -> &str {
+        ""
+    }
 }
 
 impl<'a> From<&'a WriteCtx> for StepEnv<'a> {
@@ -1012,6 +1026,8 @@ impl<'a> From<&'a WriteCtx> for StepEnv<'a> {
             status_emitter: &ctx.status_emitter,
             peers: &ctx.peers,
             topic_keys: &ctx.topic_keys,
+            #[cfg(test)]
+            test_name: &ctx.test_name,
         }
     }
 }
@@ -1180,6 +1196,7 @@ pub(super) fn write_step(
             status_emitter,
             peers: &PeerTables::default(),
             topic_keys: &TopicKeys::default(),
+            test_name: "",
         },
         free,
         &mut VecDeque::new(),
@@ -1328,7 +1345,7 @@ fn step(
             }
             {
                 let mut ml = messages.lock().unwrap_or_else(|e| e.into_inner());
-                if test_take_panic_write_messages() {
+                if test_take_panic_write_messages(env.test_name()) {
                     panic!("injected write_messages panic");
                 }
                 if let Some(slot) = ml.get_mut(ix) {
@@ -1395,7 +1412,7 @@ fn step(
                 if !is_shutdown && last_send_mess_number < num_mess{
                     last_send_mess_number = num_mess;
                     guard.current = Some(mess);
-                    if test_take_panic_write_task() {
+                    if test_take_panic_write_task(env.test_name()) {
                         let _ = pool.take();
                         panic!("injected write task panic");
                     }
@@ -1476,7 +1493,7 @@ fn step(
     }
     // What was written is final: freed, or kept for the listener's ACK, or (the connection
     // is lost) put back for `check_streams_close` to persist.
-    if test_take_panic_write_lock() {
+    if test_take_panic_write_lock(env.test_name()) {
         panic!("injected write_lock panic");
     }
     let last_mess_number = s.last_mess_number;

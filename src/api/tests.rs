@@ -320,7 +320,7 @@ fn liner_run_keeps_active_recv_callback_when_sender_dead() {
     let exited_cb = Arc::clone(&exited_before_release);
 
     let mut rx = Liner::new_sqlite("rx_dead_snd_c", "rx_dead_snd_t", "127.0.0.1:0", db_str);
-    let panic_guard = crate::sender::test_inject_wdelay_panic();
+    let panic_guard = crate::sender::test_inject_wdelay_panic("rx_dead_snd_c");
     assert!(rx.run(Box::new(move |_to, _from, _data| {
         let _keep = &tracker;
         active_cb.store(true, Ordering::SeqCst);

@@ -584,10 +584,18 @@ struct WriteCtx {
     /// A wake was asked for since the thread's last `poll` returned...
     wake_pending: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    test_name: String,
 }
 
 impl WriteCtx {
     fn new(db: Arc<Mutex<dyn Store>>, hello_frame: Vec<u8>, status_emitter: StatusEmitter) -> WriteCtx {
+        #[cfg(test)]
+        let test_name = db
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unique_name()
+            .to_owned();
         WriteCtx {
             messages: Mutex::new(Vec::new()),
             mempools: Mutex::new(Vec::new()),
@@ -608,6 +616,8 @@ impl WriteCtx {
             waker: None,
             wake_pending: AtomicBool::new(false),
             thread: Mutex::new(None),
+            #[cfg(test)]
+            test_name,
         }
     }
 
@@ -817,53 +827,63 @@ impl Sender {
 }
 
 #[cfg(test)]
-static INJECT_WDELAY_PANIC: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static INJECT_WRITE_TASK_PANIC: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static INJECT_WRITE_LOCK_PANIC: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static INJECT_WRITE_MESSAGES_PANIC: AtomicBool = AtomicBool::new(false);
-#[cfg(test)]
-static PAUSED_WRITE_ADDRS: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+type InjectSet = std::sync::OnceLock<Mutex<HashSet<String>>>;
 
 #[cfg(test)]
-fn test_take_panic_wdelay() -> bool {
-    INJECT_WDELAY_PANIC.swap(false, Ordering::AcqRel)
+static INJECT_WDELAY_PANIC: InjectSet = std::sync::OnceLock::new();
+#[cfg(test)]
+static INJECT_WRITE_TASK_PANIC: InjectSet = std::sync::OnceLock::new();
+#[cfg(test)]
+static INJECT_WRITE_LOCK_PANIC: InjectSet = std::sync::OnceLock::new();
+#[cfg(test)]
+static INJECT_WRITE_MESSAGES_PANIC: InjectSet = std::sync::OnceLock::new();
+#[cfg(test)]
+static PAUSED_WRITE_ADDRS: InjectSet = std::sync::OnceLock::new();
+
+#[cfg(test)]
+fn test_take_injected(set: &InjectSet, name: &str) -> bool {
+    set.get()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).remove(name))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+fn test_take_panic_wdelay(ctx: &WriteCtx) -> bool {
+    test_take_injected(&INJECT_WDELAY_PANIC, &ctx.test_name)
 }
 #[cfg(not(test))]
 #[inline]
-fn test_take_panic_wdelay() -> bool {
+fn test_take_panic_wdelay(_ctx: &WriteCtx) -> bool {
     false
 }
 
 #[cfg(test)]
-fn test_take_panic_write_task() -> bool {
-    INJECT_WRITE_TASK_PANIC.swap(false, Ordering::AcqRel)
+fn test_take_panic_write_task(name: &str) -> bool {
+    test_take_injected(&INJECT_WRITE_TASK_PANIC, name)
 }
 #[cfg(not(test))]
 #[inline]
-fn test_take_panic_write_task() -> bool {
+fn test_take_panic_write_task(_name: &str) -> bool {
     false
 }
 
 #[cfg(test)]
-fn test_take_panic_write_lock() -> bool {
-    INJECT_WRITE_LOCK_PANIC.swap(false, Ordering::AcqRel)
+fn test_take_panic_write_lock(name: &str) -> bool {
+    test_take_injected(&INJECT_WRITE_LOCK_PANIC, name)
 }
 #[cfg(not(test))]
 #[inline]
-fn test_take_panic_write_lock() -> bool {
+fn test_take_panic_write_lock(_name: &str) -> bool {
     false
 }
 
 #[cfg(test)]
-fn test_take_panic_write_messages() -> bool {
-    INJECT_WRITE_MESSAGES_PANIC.swap(false, Ordering::AcqRel)
+fn test_take_panic_write_messages(name: &str) -> bool {
+    test_take_injected(&INJECT_WRITE_MESSAGES_PANIC, name)
 }
 #[cfg(not(test))]
 #[inline]
-fn test_take_panic_write_messages() -> bool {
+fn test_take_panic_write_messages(_name: &str) -> bool {
     false
 }
 
