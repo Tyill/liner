@@ -208,7 +208,7 @@ Rust-**`Client`** и **`Liner`** экспортируют тот же флаг �
 - Rust: **`Client::set_status_cb`** / **`Liner::set_status_callback`**
 - Python: **`set_status_callback`**
 
-Передайте null / пустой колбэк, чтобы снять. Безопасно до или после **`run`**. Rust-сеттеры (`Client::set_status_cb`, `set_log_cb`, `Liner::set_log_callback`) внутри пользовательского колбэка отказывают так же: возвращают `false` и ничего не меняют.
+Передайте null / пустой колбэк, чтобы снять `status_cb`. Безопасно до или после **`run`**. `Client::set_status_cb` отказывает внутри пользовательского колбэка (возвращает `false` и ничего не меняет), так же как init-only сеттеры лога (`set_log_cb`, `Liner::set_log_callback`, описаны ниже).
 
 Сигнатура C:
 
@@ -242,11 +242,11 @@ void (*)(int kind, const char* topic, const char* peer, const char* message, lnr
 
 По умолчанию `print_error!` пишет в stderr. Можно установить один sink на весь процесс:
 
-- C: `lnr_set_log_cb(lnr_log_cb cb, lnr_uData)` — `cb == NULL` возвращает stderr
+- C: `lnr_set_log_cb(lnr_log_cb cb, lnr_uData)` — init-only; `cb == NULL` отклоняется
 - Rust: `set_log_cb` / `Liner::set_log_callback`
 - Python: `set_log_callback`
 
-Hook **не** привязан к клиенту. Повторный `set` заменяет предыдущий колбэк. `lnr_set_log_cb` запрещён внутри пользовательского колбэка и пока не завершился другой вызов библиотеки: он возвращает `false` и сохраняет прежний хук. См. [errors-and-logging.md](errors-and-logging.md).
+Hook **не** привязан к клиенту и устанавливается **один раз** на процесс (`udata` должен жить до выхода процесса). Вызов с `cb == NULL` или после успешной установки возвращает `false` и ничего не меняет (отклонённый `cb == NULL` слот не занимает). Вызов внутри пользовательского колбэка возвращает `false`, не занимая слот; выполняющийся не-колбэкный вызов библиотеки первой установке не мешает. См. [errors-and-logging.md](errors-and-logging.md).
 
 ---
 

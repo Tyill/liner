@@ -113,13 +113,9 @@ impl Liner {
     }
 
     pub fn last_error_message(&self) -> String {
-        unsafe {
-            let p = lnr_last_error_message(self.hclient);
-            if p.is_null() {
-                return String::new();
-            }
-            CStr::from_ptr(p).to_string_lossy().into_owned()
-        }
+        get_live_client(self.hclient)
+            .map(|c| c.last_error_message())
+            .unwrap_or_default()
     }
 
     pub fn version() -> &'static str {

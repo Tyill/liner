@@ -250,7 +250,8 @@ public:
 
   /// Matches C `lnr_send_to` last argument. Default `true` (at-least-once). Use `false` when peers
   /// use different SQLite files so acks are not shared (see docs/using-sqlite.md).
-  bool sendTo(const std::string& topic, const std::string& data, bool at_least_once_delivery = true){
+  /// `data` is passed as a view without copying (embedded NULs preserved; no NUL terminator needed).
+  bool sendTo(const std::string& topic, std::string_view data, bool at_least_once_delivery = true){
       if (m_hClient){
           return lnr_send_to(m_hClient, topic.c_str(), data.data(), data.size(),
                              at_least_once_delivery ? TRUE : FALSE);
@@ -258,7 +259,7 @@ public:
       return false;
   }
 
-  bool sendAll(const std::string& topic, const std::string& data, bool at_least_once_delivery = true){
+  bool sendAll(const std::string& topic, std::string_view data, bool at_least_once_delivery = true){
       if (m_hClient){
           return lnr_send_all(m_hClient, topic.c_str(), data.data(), data.size(),
                               at_least_once_delivery ? TRUE : FALSE);

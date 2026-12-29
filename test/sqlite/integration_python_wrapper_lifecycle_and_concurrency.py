@@ -511,7 +511,6 @@ c = state["c"]
 started = time.monotonic()
 ok = c.run(lambda *_: None)
 elapsed = time.monotonic() - started
-liner.set_log_callback(None)
 busy.close()
 assert state["closed"], "the log callback was not raised"
 assert not ok, "run() must fail on a busy port"
@@ -595,7 +594,6 @@ c = liner.Client.new_sqlite("victim", "t_victim", "127.0.0.1:0", {db_path!r})
 state[0] = c
 ok = c.run(lambda *_: None)
 state[0] = None
-liner.set_log_callback(None)
 assert state[1], "the log callback was not raised"
 assert ok, "run() must succeed"
 assert c.hClient_ is None, "close() from the log callback must take the handle"
@@ -698,7 +696,6 @@ assert getattr(c, "_cb_owner_", None) == holder["ident"], (
 )
 go.set()
 h.join(10)
-liner.set_log_callback(None)
 assert state["closed"], "the log callback was not raised"
 assert state["returned"], "close() from the log callback did not return: it waited for its own lock"
 assert not h.is_alive(), "the holder thread is still blocked"
@@ -788,7 +785,6 @@ state[0] = c
 state[2] = c.run(lambda *_: None)
 run_returned.set()
 time.sleep(0.3)  # the drain has given up: the refusal is final
-liner.set_log_callback(None)
 assert state[1], "the log callback was not raised"
 assert state[2], "run() must succeed"
 assert c.hClient_ is None, "close() from the log callback must take the handle"
@@ -828,9 +824,209 @@ print("trampoline kept with the deferred handle")
     return 0
 
 
+def test_send_buffer_types(lib_path: Path) -> None:
+    import array
+    import threading
+    import liner
+
+    liner.loadLib(str(lib_path))
+    db_path, cleanup = temp_shared_db("liner_py_send_bufs_")
+    try:
+        with (
+            liner.Client.new_sqlite("buf_lis", "t_buf_lis", "127.0.0.1:0", db_path) as lis,
+            liner.Client.new_sqlite("buf_snd", "t_buf_snd", "127.0.0.1:0", db_path) as snd,
+        ):
+            got = []
+            lock = threading.Lock()
+            all_done = threading.Event()
+            expected_count = 12
+
+            def on_rx(to_t, from_t, data):
+                if to_t == "t_buf_lis" and from_t == "t_buf_snd":
+                    with lock:
+                        got.append(data)
+                        if len(got) == expected_count:
+                            all_done.set()
+
+            assert lis.subscribe("t_buf_snd"), "subscribe failed"
+            assert lis.run(on_rx), "lis run failed"
+            assert snd.run(lambda *_: None), "snd run failed"
+
+            # Empty buffers must be rejected cleanly with ERR_INVALID_ARG.
+            for empty in (b"", bytearray(), memoryview(b""), memoryview(bytearray())):
+                assert not snd.send_to("t_buf_lis", empty), f"empty send_to accepted: {type(empty)}"
+                assert snd.last_error_code() == liner.ERR_INVALID_ARG, snd.last_error_code()
+                assert not snd.send_all("t_buf_lis", empty), f"empty send_all accepted: {type(empty)}"
+                assert snd.last_error_code() == liner.ERR_INVALID_ARG, snd.last_error_code()
+
+            # Check zero-copy pinning for bytearray (resize fails during the C call) and raw int/bool args.
+            ba_pin = bytearray(b"\x00pin\x00check")
+            real_send_to = liner.lib_.lnr_send_to
+            seen_call = []
+
+            def spy_send_to(h, topic, c_data, dlen, alo):
+                seen_call.append((type(dlen), type(alo)))
+                try:
+                    ba_pin.extend(b"X")
+                    raise AssertionError("bytearray was resizable during lnr_send_to (copied instead of zero-copy)")
+                except BufferError:
+                    pass
+                return real_send_to(h, topic, c_data, dlen, alo)
+
+            liner.lib_.lnr_send_to = spy_send_to
+            try:
+                assert snd.send_to("t_buf_lis", ba_pin, False), "send_to bytearray (zero-copy) failed"
+            finally:
+                liner.lib_.lnr_send_to = real_send_to
+            assert seen_call == [(int, bool)], f"unexpected arg types passed to ctypes: {seen_call}"
+            # Export lock must be released once send_to returns.
+            ba_pin.extend(b"!")
+            assert ba_pin.endswith(b"!")
+
+            b_val = b"\x00bytes\x00val"
+            ba_val = bytearray(b"\x00ba\x00val")
+            mv_ba_backing = bytearray(b"XX\x00mvba\x00YY")
+            mv_ba = memoryview(mv_ba_backing)[2:-2]
+            mv_bytes = memoryview(b"XX\x00mvb\x00YY")[2:-2]
+            mv_noncontig = memoryview(bytearray(b"a1b2c3"))[::2]
+            arr_b = array.array("B", b"\x00arr\x00")
+
+            # 1 already sent (ba_pin) + 11 below = 12 total.
+            payloads = [
+                ("send_to", b_val, True, b_val),
+                ("send_to", ba_val, False, bytes(ba_val)),
+                ("send_to", mv_ba, True, bytes(mv_ba)),
+                ("send_to", mv_bytes, False, bytes(mv_bytes)),
+                ("send_to", mv_noncontig, True, b"abc"),
+                ("send_to", arr_b, False, bytes(arr_b)),
+                ("send_all", b_val, False, b_val),
+                ("send_all", ba_val, True, bytes(ba_val)),
+                ("send_all", mv_ba, False, bytes(mv_ba)),
+                ("send_all", mv_bytes, True, bytes(mv_bytes)),
+                ("send_all", mv_noncontig, False, b"abc"),
+            ]
+            expected = [b"\x00pin\x00check"]
+            for method, payload, alo, exp in payloads:
+                fn = snd.send_to if method == "send_to" else snd.send_all
+                assert fn("t_buf_lis", payload, alo), f"{method} failed for {type(payload)}"
+                expected.append(exp)
+
+            # Mutatable buffers must be unlocked after returning (release our own memoryview first).
+            ba_val.extend(b"!")
+            mv_ba.release()
+            mv_ba_backing.extend(b"!")
+
+            assert all_done.wait(timeout=5.0), f"expected {expected_count} messages, got {len(got)}: {got!r}"
+            with lock:
+                assert got == expected, f"mismatch:\ngot={got!r}\nexp={expected!r}"
+    finally:
+        cleanup()
+
+
+def test_init_only_log_callback_in_subprocess(lib_path: Path) -> None:
+    """Init-only ``lnr_set_log_cb`` on the release library: NULL and repeats fail, callback refuses without consuming slot, in-flight non-callback call allows first install."""
+    db_path, cleanup = temp_shared_db("liner_py_init_log_")
+    try:
+        child_code = f"""
+import ctypes, sys, threading
+sys.path.insert(0, {str(PROJECT_ROOT / "python")!r})
+import liner
+
+liner.loadLib({str(lib_path)!r})
+lib = liner.lib_
+ADDR_CB = ctypes.CFUNCTYPE(None, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p)
+
+assert liner.set_log_callback(None) is False, "None before install must return False"
+
+c = liner.Client.new_sqlite("init_log", "t_init_log", "127.0.0.1:0", {db_path!r})
+assert c.run(lambda _t, _f, _d: None), "c.run"
+
+from_cb = []
+cb_res = []
+def on_addr_refuse(_addr, _name, _udata):
+    cb_res.append(liner.set_log_callback(from_cb.append))
+
+assert lib.lnr_list_addresses(c.hClient_, b"t_init_log", ADDR_CB(on_addr_refuse), None)
+assert cb_res == [False], f"set_log_callback inside user callback must return False, got {{cb_res}}"
+assert not from_cb, "refused callback inside user callback must not receive logs"
+
+entered = threading.Event()
+release = threading.Event()
+def on_addr_hold(_addr, _name, _udata):
+    entered.set()
+    release.wait(10)
+
+holder_ok = []
+holder = threading.Thread(
+    target=lambda: holder_ok.append(
+        lib.lnr_list_addresses(c.hClient_, b"t_init_log", ADDR_CB(on_addr_hold), None)
+    )
+)
+holder.start()
+assert entered.wait(5), "holder did not enter enumeration callback"
+
+reenter_mode = [None]
+reenter_res = []
+second_logs = []
+first_logs = []
+def on_first_log(msg):
+    first_logs.append(msg)
+    mode = reenter_mode[0]
+    if mode is not None:
+        reenter_mode[0] = None
+        arg = None if mode == "none" else second_logs.append
+        reenter_res.append((mode, liner.set_log_callback(arg)))
+
+try:
+    installed = liner.set_log_callback(on_first_log)
+finally:
+    release.set()
+    holder.join(10)
+
+assert holder_ok == [True], f"holder failed: {{holder_ok}}"
+assert installed is True, "first install must succeed even while another library call is in flight"
+
+lib.lnr_delete_client(None)
+n_before = len(first_logs)
+assert n_before >= 1, "first log callback must receive print_error!"
+
+reenter_mode[0] = "cb"
+assert liner.set_log_callback(second_logs.append) is False, "second install must return False"
+reenter_mode[0] = "none"
+assert liner.set_log_callback(None) is False, "None after install must return False"
+
+lib.lnr_delete_client(None)
+assert reenter_res == [("cb", False), ("none", False)], f"reentrant set_log_callback failed: {{reenter_res}}"
+assert len(first_logs) > n_before, "first log callback must stay active after refused calls"
+assert not second_logs, f"second callback must not receive logs, got {{second_logs}}"
+assert any("already set" in line for line in first_logs), f"missing already-set refusal log: {{first_logs}}"
+assert any("must not be null" in line for line in first_logs), f"missing null refusal log: {{first_logs}}"
+assert not from_cb
+
+c.close()
+assert c.hClient_ is None
+"""
+        proc = subprocess.run(
+            [sys.executable, "-c", child_code],
+            cwd=str(PROJECT_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=40,
+        )
+        assert proc.returncode == 0, f"init-only log cb failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        cb_refusals = proc.stderr.count("lnr_set_log_cb is not allowed inside a user callback")
+        assert cb_refusals == 3, (
+            f"expected 3 callback refusal logs on stderr (1 from addr cb + 2 reentrant), got {cb_refusals}:\n{proc.stderr}"
+        )
+    finally:
+        cleanup()
+
+
 def main() -> int:
     lib_path = _resolve_lib_path()
     log(f"using library: {lib_path}")
+    test_send_buffer_types(lib_path)
+    log("OK: send_to/send_all buffer types and zero-copy bytearray")
     test_concurrent_set_status_callback(lib_path)
     log("OK: concurrent set_status_callback")
     test_drop_without_close_in_subprocess(lib_path)
@@ -847,6 +1043,8 @@ def main() -> int:
     log("OK: receive trampoline kept with the deferred handle across a drain during run()")
     test_refused_delete_and_busy_refusal_in_subprocess(lib_path)
     log("OK: refused delete and busy set_status_callback, no retry")
+    test_init_only_log_callback_in_subprocess(lib_path)
+    log("OK: init-only lnr_set_log_cb")
     return 0
 
 

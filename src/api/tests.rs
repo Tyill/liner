@@ -49,12 +49,12 @@ extern "C" fn log_hook_sets_flag(msg: *const i8, udata: *mut libc::c_void) {
     }
 }
 
-/// `lnr_set_log_cb` is refused while any call of the library is in flight on any thread, and
-/// the tests of the parallel suite make such calls: waits for a quiet moment, then installs.
+/// In unit tests `set_log_cb` stays replaceable so `test_log_hook_lock()` callers can install and
+/// clear hooks, but it still refuses while the hook runs on another thread: retry briefly.
 unsafe fn set_log_cb_when_quiet(cb: super::callbacks::LogCbackC, udata: *mut libc::c_void) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        if super::handles::calls_in_flight() == 0 && lnr_set_log_cb(cb, udata) {
+        if lnr_set_log_cb(cb, udata) {
             return true;
         }
         assert!(std::time::Instant::now() < deadline, "lnr_set_log_cb was not accepted in time");
@@ -193,34 +193,6 @@ fn ffi_catch_client_sets_internal_last_error_on_panic() {
         assert!(lnr_delete_client(client));
     }
     let _ = std::fs::remove_file(&db_path);
-}
-
-/// The count of calls in flight is kept per thread and summed: a call held on another thread
-/// is seen from this one.
-#[test]
-fn calls_in_flight_counts_the_calls_of_other_threads() {
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<std::thread::ThreadId>();
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let worker = std::thread::spawn(move || {
-        let me = std::thread::current().id();
-        assert_eq!(super::handles::calls_in_flight_on(me), 0);
-        let call = super::handles::CallInFlight::enter();
-        entered_tx.send(me).unwrap();
-        release_rx
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .unwrap();
-        assert_eq!(super::handles::calls_in_flight_on(me), 1);
-        drop(call);
-        assert_eq!(super::handles::calls_in_flight_on(me), 0);
-    });
-    let worker_id = entered_rx
-        .recv_timeout(std::time::Duration::from_secs(30))
-        .unwrap();
-    assert_eq!(super::handles::calls_in_flight_on(worker_id), 1);
-    // Seen through the sum as well: other test threads may hold calls of their own.
-    assert!(super::handles::calls_in_flight() >= 1);
-    release_tx.send(()).unwrap();
-    worker.join().unwrap();
 }
 
 /// `Liner::send_to` / `send_all` call the client without the C entry point; a topic with an
@@ -655,9 +627,8 @@ fn ffi_delete_client_and_set_status_cb_are_refused_while_a_call_is_in_flight() {
 /// `lnr_stop` inside a user callback (the enumeration callback of `lnr_list_addresses`, the
 /// log hook raised inside one, `receive_cb`) is refused with `LNR_ERR_INVALID_ARG` and
 /// changes nothing: the client keeps running until it is stopped after the callback has
-/// returned. `lnr_set_log_cb` is refused there too, and while any call of the library is in
-/// flight on another thread. While another call on the handle is in flight, a stop from
-/// outside a callback is refused with `LNR_ERR_BUSY` and changes nothing.
+/// returned. `lnr_set_log_cb` is refused there too. While another call on the handle is in flight,
+/// a stop from outside a callback is refused with `LNR_ERR_BUSY` and changes nothing.
 #[cfg(feature = "sqlite")]
 #[test]
 fn ffi_stop_inside_callbacks_is_refused_and_is_busy_while_a_call_is_in_flight() {
@@ -929,13 +900,12 @@ fn ffi_stop_inside_callbacks_is_refused_and_is_busy_while_a_call_is_in_flight() 
         let stop_res = unsafe { lnr_stop(c3) } as i32;
         let last_err = unsafe { lnr_last_error_code(c3) };
         let running = unsafe { lnr_is_running(c3) };
-        let log_cb_res = unsafe { lnr_set_log_cb(None, std::ptr::null_mut()) } as i32;
         {
             let (lock, cv) = &held.release;
             *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
             cv.notify_all();
         }
-        (stop_res, last_err, running, log_cb_res, worker.join().is_ok())
+        (stop_res, last_err, running, worker.join().is_ok())
     });
     assert_eq!(
         refused.0, 0,
@@ -943,11 +913,7 @@ fn ffi_stop_inside_callbacks_is_refused_and_is_busy_while_a_call_is_in_flight() 
     );
     assert_eq!(refused.1, ErrorCode::Busy as i32);
     assert!(refused.2, "a refused stop must leave the client running");
-    assert_eq!(
-        refused.3, 0,
-        "lnr_set_log_cb must be refused while a call of the library is in flight"
-    );
-    assert!(refused.4, "lnr_list_addresses must return");
+    assert!(refused.3, "lnr_list_addresses must return");
     assert!(
         unsafe { lnr_stop(c3) },
         "after that call returned, stop works"
@@ -1105,17 +1071,9 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         set_cb_res: AtomicI32,
         last_err: AtomicI32,
         calls: AtomicUsize,
-        /// Whether `lnr_set_log_cb` is tried from the callback too: only where no call of the
-        /// library is in flight there, i.e. a receive or status callback on a library thread.
+        /// Whether `lnr_set_log_cb` is tried from the callback too.
         probe_log_cb: bool,
         log_cb_res: AtomicI32,
-        /// The attempt saw no other call of the library in flight right before and after it:
-        /// then only the callback can be the reason of a refusal.
-        log_cb_quiet: AtomicBool,
-        /// Attempts made, and the other calls in flight right before and after the last one.
-        log_cb_attempts: AtomicUsize,
-        log_cb_others_before: AtomicUsize,
-        log_cb_others_after: AtomicUsize,
         /// The callback has returned from `run`: its refusals are all recorded by then.
         done: AtomicBool,
     }
@@ -1130,10 +1088,6 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
                 calls: AtomicUsize::new(0),
                 probe_log_cb,
                 log_cb_res: AtomicI32::new(-1),
-                log_cb_quiet: AtomicBool::new(false),
-                log_cb_attempts: AtomicUsize::new(0),
-                log_cb_others_before: AtomicUsize::new(0),
-                log_cb_others_after: AtomicUsize::new(0),
                 done: AtomicBool::new(false),
             }
         }
@@ -1148,39 +1102,15 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
             self.set_cb_res
                 .store(lnr_set_status_cb(self.handle, None, std::ptr::null_mut()) as i32, SeqCst);
             if self.probe_log_cb {
-                self.try_log_cb();
+                self.log_cb_res
+                    .store(lnr_set_log_cb(None, std::ptr::null_mut()) as i32, SeqCst);
             }
             self.done.store(true, SeqCst);
         }
 
-        /// `lnr_set_log_cb` has no handle: a refusal is told by `FALSE` alone, and the library
-        /// refuses for as long as any other call of the library is in flight — which the tests
-        /// running in parallel make happen. So it is tried again until no other call was in
-        /// flight right before and after the attempt.
-        unsafe fn try_log_cb(&self) {
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                let others_before = super::handles::calls_in_flight();
-                let res = lnr_set_log_cb(None, std::ptr::null_mut()) as i32;
-                let others_after = super::handles::calls_in_flight();
-                self.log_cb_res.store(res, SeqCst);
-                self.log_cb_others_before.store(others_before, SeqCst);
-                self.log_cb_others_after.store(others_after, SeqCst);
-                self.log_cb_attempts.fetch_add(1, SeqCst);
-                let quiet = others_before == 0 && others_after == 0;
-                self.log_cb_quiet.store(quiet, SeqCst);
-                if res != 0 || quiet || Instant::now() >= deadline {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        }
-
-        /// Waits for the callback to return from `run`: a callback on a library thread is
-        /// raised while a call of the test thread is still in flight, and `run` may wait for
-        /// the library to get quiet.
+        /// Waits for the callback to return from `run`.
         fn wait_done(&self) {
-            let deadline = Instant::now() + Duration::from_secs(3) + Duration::from_secs(3);
+            let deadline = Instant::now() + Duration::from_secs(6);
             while !self.done.load(SeqCst) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1195,15 +1125,6 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         }
 
         fn assert_log_cb_refused(&self) {
-            assert!(
-                self.log_cb_quiet.load(SeqCst),
-                "no attempt saw the library without another call in flight: \
-                 attempts {}, others before/after the last one: {}/{}, lnr_set_log_cb returned {}",
-                self.log_cb_attempts.load(SeqCst),
-                self.log_cb_others_before.load(SeqCst),
-                self.log_cb_others_after.load(SeqCst),
-                self.log_cb_res.load(SeqCst)
-            );
             assert_eq!(
                 self.log_cb_res.load(SeqCst),
                 0,
@@ -1330,8 +1251,7 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
             false
         ));
         wait_calls(&probe);
-        // No call of the library is in flight on the receive thread: the refusal of
-        // `lnr_set_log_cb` there is the ban, not the in-flight check.
+        // `lnr_set_log_cb` is refused inside the callback.
         probe.wait_done();
         probe.assert_log_cb_refused();
         assert!(lnr_is_running(lis), "refused delete must leave the client running");

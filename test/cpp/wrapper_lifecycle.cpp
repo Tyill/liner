@@ -17,6 +17,8 @@
 //    as std::string_view; every kind of a callable taking std::string_view given to `run` is
 //    accepted, one taking const std::string& does not compile; an empty callback or a null function pointer
 //    is refused. Needs C++17.
+// 8. sendTo and sendAll accept std::string_view slices (with embedded NUL and no terminator),
+//    const char*, and std::string; an empty std::string_view is refused without dereferencing null.
 
 #include "liner_broker.h"
 
@@ -622,6 +624,51 @@ int main(int argc, char** argv) {
         check(!lis.run(fn) && !lis.isRunning(), "7: a null function pointer is refused");
         check(!lis.run(fnNoexcept) && !lis.isRunning(),
               "7: a null noexcept function pointer is refused");
+    }
+
+    // 8) sendTo and sendAll take std::string_view without copying or needing a NUL terminator;
+    //    empty default-constructed string_view (data() == nullptr) is refused cleanly.
+    {
+        LinerBroker lis = LinerBroker::createSqlite("wrap_lis8", "wrap_t8", addr, db);
+        LinerBroker snd = LinerBroker::createSqlite("wrap_snd8", "wrap_s8", "127.0.0.1:0", db);
+        std::mutex rxMu;
+        std::vector<std::string> got;
+        check(lis.isValid() && lis.subscribe("wrap_s8") &&
+                  lis.run([&](std::string_view to, std::string_view from, std::string_view data) {
+                      if (to == "wrap_t8" && from == "wrap_s8") {
+                          std::lock_guard<std::mutex> lock(rxMu);
+                          got.emplace_back(data.data(), data.size());
+                      }
+                  }),
+              "8: listener started");
+        check(snd.isValid() && snd.run(&onRecvNoop), "8: sender started");
+
+        const std::string backing = std::string("XX\0ab\0cYY", 9);
+        const std::string_view slice(backing.data() + 2, 5);  // "\0ab\0c", not NUL-terminated
+        const std::string expectedSlice(slice.data(), slice.size());
+        const char* cstr = "from_cstr";
+        const std::string expectedStr = "from_std_string";
+        const std::string_view emptyView{};
+
+        check(!snd.sendTo("wrap_t8", emptyView) && snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendTo rejects empty string_view without crashing");
+        check(!snd.sendAll("wrap_t8", emptyView) && snd.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "8: sendAll rejects empty string_view without crashing");
+        check(snd.sendTo("wrap_t8", slice), "8: sendTo accepts non-terminated string_view slice");
+        check(snd.sendTo("wrap_t8", cstr), "8: sendTo accepts const char*");
+        check(snd.sendAll("wrap_t8", slice), "8: sendAll accepts non-terminated string_view slice");
+        check(snd.sendAll("wrap_t8", expectedStr), "8: sendAll accepts std::string");
+        check(waitUntil([&] {
+                  std::lock_guard<std::mutex> lock(rxMu);
+                  return got.size() == 4;
+              }, 5000),
+              "8: all four messages delivered");
+        std::lock_guard<std::mutex> lock(rxMu);
+        check(got.size() == 4 && got[0] == expectedSlice && got[1] == cstr &&
+                  got[2] == expectedSlice && got[3] == expectedStr,
+              "8: delivered bytes match slices exactly including embedded NULs");
+        lis.stop();
+        snd.stop();
     }
 
     std::printf("%s\n", g_failures == 0 ? "TOTAL OK" : "FAILED");

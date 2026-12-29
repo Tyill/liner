@@ -27,6 +27,8 @@ _deferred_handles = []
 # Handle values (`hClient_.value`) whose deferred record a thread is deleting right now.
 _deleting_handles = set()
 _active_cb_depths = {}
+_ctypes_byref = ctypes.byref
+_c_char_from_buffer = ctypes.c_char.from_buffer
 
 
 def _cb_enter(h_val):
@@ -144,35 +146,31 @@ def version() -> str:
     return raw.decode("utf-8") if raw else ""
 
 def set_log_callback(log_cback):
-    """Process-global log callback: ``fn(message: str)``. Pass ``None`` to restore stderr.
+    """Process-global log callback (init-only): ``fn(message: str)``.
 
-    Not allowed inside a user callback and while another call of the library is in flight:
-    returns ``False`` and keeps the current hook.
+    Can be set once. ``None`` and subsequent calls return ``False`` and keep the current sink
+    (stderr if unset). Not allowed inside a user callback.
     """
     global lib_, _logCBack
     if not lib_:
         raise Exception('lib not load')
     pfun = lib_.lnr_set_log_cb
-    with _logLock:
-        if log_cback is None:
-            res = pfun(ctypes.c_void_p(0), ctypes.c_void_p(0))
-            if res:
-                if _logCBack is not None:
-                    _retiredLogCBacks.append(_logCBack)
-                _logCBack = None
-            return res
+    if log_cback is None:
+        return pfun(ctypes.c_void_p(0), ctypes.c_void_p(0))
 
-        def c_cb(msg, _udata):
-            m = msg.decode("utf-8") if msg else ""
-            log_cback(m)
+    def c_cb(msg, _udata):
+        m = msg.decode("utf-8") if msg else ""
+        log_cback(m)
 
-        new_cb = _LOG_CB_TYPE(c_cb)
-        res = pfun(ctypes.cast(new_cb, ctypes.c_void_p), ctypes.c_void_p(0))
-        if res:
-            if _logCBack is not None:
-                _retiredLogCBacks.append(_logCBack)
+    # Call into Rust without holding _logLock: a refused init-only call logs synchronously
+    # on this thread, and OnceLock::set arbitrates concurrent first installs. The local
+    # new_cb keeps the trampoline alive across the FFI call.
+    new_cb = _LOG_CB_TYPE(c_cb)
+    res = pfun(ctypes.cast(new_cb, ctypes.c_void_p), ctypes.c_void_p(0))
+    if res:
+        with _logLock:
             _logCBack = new_cb
-        return res
+    return res
 
 
 def set_max_message_size(bytes_: int) -> bool:
@@ -213,7 +211,6 @@ def get_max_send_queue() -> int:
 
 _logLock = threading.Lock()
 _logCBack = None
-_retiredLogCBacks = []
 
 
 def _configure_lib(lib):
@@ -711,21 +708,39 @@ class Client:
         raw = lib_.lnr_published_addr(self.hClient_)
         return raw.decode("utf-8") if raw else None
 
-    def send_to(self, to_topic: str, data: Union[bytes, bytearray], at_least_once_delivery: bool = True) -> bool:
-        """``data``: ``bytes``, ``bytearray``, or buffer object. ``at_least_once_delivery``: same as C API; default ``True``. Use ``False`` for isolated per-process SQLite."""
+    def send_to(self, to_topic: str, data: Union[bytes, bytearray, memoryview], at_least_once_delivery: bool = True) -> bool:
+        """``data``: ``bytes``, ``bytearray``, or buffer object (zero-copy for ``bytes`` and contiguous writable buffers). ``at_least_once_delivery``: same as C API; default ``True``. Use ``False`` for isolated per-process SQLite."""
         c_to_topic = to_topic.encode("utf-8")
-        c_at_least_once_delivery = ctypes.c_bool(at_least_once_delivery)
-        c_dlen = ctypes.c_size_t(len(data))
-        c_data = data if isinstance(data, bytes) else (ctypes.c_char * len(data)).from_buffer_copy(data)
-        return bool(lib_.lnr_send_to(self.hClient_, c_to_topic, c_data, c_dlen, c_at_least_once_delivery))
+        dlen = len(data)
+        if isinstance(data, bytes):
+            c_data = data
+        elif dlen == 0:
+            c_data = None
+        elif isinstance(data, bytearray):
+            c_data = _ctypes_byref(_c_char_from_buffer(data))
+        else:
+            try:
+                c_data = _ctypes_byref(_c_char_from_buffer(data))
+            except (TypeError, BufferError):
+                c_data = bytes(data)
+        return bool(lib_.lnr_send_to(self.hClient_, c_to_topic, c_data, dlen, at_least_once_delivery))
     
-    def send_all(self, to_topic: str, data: Union[bytes, bytearray], at_least_once_delivery: bool = True) -> bool:
+    def send_all(self, to_topic: str, data: Union[bytes, bytearray, memoryview], at_least_once_delivery: bool = True) -> bool:
         """Same payload and third-argument semantics as :meth:`send_to`."""
         c_to_topic = to_topic.encode("utf-8")
-        c_at_least_once_delivery = ctypes.c_bool(at_least_once_delivery)
-        c_dlen = ctypes.c_size_t(len(data))
-        c_data = data if isinstance(data, bytes) else (ctypes.c_char * len(data)).from_buffer_copy(data)
-        return bool(lib_.lnr_send_all(self.hClient_, c_to_topic, c_data, c_dlen, c_at_least_once_delivery))
+        dlen = len(data)
+        if isinstance(data, bytes):
+            c_data = data
+        elif dlen == 0:
+            c_data = None
+        elif isinstance(data, bytearray):
+            c_data = _ctypes_byref(_c_char_from_buffer(data))
+        else:
+            try:
+                c_data = _ctypes_byref(_c_char_from_buffer(data))
+            except (TypeError, BufferError):
+                c_data = bytes(data)
+        return bool(lib_.lnr_send_all(self.hClient_, c_to_topic, c_data, dlen, at_least_once_delivery))
     
     def subscribe(self, to_topic: str)->bool:
         return bool(lib_.lnr_subscribe(self.hClient_, to_topic.encode("utf-8")))

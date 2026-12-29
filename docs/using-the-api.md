@@ -208,7 +208,7 @@ Additive API:
 - Rust: **`Client::set_status_cb`** / **`Liner::set_status_callback`**
 - Python: **`set_status_callback`**
 
-Pass a null / empty callback to clear. Safe before or after **`run`**. The Rust setters (`Client::set_status_cb`, `set_log_cb`, `Liner::set_log_callback`) refuse a call inside a user callback the same way: they return `false` and change nothing.
+Pass a null / empty callback to clear `status_cb`. Safe before or after **`run`**. `Client::set_status_cb` refuses a call inside a user callback (returns `false` and changes nothing), as do the init-only log setters (`set_log_cb`, `Liner::set_log_callback`, described below).
 
 C signature:
 
@@ -242,11 +242,11 @@ Synchronous API failures still return **`false` / `NULL`** and may log to **stde
 
 By default, `print_error!` writes to stderr. You can install one process-wide sink:
 
-- C: `lnr_set_log_cb(lnr_log_cb cb, lnr_uData)` — pass `cb == NULL` to restore stderr
+- C: `lnr_set_log_cb(lnr_log_cb cb, lnr_uData)` — init-only; `cb == NULL` is rejected
 - Rust: `set_log_cb` / `Liner::set_log_callback`
 - Python: `set_log_callback`
 
-The hook is **not** per-client. A later `set` replaces the previous callback. `lnr_set_log_cb` is not allowed inside a user callback and while another call of the library is in flight: it returns `false` and keeps the current hook. See [errors-and-logging.md](errors-and-logging.md).
+The hook is **not** per-client and can be installed **only once** per process (`udata` must stay valid until process exit). A call with `cb == NULL` or after a successful install returns `false` and keeps the current state (a rejected `cb == NULL` does not occupy the slot). Calling it inside a user callback returns `false` without occupying the slot; an in-flight non-callback call of the library does not block the first install. See [errors-and-logging.md](errors-and-logging.md).
 
 ---
 

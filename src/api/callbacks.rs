@@ -108,26 +108,20 @@ pub type LogCbackC = Option<extern "C" fn(message: *const i8, udata: *mut libc::
 pub type AddrCbackC =
     Option<extern "C" fn(addr: *const i8, unique_name: *const i8, udata: *mut libc::c_void)>;
 
-/// Set or clear the global log callback. Pass `NULL` to restore stderr.
+/// Set the global log callback once (init-only).
 ///
-/// Inside a user callback: `FALSE`, nothing changes, the refusal is logged. While any other
-/// call of this library is in flight on any thread: `FALSE`, nothing changes, the refusal is
-/// logged — retry after that call returns. While the log callback is still running on another
-/// thread, its queue drained included: `FALSE`, nothing changes, not logged — retry once it
-/// returned: only then may the memory `udata` points to be freed. The call has no handle for
-/// `LNR_ERR_*`: its answer is the returned value alone.
+/// `cb == NULL` and subsequent calls return `FALSE`, log the refusal and keep the current sink
+/// (stderr if unset). Inside a user callback: `FALSE`, nothing changes, the refusal is logged.
+/// Once installed, `cb` stays active and `udata` must remain valid until the process exits.
+/// The callback is serialized across threads (queued lines drained by the active thread).
+/// The call has no handle for `LNR_ERR_*`: its answer is the returned value alone.
 ///
 /// # Safety
 #[no_mangle]
 pub unsafe extern "C" fn lnr_set_log_cb(cb: LogCbackC, udata: *mut libc::c_void) -> bool {
     ffi_catch("lnr_set_log_cb", false, || {
-        // This call is counted too: more than one means another call is in flight.
         if crate::status::in_user_callback() {
             print_error!("lnr_set_log_cb is not allowed inside a user callback");
-            return false;
-        }
-        if calls_in_flight() > 1 {
-            print_error!("lnr_set_log_cb: another call of the library is still in flight; retry after it returns");
             return false;
         }
         set_log_cb(cb, UData(udata))

@@ -11,6 +11,8 @@
 6. run() from several threads at once on a stopped client frees no callback in use.
 7. The receive callback gets the topics and the whole message as string views; a callable of
    any kind is accepted; an empty callback or a null function pointer is refused.
+8. sendTo and sendAll accept std::string_view slices, const char*, and std::string; empty
+   std::string_view is refused cleanly.
 
 Needs a C++17 compiler (``CXX``, else g++ / clang++); skipped when there is none.
 The binary is built with ASan+UBSan (plain when they do not link; ``LINER_TEST_SANITIZE=0``

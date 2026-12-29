@@ -9,18 +9,41 @@ pub type LogCbackIntern =
     extern "C" fn(message: *const i8, udata: *mut libc::c_void);
 
 struct LogSink {
-    cb: Option<LogCbackIntern>,
+    cb: LogCbackIntern,
     udata: UData,
 }
 
-fn log_sink() -> &'static Mutex<LogSink> {
-    static SINK: OnceLock<Mutex<LogSink>> = OnceLock::new();
-    SINK.get_or_init(|| {
-        Mutex::new(LogSink {
-            cb: None,
-            udata: UData::null(),
-        })
-    })
+// SAFETY: `cb` and `udata` are only dereferenced/invoked from `deliver_line`, which runs while
+// `LogCbFlag` (`IN_LOG_CB_RUNNING`) is held, so at most one thread calls `cb` with `udata` at a
+// time. Callers of `set_log_cb` must keep `udata` valid for the lifetime of the process
+// (the production sink is init-only).
+unsafe impl Sync for LogSink {}
+
+#[cfg(not(test))]
+static LOG_SINK: OnceLock<LogSink> = OnceLock::new();
+
+/// Installs the callback into an init-only slot. Refuses inside a user callback, on `None`,
+/// and once the slot is already set.
+fn install_into(slot: &OnceLock<LogSink>, cb: Option<LogCbackIntern>, udata: UData) -> bool {
+    if crate::status::in_user_callback() {
+        crate::print_error!("set_log_cb is not allowed inside a user callback");
+        return false;
+    }
+    let Some(cb) = cb else {
+        crate::print_error!("set_log_cb: callback must not be null (init-only)");
+        return false;
+    };
+    if slot.set(LogSink { cb, udata }).is_err() {
+        crate::print_error!("set_log_cb: log callback is already set (init-only)");
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+fn log_sink() -> &'static Mutex<Option<LogSink>> {
+    static SINK: OnceLock<Mutex<Option<LogSink>>> = OnceLock::new();
+    SINK.get_or_init(|| Mutex::new(None))
 }
 
 /// Serialize tests that install/clear the process-global log hook.
@@ -130,10 +153,19 @@ impl Drop for Deferring {
     }
 }
 
-/// Install or clear the global log callback. `None` restores stderr-only behavior.
+/// Install the process-global log callback once (init-only). `None` and subsequent calls return
+/// `false` and keep the current sink (stderr if unset).
 /// Not allowed inside a user callback (receive, status or log): `false`, nothing changes.
-/// While the callback runs on another thread, its queue drained included: `false`, nothing
-/// changes. The caller frees `udata` only once the clear returned `true`.
+/// `udata` must stay valid for the rest of the process lifetime.
+#[cfg(not(test))]
+pub fn set_log_cb(cb: Option<LogCbackIntern>, udata: UData) -> bool {
+    install_into(&LOG_SINK, cb, udata)
+}
+
+/// Test-only replaceable hook so unit tests can install/clear the global sink under
+/// [`test_log_hook_lock`] / [`clear_log_cb`]. Production builds use init-only `LOG_SINK` via
+/// [`install_into`].
+#[cfg(test)]
 pub fn set_log_cb(cb: Option<LogCbackIntern>, udata: UData) -> bool {
     if crate::status::in_user_callback() {
         crate::print_error!("set_log_cb is not allowed inside a user callback");
@@ -149,8 +181,7 @@ pub fn set_log_cb(cb: Option<LogCbackIntern>, udata: UData) -> bool {
         // feed for as long as it asks.
         return false;
     }
-    sink.cb = cb;
-    sink.udata = udata;
+    *sink = cb.map(|cb| LogSink { cb, udata });
     true
 }
 
@@ -194,9 +225,15 @@ pub fn emit_error_line(line: &str) {
 }
 
 /// The user's hook as registered at this moment.
+#[cfg(not(test))]
+fn current_callback() -> Option<(LogCbackIntern, *mut libc::c_void)> {
+    LOG_SINK.get().map(|sink| (sink.cb, sink.udata.0))
+}
+
+#[cfg(test)]
 fn current_callback() -> Option<(LogCbackIntern, *mut libc::c_void)> {
     let sink = log_sink().lock().unwrap_or_else(|e| e.into_inner());
-    sink.cb.map(|cb| (cb, sink.udata.0))
+    sink.as_ref().map(|sink| (sink.cb, sink.udata.0))
 }
 
 /// Calls the user's hook once, with the hook registered at this moment. A panic inside it is
@@ -804,5 +841,59 @@ mod tests {
         clear_log_cb();
         emit_error_line("after clear");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn install_into_is_init_only_and_rejects_null_and_user_callback() {
+        extern "C" fn cb1(_msg: *const i8, _udata: *mut libc::c_void) {}
+        extern "C" fn cb2(_msg: *const i8, _udata: *mut libc::c_void) {}
+
+        let _lock = test_log_hook_lock();
+        let slot: OnceLock<LogSink> = OnceLock::new();
+        let u1 = 1usize as *mut libc::c_void;
+        let u2 = 2usize as *mut libc::c_void;
+
+        // `None` before the first install is rejected without occupying the slot.
+        assert!(!install_into(&slot, None, UData::null()));
+        assert!(slot.get().is_none());
+
+        // Refused inside a user callback without occupying the slot.
+        {
+            let _guard = crate::status::enter_user_callback();
+            assert!(!install_into(&slot, Some(cb1), UData(u1)));
+        }
+        assert!(slot.get().is_none());
+
+        // First valid install succeeds; subsequent calls and `None` keep it unchanged.
+        assert!(install_into(&slot, Some(cb1), UData(u1)));
+        assert!(!install_into(&slot, Some(cb2), UData(u2)));
+        assert!(!install_into(&slot, None, UData::null()));
+        let installed = slot.get().expect("slot must remain initialized");
+        assert_eq!(installed.cb as usize, cb1 as usize);
+        assert_eq!(installed.udata.0, u1);
+
+        // Concurrent first installs: exactly one wins, and the slot holds the winner's pair.
+        let race_slot: OnceLock<LogSink> = OnceLock::new();
+        let barrier = std::sync::Barrier::new(2);
+        let (r1, r2) = std::thread::scope(|s| {
+            let t1 = s.spawn(|| {
+                barrier.wait();
+                install_into(&race_slot, Some(cb1), UData(1usize as *mut libc::c_void))
+            });
+            let t2 = s.spawn(|| {
+                barrier.wait();
+                install_into(&race_slot, Some(cb2), UData(2usize as *mut libc::c_void))
+            });
+            (t1.join().unwrap(), t2.join().unwrap())
+        });
+        assert_eq!(r1 as u8 + r2 as u8, 1);
+        let winner = race_slot.get().expect("race slot must be initialized");
+        if r1 {
+            assert_eq!(winner.cb as usize, cb1 as usize);
+            assert_eq!(winner.udata.0, u1);
+        } else {
+            assert_eq!(winner.cb as usize, cb2 as usize);
+            assert_eq!(winner.udata.0, u2);
+        }
     }
 }

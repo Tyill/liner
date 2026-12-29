@@ -18,18 +18,18 @@ Error <file>:<line>: <message>
 
 **Optional sink:** a **process-global** log hook.
 
-| Binding | Install / clear |
-|---------|-----------------|
-| C | `lnr_set_log_cb(lnr_log_cb cb, lnr_uData)` — pass `cb == NULL` to restore stderr |
+| Binding | Install (init-only) |
+|---------|---------------------|
+| C | `lnr_set_log_cb(lnr_log_cb cb, lnr_uData)` — install once; `cb == NULL` returns `FALSE` (stderr stays the default until set) |
 | Rust | `liner_broker::set_log_cb` / `Liner::set_log_callback` |
 | Python | `set_log_callback` |
 
 Notes:
 
-- The hook is **one per process**, not per client. Daemons typically install it once at startup.
-- Calling `lnr_set_log_cb` again **replaces** the previous callback and userdata.
-- `lnr_set_log_cb` returns **`TRUE`** for a valid call (install or clear).
-- `lnr_set_log_cb` is not allowed inside a user callback and while another call of the library is still in flight on any thread: it returns **`FALSE`** and keeps the current hook; the refusal line goes to the log. A log callback running on a library thread outside any library call is not counted as such a call and has its own refusal: while it runs on another thread, queued lines included, `lnr_set_log_cb` returns **`FALSE`** and keeps the current hook, without a line in the log — retry once it returned, and free the `udata` of the previous hook only after **`TRUE`** came back.
+- The hook is **one per process**, not per client, and is **init-only**: install it once at startup before spawning activity.
+- `lnr_set_log_cb` returns **`TRUE`** only on the first non-null call outside a user callback.
+- Passing `cb == NULL` or calling `lnr_set_log_cb` again returns **`FALSE`**, logs the refusal, and keeps the current sink (stderr if unset). Once installed, `udata` must stay valid until the process exits.
+- `lnr_set_log_cb` is not allowed inside a user callback: it returns **`FALSE`**, logs the refusal, and keeps the current sink (without occupying the init-only slot if it is still unset).
 - Re-entrant error logs emitted from inside the log callback on the same thread bypass the callback and write directly to `stderr` (preventing infinite recursion). Rust `extern "C"` log callbacks **must not panic**: on `rustc >= 1.81`, unwinding out of an `extern "C"` function aborts the process before the caller's `catch_unwind` can run.
 - There is a public **`lnr_last_error_message`** / `Client::last_error_message` snapshot of the **bare** detail string (no `Error file:line:` prefix). Empty when `LNR_OK`. The returned C pointer is valid until the next call to `lnr_last_error_message` **on the same thread**. Stderr / log hook still get the prefixed line.
 
@@ -77,7 +77,7 @@ Each client keeps a **last error code** updated by synchronous API calls. Succes
 | `lnr_last_error_code` | Last sync code for that client; `LNR_OK` for null handle. |
 | `lnr_last_error_message` | Bare detail string; empty when OK; `NULL` for bad handle. |
 | `lnr_version` | Static `"x.y.z"` from the linked crate. |
-| `lnr_set_log_cb` | `TRUE`: installs or clears (`cb == NULL`) the process-global error log sink. `FALSE` from inside a user callback, while another call of the library is in flight, or while the log callback runs on another thread (this last refusal is not logged); nothing changes. |
+| `lnr_set_log_cb` | `TRUE` only on the first non-null install outside a user callback. `FALSE` on `cb == NULL`, subsequent calls, or from inside a user callback (refusal is logged); nothing changes. |
 | `lnr_list_addresses` | `TRUE` and zero or more `lnr_addr_cb` invocations (empty topic ⇒ no callbacks). `FALSE` + `LNR_ERR_STORE` on DB error. |
 | `lnr_pending_count` | Non-negative depth of this sender’s offline blobs; `0` if none; `-1` on error (then check `lnr_last_error_code`). |
 | `lnr_pending_by_peer` | `TRUE` + zero or more `lnr_pending_cb` rows; `FALSE` + `STORE` on DB error. |
@@ -96,7 +96,7 @@ These channels answer different questions:
 | Peer connect / disconnect / subscribe / unsubscribe (related topics only) | Status callback `LNR_PEER_*` |
 | TCP connect fail / stream close / write flush fail / sender worker panic (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR` (also a queued message whose topic is missing from the peer’s hello-ack: `message #N dropped: its topic is not in the peer's hello-ack`), plus stderr / log hook |
 | Sync enqueue rejected because peer send queue is full | Sync **`LNR_ERR_BUSY`** and status **`LNR_SENDER_BUSY`** (when a status cb is set) |
-| `lnr_stop` / `lnr_delete_client` / `lnr_set_status_cb` called from inside a user callback; the same three called while another call on the same handle is in flight; `lnr_set_status_cb` while its callback runs on another thread | Sync **`LNR_ERR_INVALID_ARG`** (from a callback) or **`LNR_ERR_BUSY`** (call in flight), no status; nothing is changed. `lnr_set_log_cb` called from inside a user callback or while another call of the library is in flight is refused the same way, but has no handle for the code: the line goes to the log. The `LNR_ERR_BUSY` refusal of these three is not written to the log — it is the caller's signal to retry; so is the refusal of `lnr_set_log_cb` while the log callback runs on another thread |
+| `lnr_stop` / `lnr_delete_client` / `lnr_set_status_cb` called from inside a user callback; the same three called while another call on the same handle is in flight; `lnr_set_status_cb` while its callback runs on another thread | Sync **`LNR_ERR_INVALID_ARG`** (from a callback) or **`LNR_ERR_BUSY`** (call in flight), no status; nothing is changed. `lnr_set_log_cb` called from inside a user callback, with `NULL`, or after the first install returns **`FALSE`** and logs the refusal (no handle for an error code). The `LNR_ERR_BUSY` refusal of those three is not written to the log — it is the caller's signal to retry |
 | Background store errors on reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, plus stderr / log hook |
 | Background store errors on ack/lookup, `poll.poll` failure, dropped frame (oversized / decode error), or listener worker panic (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, plus stderr / log hook |
 

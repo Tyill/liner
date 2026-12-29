@@ -243,16 +243,15 @@ typedef void(*lnr_status_cb)(int kind, const char* topic, const char* peer, cons
 /// @return true - ok
 LINER_API BOOL lnr_set_status_cb(lnr_hClient client, lnr_status_cb cb, lnr_uData);
 
-/// Process-global error log callback. Pass `cb == NULL` to restore stderr. Not per-client.
-/// Not allowed inside a user callback and while another call of the library is still in flight:
-/// returns FALSE and keeps the current hook.
+/// Process-global error log callback (init-only). Not per-client.
+/// Set once before spawning activity: `cb == NULL` and subsequent calls return FALSE, log the
+/// refusal and keep the current sink (stderr if unset). Not allowed inside a user callback:
+/// returns FALSE and keeps the current sink. Once installed, `udata` must remain valid until the
+/// process exits.
 /// Re-entrant error logs emitted from inside `cb` on the same thread bypass `cb` and go to stderr.
 /// Like `lnr_status_cb`, it never runs on two threads at once: while it runs on one thread,
 /// lines raised on other threads are queued and delivered by that thread after `cb` returns,
 /// so `cb` must return promptly and may be called for lines of any thread, in any order.
-/// While the log callback is running on another thread, queued lines included, `lnr_set_log_cb`
-/// returns FALSE and keeps the current hook: retry once it returned — only then may the memory
-/// the previous `udata` points to be freed.
 /// Rust `extern "C"` callbacks must not unwind/panic (on rustc >= 1.81 a panic across `extern "C"` aborts).
 typedef void(*lnr_log_cb)(const char* message, lnr_uData);
 LINER_API BOOL lnr_set_log_cb(lnr_log_cb cb, lnr_uData);
