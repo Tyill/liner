@@ -13,7 +13,7 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
     let mut streams: WriteStreamList = Vec::new();
     if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut events = mio::Events::with_capacity(64);
-        let mut connects = Connects::default();
+        let mut connects = Connects::with_wake(Arc::downgrade(&ctx));
         // When the periodic round of the connect queue is due, and the next read of the
         // listener's last acked numbers: on the clock of the loop.
         let mut round_at = Instant::now();
@@ -92,6 +92,9 @@ pub(super) fn sender_thread(ctx: Arc<WriteCtx>, mut poll: mio::Poll) {
             }
             if connects.next_deadline().is_some() {
                 did_connect_work = true;
+            }
+            if let Some(at) = connects.poll_resolved(&mut io, &mut streams, &ctx, now) {
+                retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
             }
             if let Some(at) = connects.expire(&mut io, &mut streams, &ctx, now) {
                 // (`Option::min` is not it: it gives `None` when either side is `None`.)
@@ -479,6 +482,66 @@ pub(super) struct Connects {
     attempts: Vec<Attempt>,
     by_token: HashMap<Token, usize>,
     next_token: usize,
+    /// Spawned lazily on the first non-IP hostname so IP-only clients spawn no thread.
+    resolver: Option<HostResolver>,
+    /// Weak reference to wake `sender_thread` when background DNS completes.
+    wake_ctx: Option<std::sync::Weak<WriteCtx>>,
+}
+
+struct ResolveReq {
+    token: Token,
+    address: String,
+}
+
+struct ResolveDone {
+    token: Token,
+    address: String,
+    result: std::io::Result<VecDeque<SocketAddr>>,
+}
+
+struct HostResolver {
+    tx: std::sync::mpsc::Sender<ResolveReq>,
+    rx: std::sync::mpsc::Receiver<ResolveDone>,
+    /// Hostnames queued or running in the worker; prevents duplicate lookups during backoff.
+    in_flight: Vec<String>,
+}
+
+impl HostResolver {
+    fn spawn(wake_ctx: Option<std::sync::Weak<WriteCtx>>) -> std::io::Result<Self> {
+        Self::spawn_with(wake_ctx, |addr| {
+            use std::net::ToSocketAddrs;
+            addr.to_socket_addrs().map(|it| it.collect())
+        })
+    }
+
+    fn spawn_with(
+        wake_ctx: Option<std::sync::Weak<WriteCtx>>,
+        resolve: impl Fn(&str) -> std::io::Result<VecDeque<SocketAddr>> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<ResolveReq>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<ResolveDone>();
+        std::thread::Builder::new()
+            .name("liner-dns".to_owned())
+            .spawn(move || {
+                while let Ok(req) = req_rx.recv() {
+                    let result = resolve(&req.address);
+                    if done_tx
+                        .send(ResolveDone {
+                            token: req.token,
+                            address: req.address,
+                            result,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if let Some(ctx) = wake_ctx.as_ref().and_then(std::sync::Weak::upgrade) {
+                        ctx.wake();
+                    }
+                }
+            })?;
+        Ok(Self { tx: req_tx, rx: done_rx, in_flight: Vec::new() })
+    }
 }
 
 struct Attempt {
@@ -490,6 +553,8 @@ struct Attempt {
 
 /// Where one connect attempt is.
 enum Step {
+    /// Non-IP hostname is being resolved on the lazy `liner-dns` thread.
+    Resolving,
     /// TCP connecting; the other addresses of the name are tried if this one refuses.
     Connecting {
         stream: TcpStream,
@@ -505,8 +570,30 @@ enum Step {
 }
 
 impl Connects {
+    #[cfg(all(test, feature = "sqlite"))]
+    pub(super) fn set_resolver_for_test(
+        &mut self,
+        resolve: impl Fn(&str) -> std::io::Result<VecDeque<SocketAddr>> + Send + 'static,
+    ) {
+        self.resolver = Some(HostResolver::spawn_with(self.wake_ctx.clone(), resolve).unwrap());
+    }
+
+    #[cfg(all(test, feature = "sqlite"))]
+    pub(super) fn has_resolver(&self) -> bool {
+        self.resolver.is_some()
+    }
+
+    #[cfg(all(test, feature = "sqlite"))]
+    pub(super) fn in_flight_resolves(&self) -> Vec<String> {
+        self.resolver.as_ref().map_or_else(Vec::new, |r| r.in_flight.clone())
+    }
+
+    pub(super) fn with_wake(wake_ctx: std::sync::Weak<WriteCtx>) -> Self {
+        Self { wake_ctx: Some(wake_ctx), ..Self::default() }
+    }
+
     /// Only the test driver asks: the thread keeps its attempts till its poll times out.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "sqlite"))]
     pub(super) fn is_empty(&self) -> bool {
         self.attempts.is_empty()
     }
@@ -528,23 +615,70 @@ impl Connects {
                 self.requeue(ctx, addr);
                 continue;
             }
+            if ctx.hello_frame.len() != hello::HELLO_FRAME_LEN {
+                let err = std::io::Error::new(std::io::ErrorKind::InvalidData, "hello frame is not built");
+                let addr = connect_failed(addr, &err, streams, ctx);
+                self.requeue(ctx, addr);
+                continue;
+            }
             let token = self.token();
-            let mut attempt = match Attempt::begin(&addr, &ctx.hello_frame, token, now) {
-                Ok(attempt) => attempt,
-                Err(err) => {
+            // Numeric IP fast path: no thread, no channel, no blocking DNS call.
+            if let Ok(sock_addr) = addr.address.parse::<SocketAddr>() {
+                let mut stream = match TcpStream::connect(sock_addr) {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        let addr = connect_failed(addr, &err, streams, ctx);
+                        self.requeue(ctx, addr);
+                        continue;
+                    }
+                };
+                if let Err(err) = io.register(&mut stream, token, Interest::WRITABLE) {
                     let addr = connect_failed(addr, &err, streams, ctx);
                     self.requeue(ctx, addr);
                     continue;
                 }
-            };
-            let Step::Connecting { stream, .. } = &mut attempt.step else {
-                unreachable!("a new attempt connects");
-            };
-            if let Err(err) = io.register(stream, token, Interest::WRITABLE) {
-                let addr = connect_failed(attempt.addr, &err, streams, ctx);
+                let attempt = Attempt {
+                    token,
+                    addr,
+                    deadline: now + Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS),
+                    step: Step::Connecting { stream, rest: VecDeque::new(), refused: None },
+                };
+                self.by_token.insert(token, self.attempts.len());
+                self.attempts.push(attempt);
+                continue;
+            }
+            if self.resolver.is_none() {
+                match HostResolver::spawn(self.wake_ctx.clone()) {
+                    Ok(resolver) => self.resolver = Some(resolver),
+                    Err(err) => {
+                        let addr = connect_failed(addr, &err, streams, ctx);
+                        self.requeue(ctx, addr);
+                        continue;
+                    }
+                }
+            }
+            let resolver = self.resolver.as_mut().expect("resolver initialized");
+            if resolver.in_flight.iter().any(|a| a == &addr.address) {
+                let err = std::io::Error::new(std::io::ErrorKind::TimedOut, "resolve in progress");
+                let addr = connect_failed(addr, &err, streams, ctx);
                 self.requeue(ctx, addr);
                 continue;
             }
+            let address = addr.address.clone();
+            if resolver.tx.send(ResolveReq { token, address: address.clone() }).is_err() {
+                self.resolver = None;
+                let err = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "resolver thread stopped");
+                let addr = connect_failed(addr, &err, streams, ctx);
+                self.requeue(ctx, addr);
+                continue;
+            }
+            resolver.in_flight.push(address);
+            let attempt = Attempt {
+                token,
+                addr,
+                deadline: now + Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS),
+                step: Step::Resolving,
+            };
             self.by_token.insert(token, self.attempts.len());
             self.attempts.push(attempt);
         }
@@ -554,6 +688,46 @@ impl Connects {
             .iter()
             .filter_map(|a| a.backoff.retry_at)
             .min()
+    }
+
+    /// Consume finished background DNS lookups and transition live attempts to `Step::Connecting`.
+    /// Late results for expired attempts are discarded.
+    pub(super) fn poll_resolved(&mut self, io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, now: Instant) -> Option<Instant> {
+        let mut ready: Vec<ResolveDone> = Vec::new();
+        if let Some(resolver) = self.resolver.as_mut() {
+            while let Ok(done) = resolver.rx.try_recv() {
+                if let Some(pos) = resolver.in_flight.iter().position(|a| a == &done.address) {
+                    resolver.in_flight.swap_remove(pos);
+                }
+                ready.push(done);
+            }
+        }
+        let mut retry_at: Option<Instant> = None;
+        for done in ready {
+            let Some(ix) = self.by_token.get(&done.token).copied() else {
+                continue;
+            };
+            if !matches!(self.attempts[ix].step, Step::Resolving) {
+                continue;
+            }
+            let next_step = done.result.and_then(|sock_addrs| start_connecting(sock_addrs, done.token, io));
+            match next_step {
+                Ok(step) => {
+                    let attempt = &mut self.attempts[ix];
+                    attempt.deadline = now + Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
+                    attempt.step = step;
+                }
+                Err(err) => {
+                    let attempt = self.remove(ix);
+                    let addr = connect_failed(attempt.addr, &err, streams, ctx);
+                    if let Some(at) = addr.backoff.retry_at {
+                        retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
+                    }
+                    self.requeue(ctx, addr);
+                }
+            }
+        }
+        retry_at
     }
 
     fn token(&mut self) -> Token {
@@ -587,12 +761,16 @@ impl Connects {
 
     /// The socket of `token` made progress: as far as it goes without blocking. Returns the
     /// retry time of the address when the attempt failed.
-    fn advance(&mut self, token: Token, io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, now: Instant) -> Option<Instant> {
+    pub(super) fn advance(&mut self, token: Token, io: &mut Io, streams: &mut WriteStreamList, ctx: &WriteCtx, now: Instant) -> Option<Instant> {
         let ix = self.by_token.get(&token).copied()?;
         let Attempt { step, deadline, addr, .. } = &mut self.attempts[ix];
         let mut outcome: std::io::Result<Option<(TcpStream, HelloAck)>> = loop {
             match std::mem::replace(step, Step::Done) {
                 Step::Done => break Ok(None),
+                Step::Resolving => {
+                    *step = Step::Resolving;
+                    break Ok(None);
+                }
                 Step::Connecting { stream, rest, refused } => {
                     match stream.take_error().ok().flatten() {
                         None => {
@@ -684,6 +862,7 @@ impl Connects {
         while let Some(ix) = self.attempts.iter().position(|a| a.deadline <= now) {
             let attempt = self.remove(ix);
             let what = match attempt.step {
+                Step::Resolving => "resolve",
                 Step::Connecting { .. } => "connect",
                 _ => "hello",
             };
@@ -698,26 +877,26 @@ impl Connects {
     }
 }
 
-impl Attempt {
-    fn begin(addr: &Address, hello: &[u8], token: Token, now: Instant) -> std::io::Result<Attempt> {
-        use std::io::{Error, ErrorKind};
-        use std::net::ToSocketAddrs;
-
-        if hello.len() != hello::HELLO_FRAME_LEN {
-            return Err(Error::new(ErrorKind::InvalidData, "hello frame is not built"));
+/// Open a non-blocking TCP connection to the first reachable resolved address and register it.
+fn start_connecting(mut sock_addrs: VecDeque<SocketAddr>, token: Token, io: &Io) -> std::io::Result<Step> {
+    let mut refused: Option<std::io::Error> = None;
+    while let Some(sock_addr) = sock_addrs.pop_front() {
+        let mut stream = match TcpStream::connect(sock_addr) {
+            Ok(stream) => stream,
+            Err(err) => {
+                refused = Some(err);
+                continue;
+            }
+        };
+        if let Err(err) = io.register(&mut stream, token, Interest::WRITABLE) {
+            refused = Some(err);
+            continue;
         }
-        let mut sock_addrs: VecDeque<SocketAddr> = addr.address.to_socket_addrs()?.collect();
-        let sock_addr = sock_addrs
-            .pop_front()
-            .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "could not resolve address"))?;
-        let stream = TcpStream::connect(sock_addr)?;
-        Ok(Attempt {
-            token,
-            addr: addr.clone(),
-            deadline: now + Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS),
-            step: Step::Connecting { stream, rest: sock_addrs, refused: None },
-        })
+        return Ok(Step::Connecting { stream, rest: sock_addrs, refused });
     }
+    Err(refused.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "could not resolve address")
+    }))
 }
 
 /// The address refused or failed: the next one of the name, registered for the attempt.
@@ -1982,7 +2161,11 @@ pub(super) fn drive_connects(io: &mut Io, streams: &mut WriteStreamList, ctx: &W
         if now >= deadline {
             break;
         }
-        let until = deadline.min(connects.next_deadline().unwrap_or(deadline));
+        let mut until = deadline.min(connects.next_deadline().unwrap_or(deadline));
+        // `drive_connects` has no waker on `Connects`, so cap poll sleep while DNS is active.
+        if connects.resolver.as_ref().is_some_and(|r| !r.in_flight.is_empty()) {
+            until = until.min(now + Duration::from_millis(5));
+        }
         if io.poll.poll(&mut events, Some(until.saturating_duration_since(now))).is_err() {
             break;
         }
@@ -1994,6 +2177,9 @@ pub(super) fn drive_connects(io: &mut Io, streams: &mut WriteStreamList, ctx: &W
             if let Some(at) = connects.advance(token, io, streams, ctx, Instant::now()) {
                 retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
             }
+        }
+        if let Some(at) = connects.poll_resolved(io, streams, ctx, Instant::now()) {
+            retry_at = Some(retry_at.map_or(at, |r| r.min(at)));
         }
         if let Some(at) = connects.expire(io, streams, ctx, Instant::now()) {
             retry_at = Some(retry_at.map_or(at, |r| r.min(at)));

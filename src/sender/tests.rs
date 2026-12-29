@@ -3394,3 +3394,327 @@ fn write_batch_guard_drop_preserves_order_and_frees_deleted_slot() {
         assert_eq!(after_free, (262_144, 6));
     }
 }
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn async_resolve_does_not_block_ip_attempt_and_times_out() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Condvar;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        crate::store::sqlite::Sqlite::new("sender_async_dns", ":memory:").unwrap(),
+    ));
+    let messages = Mutex::new(vec![VecDeque::new(), VecDeque::new()]);
+    let mempools = Mutex::new(vec![
+        Arc::new(Mutex::new(Mempool::new())),
+        Arc::new(Mutex::new(Mempool::new())),
+    ]);
+    let mut ctx = test_ctx(db, messages, mempools, StatusEmitter::new());
+    let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
+    Hello::new("sender_async_dns", "rx_dns", &listener_addr.to_string(), 77)
+        .unwrap()
+        .encode(&mut frame);
+    ctx.hello_frame = frame;
+
+    let mut poll = mio::Poll::new().unwrap();
+    let mut io = Io { poll: &mut poll, write_interest: Vec::new() };
+    let mut streams: WriteStreamList = Vec::new();
+    let mut connects = Connects::default();
+
+    // IP-only fast path must not spawn the resolver thread.
+    let mk_addr = |ix: usize, key: i32, address: String, backoff: ReconnectBackoff| Address {
+        ix,
+        connection_key: key,
+        address,
+        topic: route_topic("rx_dns"),
+        listener_name: String::new(),
+        unacked_count: Arc::new(SlotCount::default()),
+        backoff,
+    };
+    *ctx.addrs_new.lock().unwrap() = vec![mk_addr(0, 77, listener_addr.to_string(), ReconnectBackoff::default())];
+    let now = Instant::now();
+    connects.start(&mut io, &mut streams, &ctx, now);
+    assert!(!connects.has_resolver(), "numeric IP must not spawn liner-dns");
+    assert!(wait_until(Duration::from_secs(1), || listener.accept().is_ok()));
+
+    // Now test blocked hostname alongside a second numeric IP attempt.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener2_addr = listener2.local_addr().unwrap();
+    listener2.set_nonblocking(true).unwrap();
+
+    let listener_dns = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener_dns_addr = listener_dns.local_addr().unwrap();
+    listener_dns.set_nonblocking(true).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let calls_bg = Arc::clone(&calls);
+    let gate_bg = Arc::clone(&gate);
+    connects.set_resolver_for_test(move |_host| {
+        calls_bg.fetch_add(1, Ordering::SeqCst);
+        let (lock, cvar) = &*gate_bg;
+        let mut open = lock.lock().unwrap();
+        while !*open {
+            open = cvar.wait(open).unwrap();
+        }
+        Ok(VecDeque::from([listener_dns_addr]))
+    });
+
+    *ctx.addrs_new.lock().unwrap() = vec![
+        mk_addr(0, 78, "slow.test:1234".to_owned(), ReconnectBackoff::default()),
+        mk_addr(1, 79, listener2_addr.to_string(), ReconnectBackoff::default()),
+    ];
+    let started = Instant::now();
+    connects.start(&mut io, &mut streams, &ctx, started);
+    assert!(started.elapsed() < Duration::from_millis(200), "start() must not wait for DNS");
+    assert!(wait_until(Duration::from_secs(1), || listener2.accept().is_ok()));
+    assert_eq!(connects.in_flight_resolves(), vec!["slow.test:1234".to_owned()]);
+    assert!(
+        wait_until(Duration::from_secs(1), || calls.load(Ordering::SeqCst) == 1),
+        "resolver worker did not start lookup in time"
+    );
+
+    // Expire slow DNS at SENDER_CONNECT_TIMEOUT_MS and requeue with backoff.
+    let expired_at = started + Duration::from_millis(settings::SENDER_CONNECT_TIMEOUT_MS);
+    let retry_at = connects
+        .expire(&mut io, &mut streams, &ctx, expired_at)
+        .expect("expired resolve must set retry backoff");
+    // Retry while lookup is still blocked must not enqueue a duplicate request.
+    connects.start(&mut io, &mut streams, &ctx, retry_at);
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "in-flight host must not be queued twice");
+
+    // Unblock resolver: late result for expired token is discarded and clears in_flight.
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+    assert!(wait_until(Duration::from_secs(1), || {
+        connects.poll_resolved(&mut io, &mut streams, &ctx, retry_at);
+        connects.in_flight_resolves().is_empty()
+    }));
+    // Subsequent retry resolves cleanly and connects to listener_dns (separate from ix=1's listener2).
+    let retry2 = ctx
+        .addrs_new
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|a| a.ix == 0)
+        .and_then(|a| a.backoff.retry_at)
+        .unwrap();
+    connects.start(&mut io, &mut streams, &ctx, retry2);
+    assert!(wait_until(Duration::from_secs(1), || {
+        connects.poll_resolved(&mut io, &mut streams, &ctx, retry2);
+        listener_dns.accept().is_ok()
+    }));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn async_resolve_localhost_wakes_and_connects() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        crate::store::sqlite::Sqlite::new("sender_async_localhost", ":memory:").unwrap(),
+    ));
+    let messages = Mutex::new(vec![VecDeque::new()]);
+    let mempools = Mutex::new(vec![Arc::new(Mutex::new(Mempool::new()))]);
+    let mut ctx = test_ctx(db, messages, mempools, StatusEmitter::new());
+    let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
+    Hello::new("sender_async_localhost", "rx_local", &format!("localhost:{port}"), 80)
+        .unwrap()
+        .encode(&mut frame);
+    ctx.hello_frame = frame;
+
+    let mut poll = mio::Poll::new().unwrap();
+    ctx.waker = Some(Waker::new(poll.registry(), super::write::WAKE_TOKEN).unwrap());
+    let ctx = Arc::new(ctx);
+
+    let mut io = Io { poll: &mut poll, write_interest: Vec::new() };
+    let mut streams: WriteStreamList = Vec::new();
+    let mut connects = Connects::with_wake(Arc::downgrade(&ctx));
+    *ctx.addrs_new.lock().unwrap() = vec![Address {
+        ix: 0,
+        connection_key: 80,
+        address: format!("localhost:{port}"),
+        topic: route_topic("rx_local"),
+        listener_name: String::new(),
+        unacked_count: Arc::new(SlotCount::default()),
+        backoff: ReconnectBackoff::default(),
+    }];
+
+    connects.start(&mut io, &mut streams, &ctx, Instant::now());
+    assert!(connects.has_resolver());
+    let mut events = mio::Events::with_capacity(8);
+    let mut saw_wake = false;
+    let mut accepted = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !accepted {
+        let left = deadline.saturating_duration_since(Instant::now());
+        io.poll.poll(&mut events, Some(left)).unwrap();
+        let now = Instant::now();
+        for event in &events {
+            if event.token() == super::write::WAKE_TOKEN {
+                saw_wake = true;
+            } else {
+                connects.advance(event.token(), &mut io, &mut streams, &ctx, now);
+            }
+        }
+        connects.poll_resolved(&mut io, &mut streams, &ctx, now);
+        connects.expire(&mut io, &mut streams, &ctx, now);
+        if listener.accept().is_ok() {
+            accepted = true;
+        }
+    }
+    assert!(saw_wake, "resolver thread must wake sender poll");
+    assert!(accepted, "localhost connect did not reach listener");
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn sender_thread_resolves_localhost_and_handshakes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let handshaked = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let handshaked_bg = Arc::clone(&handshaked);
+    let stop_bg = Arc::clone(&stop);
+    let peer = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let tcp = loop {
+            match listener.accept() {
+                Ok((tcp, _)) => break tcp,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline || stop_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        };
+        tcp.set_nonblocking(false).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut tcp = tcp;
+        let mut hello_bytes = vec![0u8; hello::HELLO_FRAME_LEN];
+        tcp.read_exact(&mut hello_bytes).unwrap();
+        let mut ack = Vec::with_capacity(hello::ack_frame_len(0));
+        crate::hello::HelloAck::ok(81, "peer", "").unwrap().encode(&mut ack);
+        tcp.write_all(&ack).unwrap();
+        handshaked_bg.store(true, Ordering::Release);
+        while !stop_bg.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        crate::store::sqlite::Sqlite::new("sender_thread_localhost", ":memory:").unwrap(),
+    ));
+    let mut sender = Sender::new(db, "sender_thread_localhost", StatusEmitter::new());
+    sender.ctx.messages.lock().unwrap().push(VecDeque::new());
+    sender
+        .ctx
+        .mempools
+        .lock()
+        .unwrap()
+        .push(Arc::new(Mutex::new(Mempool::new())));
+    sender.ctx.addrs_new.lock().unwrap().push(Address {
+        ix: 0,
+        connection_key: 81,
+        address: format!("localhost:{port}"),
+        topic: route_topic("rx_local_thread"),
+        listener_name: String::new(),
+        unacked_count: Arc::new(SlotCount::default()),
+        backoff: ReconnectBackoff::default(),
+    });
+    sender.ctx.is_new_addr.store(true, Ordering::Release);
+    sender.ctx.wake();
+
+    let ok = wait_until(Duration::from_secs(2), || handshaked.load(Ordering::Acquire));
+    stop.store(true, Ordering::Release);
+    peer.join().unwrap();
+    assert!(sender.stop().expect("sender thread").is_ok());
+    assert!(ok, "sender_thread must resolve localhost and complete hello handshake");
+    assert!(sender.ctx.failed_addrs.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn drive_connects_resolves_localhost_without_full_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let peer = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let tcp = loop {
+            match listener.accept() {
+                Ok((tcp, _)) => break tcp,
+                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline || stop_bg.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(err) => panic!("accept failed: {err}"),
+            }
+        };
+        tcp.set_nonblocking(false).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut tcp = tcp;
+        let mut hello_bytes = vec![0u8; hello::HELLO_FRAME_LEN];
+        tcp.read_exact(&mut hello_bytes).unwrap();
+        let mut ack = Vec::with_capacity(hello::ack_frame_len(0));
+        crate::hello::HelloAck::ok(82, "peer", "").unwrap().encode(&mut ack);
+        tcp.write_all(&ack).unwrap();
+        while !stop_bg.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let db: Arc<Mutex<dyn Store>> = Arc::new(Mutex::new(
+        crate::store::sqlite::Sqlite::new("drive_connects_localhost", ":memory:").unwrap(),
+    ));
+    let messages = Mutex::new(vec![VecDeque::new()]);
+    let mempools = Mutex::new(vec![Arc::new(Mutex::new(Mempool::new()))]);
+    let mut ctx = test_ctx(db, messages, mempools, StatusEmitter::new());
+    let mut frame = Vec::with_capacity(hello::HELLO_FRAME_LEN);
+    Hello::new("drive_connects_localhost", "rx_local_drive", &format!("localhost:{port}"), 82)
+        .unwrap()
+        .encode(&mut frame);
+    ctx.hello_frame = frame;
+    *ctx.addrs_new.lock().unwrap() = vec![Address {
+        ix: 0,
+        connection_key: 82,
+        address: format!("localhost:{port}"),
+        topic: route_topic("rx_local_drive"),
+        listener_name: String::new(),
+        unacked_count: Arc::new(SlotCount::default()),
+        backoff: ReconnectBackoff::default(),
+    }];
+
+    let mut poll = mio::Poll::new().unwrap();
+    let mut io = Io { poll: &mut poll, write_interest: Vec::new() };
+    let mut streams: WriteStreamList = Vec::new();
+    let started = Instant::now();
+    super::write::drive_connects(&mut io, &mut streams, &ctx, Duration::from_millis(500));
+    let elapsed = started.elapsed();
+    stop.store(true, Ordering::Release);
+    peer.join().unwrap();
+
+    assert_eq!(streams.len(), 1, "drive_connects must connect via localhost within 500 ms");
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "drive_connects waited too long for localhost DNS: {elapsed:?}"
+    );
+    assert!(ctx.failed_addrs.lock().unwrap().is_empty());
+}
