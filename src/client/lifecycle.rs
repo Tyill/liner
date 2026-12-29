@@ -475,14 +475,14 @@ impl Drop for ClientRepr {
     fn drop(&mut self) {
         let _ = self.stop_unchecked();
         debug_assert_eq!(
-            self.active_calls.load(Ordering::SeqCst),
+            self.active_calls.load(Ordering::Acquire),
             0,
             "FFI call still in flight on a freed client"
         );
-        live_clients()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.client_id);
+        let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = live.iter().position(|&id| id == self.client_id) {
+            live.swap_remove(pos);
+        }
         tls_remove_last_error(self.client_id);
     }
 }

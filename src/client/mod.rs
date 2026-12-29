@@ -31,10 +31,10 @@ use self::peers::*;
 use self::send::*;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
-static LIVE_CLIENTS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+static LIVE_CLIENTS: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
 
-fn live_clients() -> &'static Mutex<HashSet<u64>> {
-    LIVE_CLIENTS.get_or_init(|| Mutex::new(HashSet::new()))
+fn live_clients() -> &'static Mutex<Vec<u64>> {
+    LIVE_CLIENTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 const TLS_LAST_ERROR_CAP: usize = 64;
@@ -282,7 +282,7 @@ fn client_fields(
     live_clients()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(client_id);
+        .push(client_id);
     Client {
         inner: Box::new(ClientRepr {
             client_id,
@@ -471,19 +471,22 @@ impl ClientRepr {
     }
 
     /// Registers an FFI call in flight. Called with the live-client registry locked, so
-    /// `lnr_delete_client` either sees this call or no longer finds the handle.
+    /// `lnr_delete_client` either sees this call (ordered by the registry mutex) or no longer
+    /// finds the handle.
     pub(crate) fn enter_ffi_call(&self) {
-        self.active_calls.fetch_add(1, Ordering::SeqCst);
+        self.active_calls.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Number of FFI calls in flight on this handle.
+    /// Number of FFI calls in flight on this handle. `Acquire` pairs with `Release` in
+    /// [`Self::leave_ffi_call`] (via the RMW release sequence) so work done before a call
+    /// left happens-before `lnr_delete_client` drops the client after observing `0`.
     pub(crate) fn in_flight_calls(&self) -> usize {
-        self.active_calls.load(Ordering::SeqCst)
+        self.active_calls.load(Ordering::Acquire)
     }
 
     /// Unregisters a call registered by [`Self::enter_ffi_call`].
     pub(crate) fn leave_ffi_call(&self) {
-        self.active_calls.fetch_sub(1, Ordering::SeqCst);
+        self.active_calls.fetch_sub(1, Ordering::Release);
     }
 
     pub fn unique_name(&self) -> &str {

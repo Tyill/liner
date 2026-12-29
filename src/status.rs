@@ -1,10 +1,9 @@
 //! Status / error callback kinds and a thread-safe emitter for FFI callbacks.
 
 use crate::UData;
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// Peer registered / `run` (internal `client_connected`), related topic only.
 pub const LNR_PEER_CONNECTED: i32 = 1;
@@ -25,7 +24,7 @@ pub const LNR_LISTENER_STORE_ERROR: i32 = 8;
 /// Sender: sync enqueue rejected because peer send queue is full (`max_send_queue`).
 pub const LNR_SENDER_BUSY: i32 = 9;
 
-/// Keys into the status detail message map ([`status_msg_templates`]).
+/// Keys into the status detail message templates ([`status_msg_template`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StatusMsg {
     GetLastMessNumber,
@@ -47,71 +46,42 @@ pub enum StatusMsg {
     TopicNotListedByPeer,
 }
 
-/// Template strings for [`StatusMsg`]. Placeholders are `{}` in order of `args`.
-fn status_msg_templates() -> &'static HashMap<StatusMsg, &'static str> {
-    static MAP: OnceLock<HashMap<StatusMsg, &'static str>> = OnceLock::new();
-    MAP.get_or_init(|| {
-        HashMap::from([
-            (
-                StatusMsg::GetLastMessNumber,
-                "get_last_mess_number_for_sender: {}",
-            ),
-            (
-                StatusMsg::LoadMessagesForSender,
-                "load_messages_for_sender {}: {}",
-            ),
-            (
-                StatusMsg::LoadLastMessageForSender,
-                "load_last_message_for_sender connection_key {}: {}",
-            ),
-            (
-                StatusMsg::TcpConnectFailed,
-                "tcp connect failed: {} {}",
-            ),
-            (
-                StatusMsg::TopicNotListedByPeer,
-                "message #{} dropped: its topic is not in the peer's hello-ack",
-            ),
-            (StatusMsg::WriteFailed, "write failed: {}"),
-            (StatusMsg::FlushFailed, "flush failed: {} {} {}"),
-            (StatusMsg::StreamClosed, "stream closed: {}"),
-            (
-                StatusMsg::GetLastMessNumberConnKey,
-                "get_last_mess_number_for_sender connection_key {}",
-            ),
-            (
-                StatusMsg::SaveMessagesFromSender,
-                "save_messages_from_sender connection_key {}: {}",
-            ),
-            (
-                StatusMsg::SetLastMessNumberFromListener,
-                "set_last_mess_number_from_listener connection_key {}: {}",
-            ),
-            (
-                StatusMsg::GetLastMessNumberForListener,
-                "get_last_mess_number_for_listener: {}",
-            ),
-            (
-                StatusMsg::RegisterSenderHello,
-                "register sender hello {}: {}",
-            ),
-            (
-                StatusMsg::SetSenderTopicByConnectionKey,
-                "set_sender_topic conn_key {}: {}",
-            ),
-            (StatusMsg::SendQueueFull, "send queue full"),
-            (
-                StatusMsg::ListenerFrameDropped,
-                "dropped invalid frame #{} (connection_key {}): {}",
-            ),
-        ])
-    })
+/// Template string for [`StatusMsg`]. Placeholders are `{}` in order of `args`.
+fn status_msg_template(msg: StatusMsg) -> &'static str {
+    match msg {
+        StatusMsg::GetLastMessNumber => "get_last_mess_number_for_sender: {}",
+        StatusMsg::LoadMessagesForSender => "load_messages_for_sender {}: {}",
+        StatusMsg::LoadLastMessageForSender => {
+            "load_last_message_for_sender connection_key {}: {}"
+        }
+        StatusMsg::TcpConnectFailed => "tcp connect failed: {} {}",
+        StatusMsg::TopicNotListedByPeer => {
+            "message #{} dropped: its topic is not in the peer's hello-ack"
+        }
+        StatusMsg::WriteFailed => "write failed: {}",
+        StatusMsg::FlushFailed => "flush failed: {} {} {}",
+        StatusMsg::StreamClosed => "stream closed: {}",
+        StatusMsg::GetLastMessNumberConnKey => {
+            "get_last_mess_number_for_sender connection_key {}"
+        }
+        StatusMsg::SaveMessagesFromSender => {
+            "save_messages_from_sender connection_key {}: {}"
+        }
+        StatusMsg::SetLastMessNumberFromListener => {
+            "set_last_mess_number_from_listener connection_key {}: {}"
+        }
+        StatusMsg::GetLastMessNumberForListener => "get_last_mess_number_for_listener: {}",
+        StatusMsg::RegisterSenderHello => "register sender hello {}: {}",
+        StatusMsg::SetSenderTopicByConnectionKey => "set_sender_topic conn_key {}: {}",
+        StatusMsg::SendQueueFull => "send queue full",
+        StatusMsg::ListenerFrameDropped => {
+            "dropped invalid frame #{} (connection_key {}): {}"
+        }
+    }
 }
 
 fn render_status_msg(msg: StatusMsg, args: &[&str]) -> String {
-    let Some(mut template) = status_msg_templates().get(&msg).copied() else {
-        return String::new();
-    };
+    let mut template = status_msg_template(msg);
     let mut out = String::with_capacity(template.len().saturating_add(32));
     for arg in args {
         if let Some(i) = template.find("{}") {

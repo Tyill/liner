@@ -1,19 +1,21 @@
 use super::*;
 
-/// Live FFI handles, keyed by address. An address is in the set from
+/// Live FFI handles, keyed by address. An address is in the list from
 /// `register_live_client` until `lnr_delete_client` takes it, so a lookup that
-/// succeeds never points to freed memory.
-pub(super) fn live_clients() -> &'static Mutex<std::collections::HashSet<usize>> {
-    static LIVE_CLIENTS: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
-    LIVE_CLIENTS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+/// succeeds never points to freed memory. A `Vec`, not a `HashSet`: a process
+/// typically keeps a handful of clients, so a linear scan beats SipHash under
+/// the global lock.
+pub(super) fn live_clients() -> &'static Mutex<Vec<usize>> {
+    static LIVE_CLIENTS: OnceLock<Mutex<Vec<usize>>> = OnceLock::new();
+    LIVE_CLIENTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 pub(super) fn register_live_client(c: Client) -> *mut Client {
     let ptr = c.into_raw();
-    live_clients()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(ptr as usize);
+    let addr = ptr as usize;
+    let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
+    debug_assert!(!live.contains(&addr));
+    live.push(addr);
     ptr
 }
 
@@ -68,17 +70,18 @@ pub(super) fn take_live_client(ptr: *mut Client) -> TakeLive {
     if ptr.is_null() {
         return TakeLive::Unknown;
     }
+    let addr = ptr as usize;
     let mut live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
-    if !live.contains(&(ptr as usize)) {
+    let Some(pos) = live.iter().position(|&id| id == addr) else {
         return TakeLive::Unknown;
-    }
+    };
     // SAFETY: the address is still registered, so the `Client` behind it has not been freed.
     let repr = unsafe { client::Client::repr(ptr) };
     if repr.in_flight_calls() != 0 {
         repr.enter_ffi_call();
         return TakeLive::Busy(LiveClient(repr));
     }
-    live.remove(&(ptr as usize));
+    live.swap_remove(pos);
     // SAFETY: the address was registered by `register_live_client` and is taken here exactly once.
     TakeLive::Taken(unsafe { client::Client::from_raw(ptr) })
 }
