@@ -1,6 +1,6 @@
 use super::*;
 
-pub struct Liner{
+pub struct Liner {
     pub(super) hclient: *mut Client,
     pub(super) callbacks: Box<LinerCallbacks>,
 }
@@ -28,12 +28,7 @@ impl Liner {
     /// Peers on other database files are added with [`Liner::add_peer_addr`] before `run`
     /// (peers sharing the file come from the store).
     #[cfg(feature = "sqlite")]
-    pub fn new_sqlite(
-        unique_name: &str,
-        topic: &str,
-        localhost: &str,
-        sqlite_path: &str,
-    ) -> Liner {
+    pub fn new_sqlite(unique_name: &str, topic: &str, localhost: &str, sqlite_path: &str) -> Liner {
         unsafe {
             let unique = cstring_or_empty(unique_name);
             let path = cstring_or_empty(sqlite_path);
@@ -79,20 +74,25 @@ impl Liner {
         Self {
             hclient,
             callbacks: Box::new(LinerCallbacks {
-                recv: Mutex::new(None),
-                status: Mutex::new(None),
+                recv: std::cell::UnsafeCell::new(None),
+                status: std::cell::UnsafeCell::new(None),
             }),
         }
     }
 
-    /// Register a status / background-error callback. Pass `None` to clear.
+    /// Register a status / background-error callback once before the first `run` (init-only).
     /// Peer events are filtered to topics this client has sent to, subscribed to, or refreshed.
     ///
-    /// Returns `false` and keeps the current callback when called from inside a callback:
-    /// `lnr_set_status_cb` is refused there.
-    pub fn set_status_callback(&mut self, cb: Option<Box<dyn FnMut(i32, &str, &str, &str) + Send>>) -> bool {
-        // FFI first: inside a callback it is refused there, and the callback trampoline
-        // holds the slot lock, so the slot must not be touched beforehand.
+    /// Passing `None`, calling again after a successful call, calling during or after the first
+    /// `run` (including after `stop`), or calling from inside a callback returns `false` with
+    /// `LNR_ERR_INVALID_ARG` and leaves the current callback unchanged.
+    #[allow(clippy::type_complexity)]
+    pub fn set_status_callback(
+        &mut self,
+        cb: Option<Box<dyn FnMut(i32, &str, &str, &str) + Send>>,
+    ) -> bool {
+        // FFI first: inside a callback or after the first `run` it is refused there, and
+        // `status_cb_` reads the `UnsafeCell` without a lock (serialized by `in_status_cb`).
         let installed = unsafe {
             if cb.is_some() {
                 let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
@@ -102,8 +102,11 @@ impl Liner {
             }
         };
         if installed {
-            let mut guard = self.callbacks.status.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = cb;
+            // SAFETY: `installed` is true only before the first `run()` (no worker threads
+            // exist yet), and `&mut self` prevents concurrent calls on `Liner`.
+            unsafe {
+                *self.callbacks.status.get() = cb;
+            }
         }
         installed
     }
@@ -113,13 +116,9 @@ impl Liner {
     }
 
     pub fn last_error_message(&self) -> String {
-        unsafe {
-            let p = lnr_last_error_message(self.hclient);
-            if p.is_null() {
-                return String::new();
-            }
-            CStr::from_ptr(p).to_string_lossy().into_owned()
-        }
+        get_live_client(self.hclient)
+            .map(|c| c.last_error_message())
+            .unwrap_or_default()
     }
 
     pub fn version() -> &'static str {
@@ -127,10 +126,11 @@ impl Liner {
     }
 
     #[allow(clippy::not_unsafe_ptr_arg_deref)]
-    pub fn set_log_callback(cb: Option<extern "C" fn(*const i8, *mut libc::c_void)>, udata: *mut libc::c_void) -> bool {
-        unsafe {
-            lnr_set_log_cb(cb, udata)
-        }
+    pub fn set_log_callback(
+        cb: Option<extern "C" fn(*const i8, *mut libc::c_void)>,
+        udata: *mut libc::c_void,
+    ) -> bool {
+        unsafe { lnr_set_log_cb(cb, udata) }
     }
 
     pub fn set_max_message_size(bytes: usize) -> bool {
@@ -158,15 +158,15 @@ impl Liner {
     }
 
     pub fn list_addresses(&mut self, topic: &str) -> Option<Vec<(String, String)>> {
-        unsafe { client_repr(self.hclient).list_addresses(topic) }
+        get_live_client(self.hclient).and_then(|client| client.list_addresses(topic))
     }
 
     pub fn pending_count(&mut self) -> Option<u64> {
-        unsafe { client_repr(self.hclient).pending_count() }
+        get_live_client(self.hclient).and_then(|client| client.pending_count())
     }
 
     pub fn pending_by_peer(&mut self) -> Option<Vec<(String, String, String, u64)>> {
-        unsafe { client_repr(self.hclient).pending_by_peer() }
+        get_live_client(self.hclient).and_then(|client| client.pending_by_peer())
     }
 
     /// Address published to the store instead of the bind string. `None` clears.
@@ -202,9 +202,9 @@ impl Liner {
     }
 
     /// Peer addresses saved by [`Liner::add_peer_addr`] for this client's `unique_name`
-    /// in any process. `None` when the store fails.
+    /// in any process. `None` when the store fails or the client is deleted.
     pub fn list_peer_addrs(&mut self) -> Option<Vec<String>> {
-        unsafe { client_repr(self.hclient).list_peer_addrs() }
+        get_live_client(self.hclient).and_then(|client| client.list_peer_addrs())
     }
 
     /// Stops the client.
@@ -226,90 +226,109 @@ impl Liner {
 
     /// Start the client and register the receive callback.
     ///
-    /// Calling `run` again while [`Liner::is_running`] is `true` is idempotent:
-    /// it returns `true` and keeps the existing receive callback unchanged.
-    pub fn run(&mut self, ucback: UCback)->bool{
-        unsafe{
+    /// Calling `run` again while the client is started or stopping does not replace the
+    /// receive callback (when `state.is_run` is `true`, it returns `true` and keeps the
+    /// existing callback unchanged).
+    pub fn run(&mut self, ucback: UCback) -> bool {
+        unsafe {
             let ud = (&*self.callbacks as *const LinerCallbacks) as *mut libc::c_void;
-            if self.is_running() {
+            // Check under `state` lock rather than `is_running()`: if `sender_thread` or
+            // `stream_thread` dies, `is_running()` turns `false` while `receive_thread` is
+            // still alive and calling `cb_`.
+            let (live, active) = ffi_catch_client("lnr_run", self.hclient, (false, true), || {
+                let Some(client) = get_live_client(self.hclient) else {
+                    return (false, true);
+                };
+                (true, client.is_run_or_stopping())
+            });
+            if !live {
+                return false;
+            }
+            if active {
                 return lnr_run(self.hclient, Some(cb_), ud);
             }
-            {
-                let mut guard = self.callbacks.recv.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(ucback);
-            }
+            // SAFETY: `!active` means `state.is_run == false`, `state.stopping == false`, and
+            // `state.listener.is_none()`, so no receive thread is running, and `&mut self`
+            // prevents concurrent calls on `Liner`.
+            *self.callbacks.recv.get() = Some(ucback);
             lnr_run(self.hclient, Some(cb_), ud)
         }
     }
     /// Send to a single peer subscribed on `topic`. `at_least_once_delivery` matches C `lnr_send_to`
     /// (persist / retry semantics; use `false` when peers use different SQLite files — see `docs/using-sqlite.md`).
     pub fn send_to(&mut self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
-        unsafe {
-            let topic = cstring_or_empty(topic);
-            lnr_send_to(
-                self.hclient,
-                topic.as_ptr(),
-                data.as_ptr(),
-                data.len(),
-                at_least_once_delivery,
-            )
-        }
+        self.send_through("lnr_send_to", false, topic, data, at_least_once_delivery)
     }
     /// Broadcast to all peers on `topic`. Same `at_least_once_delivery` semantics as [`Liner::send_to`].
     pub fn send_all(&mut self, topic: &str, data: &[u8], at_least_once_delivery: bool) -> bool {
+        self.send_through("lnr_send_all", true, topic, data, at_least_once_delivery)
+    }
+    /// Body of [`Self::send_to`] and [`Self::send_all`]: what `lnr_send_to` / `lnr_send_all` do
+    /// around `ClientRepr::send_to` / `send_all` (live handle, last error, panics), called on
+    /// the handle directly — the topic is neither copied into a `CString` nor scanned back.
+    fn send_through(
+        &mut self,
+        op: &str,
+        all: bool,
+        topic: &str,
+        data: &[u8],
+        at_least_once_delivery: bool,
+    ) -> bool {
+        // SAFETY: `hclient` is a handle this `Liner` owns: created by a C constructor, deleted
+        // only by the `Drop` of the wrapper.
         unsafe {
-            let topic = cstring_or_empty(topic);
-            lnr_send_all(
-                self.hclient,
-                topic.as_ptr(),
-                data.as_ptr(),
-                data.len(),
-                at_least_once_delivery,
-            )
+            ffi_catch_client(op, self.hclient, false, || {
+                let Some(client) = get_live_client(self.hclient) else {
+                    return false;
+                };
+                // Through the C entry point an interior NUL made the topic an empty one: same refusal.
+                let topic = if topic.contains('\0') { "" } else { topic };
+                if all {
+                    client.send_all(topic, data, at_least_once_delivery)
+                } else {
+                    client.send_to(topic, data, at_least_once_delivery)
+                }
+            })
         }
     }
-    pub fn subscribe(&mut self, topic: &str)->bool{
-        unsafe{
+    pub fn subscribe(&mut self, topic: &str) -> bool {
+        unsafe {
             let topic = cstring_or_empty(topic);
             lnr_subscribe(self.hclient, topic.as_ptr())
         }
     }
-    pub fn unsubscribe(&mut self, topic: &str)->bool{
-        unsafe{
+    pub fn unsubscribe(&mut self, topic: &str) -> bool {
+        unsafe {
             let topic = cstring_or_empty(topic);
             lnr_unsubscribe(self.hclient, topic.as_ptr())
         }
     }
-    pub fn refresh_address_topic(&mut self, topic: &str)->bool{
-        unsafe{
+    pub fn refresh_address_topic(&mut self, topic: &str) -> bool {
+        unsafe {
             let topic = cstring_or_empty(topic);
             lnr_refresh_address_topic(self.hclient, topic.as_ptr())
         }
     }
-    pub fn clear_stored_messages(&mut self)->bool{
-        unsafe{
-            lnr_clear_stored_messages(self.hclient)
-        }
+    pub fn clear_stored_messages(&mut self) -> bool {
+        unsafe { lnr_clear_stored_messages(self.hclient) }
     }
-    pub fn clear_addresses_of_topic(&mut self)->bool{
-        unsafe{
-            lnr_clear_addresses_of_topic(self.hclient)
-        }
+    pub fn clear_addresses_of_topic(&mut self) -> bool {
+        unsafe { lnr_clear_addresses_of_topic(self.hclient) }
     }
 
     /// After a successful [`Liner::run`], the resolved bind address (e.g. when `localhost` used port `0`).
-    /// Kept after [`Liner::stop`].
+    /// Kept after [`Liner::stop`]. `None` for a deleted client.
     pub fn bound_listen_addr(&self) -> Option<String> {
-        unsafe { client_repr(self.hclient).bound_listen_addr() }
+        get_live_client(self.hclient).and_then(|client| client.bound_listen_addr())
     }
 
     /// Catalog address while registered; `None` after stop.
     pub fn published_addr(&self) -> Option<String> {
-        unsafe { client_repr(self.hclient).published_addr() }
+        get_live_client(self.hclient).and_then(|client| client.published_addr())
     }
 
     pub fn advertise_addr(&self) -> Option<String> {
-        unsafe { client_repr(self.hclient).advertise_addr() }
+        get_live_client(self.hclient).and_then(|client| client.advertise_addr())
     }
 }
 
@@ -327,8 +346,8 @@ impl Drop for Liner {
             }
             lnr_stop(self.hclient);
             let fresh = Box::new(LinerCallbacks {
-                recv: Mutex::new(None),
-                status: Mutex::new(None),
+                recv: std::cell::UnsafeCell::new(None),
+                status: std::cell::UnsafeCell::new(None),
             });
             std::mem::forget(std::mem::replace(&mut self.callbacks, fresh));
         }

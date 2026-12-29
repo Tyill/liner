@@ -1,22 +1,21 @@
-use crate::store::Store;
-use crate::{UCbackIntern, UData};
 use crate::error::ErrorCode;
 use crate::listener::Listener;
 use crate::message;
-use crate::sender::{EnqueueResult, Sender};
 use crate::print_error;
+use crate::sender::{EnqueueResult, Sender};
 use crate::settings::INTERNAL_CHANNEL_TOPIC;
 use crate::status::{
     StatusCbackIntern, StatusEmitter, StatusMsg, LNR_PEER_CONNECTED, LNR_PEER_DISCONNECTED,
     LNR_PEER_SUBSCRIBED, LNR_PEER_UNSUBSCRIBED, LNR_SENDER_BUSY,
 };
+use crate::store::Store;
+use crate::{UCbackIntern, UData};
 
-use std::net::{SocketAddr, ToSocketAddrs};
-use std::ffi::CStr;
 use mio::net::TcpListener;
+use std::collections::{HashMap, HashSet};
+use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::collections::{HashMap, HashSet};
 
 #[macro_use]
 mod macros;
@@ -31,51 +30,194 @@ use self::peers::*;
 use self::send::*;
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
-static LIVE_CLIENTS: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
+static LIVE_CLIENTS: OnceLock<Mutex<Vec<u64>>> = OnceLock::new();
 
-fn live_clients() -> &'static Mutex<HashSet<u64>> {
-    LIVE_CLIENTS.get_or_init(|| Mutex::new(HashSet::new()))
+fn live_clients() -> &'static Mutex<Vec<u64>> {
+    LIVE_CLIENTS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 const TLS_LAST_ERROR_CAP: usize = 64;
 
+type LastError = (u64, ErrorCode, String);
+
 thread_local! {
-    static TLS_LAST_ERROR: std::cell::RefCell<HashMap<u64, (ErrorCode, String)>> =
-        std::cell::RefCell::new(HashMap::new());
+    /// `(client_id, code, message)` for non-`Ok` entries only, at most [`TLS_LAST_ERROR_CAP`]
+    /// of them. A list, not a map: a thread works with a few clients, found in a couple of
+    /// comparisons. Absent entries mean `ErrorCode::Ok` / `""`.
+    static TLS_LAST_ERROR: std::cell::RefCell<Vec<LastError>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// Mirrors `TLS_LAST_ERROR.len()`: lets `set_ok`, `tls_remove_last_error`, and getters
+    /// return after a single `Cell::get()` on threads with no active errors.
+    static TLS_LAST_ERROR_NON_OK: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 fn tls_set_last_error(client_id: u64, code: ErrorCode, msg: &str) {
+    if code == ErrorCode::Ok && msg.is_empty() {
+        tls_remove_last_error(client_id);
+        return;
+    }
     TLS_LAST_ERROR.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if !map.contains_key(&client_id) && map.len() >= TLS_LAST_ERROR_CAP {
+        let mut errors = cell.borrow_mut();
+        if let Some((_, c, m)) = errors.iter_mut().find(|(id, _, _)| *id == client_id) {
+            if *c != code || m.as_str() != msg {
+                *c = code;
+                m.clear();
+                m.push_str(msg);
+            }
+            return;
+        }
+        if errors.len() >= TLS_LAST_ERROR_CAP {
             let live = live_clients().lock().unwrap_or_else(|e| e.into_inner());
-            map.retain(|id, _| live.contains(id));
+            errors.retain(|(id, _, _)| live.contains(id));
+            TLS_LAST_ERROR_NON_OK.with(|c| c.set(errors.len()));
         }
-        match map.get_mut(&client_id) {
-            Some(entry) => {
-                entry.0 = code;
-                entry.1.clear();
-                entry.1.push_str(msg);
-            }
-            None => {
-                map.insert(client_id, (code, msg.to_string()));
-            }
-        }
+        errors.push((client_id, code, msg.to_string()));
+        TLS_LAST_ERROR_NON_OK.with(|c| c.set(errors.len()));
     });
 }
 
 fn tls_get_last_error_code(client_id: u64) -> Option<ErrorCode> {
-    TLS_LAST_ERROR.with(|cell| cell.borrow().get(&client_id).map(|(code, _)| *code))
+    if TLS_LAST_ERROR_NON_OK.with(|c| c.get()) == 0 {
+        return None;
+    }
+    TLS_LAST_ERROR.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(id, _, _)| *id == client_id)
+            .map(|(_, code, _)| *code)
+    })
 }
 
 fn tls_get_last_error_msg(client_id: u64) -> Option<String> {
-    TLS_LAST_ERROR.with(|cell| cell.borrow().get(&client_id).map(|(_, msg)| msg.clone()))
+    if TLS_LAST_ERROR_NON_OK.with(|c| c.get()) == 0 {
+        return None;
+    }
+    TLS_LAST_ERROR.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(id, _, _)| *id == client_id)
+            .map(|(_, _, msg)| msg.clone())
+    })
 }
 
 fn tls_remove_last_error(client_id: u64) {
+    if TLS_LAST_ERROR_NON_OK.with(|c| c.get()) == 0 {
+        return;
+    }
     TLS_LAST_ERROR.with(|cell| {
-        cell.borrow_mut().remove(&client_id);
+        let mut errors = cell.borrow_mut();
+        if let Some(pos) = errors.iter().position(|(id, _, _)| *id == client_id) {
+            errors.swap_remove(pos);
+            TLS_LAST_ERROR_NON_OK.with(|c| c.set(errors.len()));
+        }
     });
+}
+
+/// Listener addresses of a topic as last taken from the store, with the turn of `send_to`:
+/// the index of the address its next call takes, and the cached `Sender` route for each
+/// address (validated by `Sender::route_gen` and `Sender::listed_gen`).
+#[derive(Debug, Default, Clone)]
+struct TopicRoute {
+    addrs: Vec<String>,
+    next: usize,
+    /// The topic is in `ClientState.related_topics` already (a send through this entry put
+    /// it there): that lookup is skipped. A new entry starts with `false`.
+    related: bool,
+    route_gen: u64,
+    listed_gen: u64,
+    /// `true` when `cached_routes` holds a prepared route for every entry in `addrs`
+    /// matching `(route_gen, listed_gen)`.
+    routes_valid: bool,
+    /// `true` when `routes_valid` is set, `cached_routes` is non-empty, and every route is `listed`.
+    all_listed: bool,
+    cached_routes: Vec<crate::sender::PreparedRoute>,
+}
+
+impl TopicRoute {
+    fn new(addrs: Vec<String>) -> Self {
+        Self {
+            addrs,
+            next: 0,
+            related: false,
+            route_gen: 0,
+            listed_gen: 0,
+            routes_valid: false,
+            all_listed: false,
+            cached_routes: Vec::new(),
+        }
+    }
+
+    /// Index of the address for this `send_to`; the next call takes the following one,
+    /// round robin. Taken modulo the current length: a listener may have left the list.
+    fn take_turn(&mut self) -> usize {
+        let index = self.next % self.addrs.len();
+        self.next = (index + 1) % self.addrs.len();
+        index
+    }
+
+    /// Compact `addrs` (and `cached_routes` when valid) in place, preserving order.
+    /// Returns `true` when at least one address was removed.
+    fn retain_addrs(&mut self, mut keep: impl FnMut(&str) -> bool) -> bool {
+        let before = self.addrs.len();
+        let sync_cached = self.routes_valid && self.cached_routes.len() == before;
+        let mut write = 0;
+        for read in 0..before {
+            if keep(&self.addrs[read]) {
+                if write != read {
+                    self.addrs.swap(write, read);
+                    if sync_cached {
+                        self.cached_routes.swap(write, read);
+                    }
+                }
+                write += 1;
+            }
+        }
+        if write != before {
+            self.addrs.truncate(write);
+            if sync_cached {
+                self.cached_routes.truncate(write);
+                self.all_listed =
+                    !self.cached_routes.is_empty() && self.cached_routes.iter().all(|r| r.listed);
+            } else {
+                self.routes_valid = false;
+                self.all_listed = false;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn has_valid_routes(&self, route_gen: u64, listed_gen: u64) -> bool {
+        self.routes_valid
+            && self.route_gen == route_gen
+            && self.listed_gen == listed_gen
+            && self.cached_routes.len() == self.addrs.len()
+    }
+
+    fn finish_routes_fill(&mut self, ok: bool, route_gen: u64, listed_gen: u64) {
+        self.route_gen = route_gen;
+        self.listed_gen = listed_gen;
+        self.routes_valid = ok && self.cached_routes.len() == self.addrs.len();
+        self.all_listed = self.routes_valid
+            && !self.cached_routes.is_empty()
+            && self.cached_routes.iter().all(|r| r.listed);
+    }
+
+    #[cfg(test)]
+    fn cached_route_at(
+        &self,
+        idx: usize,
+        route_gen: u64,
+        listed_gen: u64,
+    ) -> Option<crate::sender::PreparedRoute> {
+        if self.has_valid_routes(route_gen, listed_gen) {
+            self.cached_routes.get(idx).copied()
+        } else {
+            None
+        }
+    }
 }
 
 struct ClientState {
@@ -84,13 +226,15 @@ struct ClientState {
     advertise: Option<String>,
     listener: Option<Listener>,
     sender: Option<Sender>,
-    last_send_index: HashMap<String, usize>,
     is_run: bool,
+    /// Latches `true` on the first `run()` and stays `true` after `stop()`.
+    /// `set_status_cb` is allowed only while both `is_run` and `has_run` are `false`.
+    has_run: bool,
     /// True while `stop()` or `run()`-rollback is joining background workers outside `state`.
     stopping: bool,
     /// ThreadIds of active background workers (`stream_thread`, `receive_thread`, the sender thread).
     worker_threads: Vec<std::thread::ThreadId>,
-    address_topic: HashMap<String, Vec<String>>,
+    address_topic: HashMap<String, TopicRoute>,
     /// Per topic: listeners dropped from `address_topic` by a failed connect while other
     /// listeners of the topic stayed ([`apply_failed_routes`]). `send_all` still queues their
     /// copy: a failed connect does not unsubscribe the peer.
@@ -160,8 +304,12 @@ pub struct ClientRepr {
     lifecycle_cvar: Condvar,
     /// Lock-independent liveness snapshot updated only at `run()` / `stop()` boundaries
     /// (never held across store I/O or worker join), so `is_running()` never blocks on slow store calls.
-    liveness: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>)>>,
-    receive_cb: Mutex<(Option<UCbackIntern>, UData)>,
+    liveness: Mutex<
+        Option<(
+            Arc<std::sync::atomic::AtomicBool>,
+            Arc<std::sync::atomic::AtomicBool>,
+        )>,
+    >,
     status_emitter: StatusEmitter,
     /// FFI calls currently in flight on this handle; `lnr_delete_client` refuses while non-zero.
     active_calls: AtomicUsize,
@@ -178,7 +326,6 @@ impl Drop for StopFinishGuard<'_> {
         if self.clear_caches {
             state.address_topic.clear();
             state.lost_routes.clear();
-            state.last_send_index.clear();
             self.client
                 .db
                 .lock()
@@ -246,7 +393,7 @@ fn client_fields(
     live_clients()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(client_id);
+        .push(client_id);
     Client {
         inner: Box::new(ClientRepr {
             client_id,
@@ -259,8 +406,8 @@ fn client_fields(
                 advertise: None,
                 listener: None,
                 sender: None,
-                last_send_index: HashMap::new(),
                 is_run: false,
+                has_run: false,
                 stopping: false,
                 worker_threads: Vec::new(),
                 address_topic: HashMap::new(),
@@ -273,7 +420,6 @@ fn client_fields(
             }),
             lifecycle_cvar: Condvar::new(),
             liveness: Mutex::new(None),
-            receive_cb: Mutex::new((None, UData::null())),
             status_emitter: StatusEmitter::new(),
             active_calls: AtomicUsize::new(0),
         }),
@@ -281,7 +427,7 @@ fn client_fields(
 }
 
 fn set_ok(client_id: u64) {
-    tls_set_last_error(client_id, ErrorCode::Ok, "");
+    tls_remove_last_error(client_id);
 }
 
 fn set_fail(client_id: u64, code: ErrorCode, msg: &str) -> bool {
@@ -292,8 +438,17 @@ fn set_fail(client_id: u64, code: ErrorCode, msg: &str) -> bool {
 
 impl Client {
     #[cfg(feature = "redis")]
-    pub fn new_redis(unique_name: &str, topic: &str, localhost: &str, redis_url: &str) -> Option<Client> {
-        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || redis_url.is_empty() {
+    pub fn new_redis(
+        unique_name: &str,
+        topic: &str,
+        localhost: &str,
+        redis_url: &str,
+    ) -> Option<Client> {
+        if unique_name.is_empty()
+            || topic.is_empty()
+            || localhost.is_empty()
+            || redis_url.is_empty()
+        {
             print_error!("Client::new_redis: empty argument");
             return None;
         }
@@ -321,7 +476,11 @@ impl Client {
         localhost: &str,
         sqlite_path: &str,
     ) -> Option<Client> {
-        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || sqlite_path.is_empty() {
+        if unique_name.is_empty()
+            || topic.is_empty()
+            || localhost.is_empty()
+            || sqlite_path.is_empty()
+        {
             print_error!("Client::new_sqlite: empty argument");
             return None;
         }
@@ -353,7 +512,11 @@ impl Client {
         localhost: &str,
         postgres_url: &str,
     ) -> Option<Client> {
-        if unique_name.is_empty() || topic.is_empty() || localhost.is_empty() || postgres_url.is_empty() {
+        if unique_name.is_empty()
+            || topic.is_empty()
+            || localhost.is_empty()
+            || postgres_url.is_empty()
+        {
             print_error!("Client::new_postgres: empty argument");
             return None;
         }
@@ -375,7 +538,12 @@ impl Client {
     }
 
     #[cfg(feature = "redis")]
-    pub fn new(unique_name: &str, topic: &str, localhost: &str, redis_path: &str) -> Option<Client> {
+    pub fn new(
+        unique_name: &str,
+        topic: &str,
+        localhost: &str,
+        redis_path: &str,
+    ) -> Option<Client> {
         Client::new_redis(unique_name, topic, localhost, redis_path)
     }
 }
@@ -435,19 +603,22 @@ impl ClientRepr {
     }
 
     /// Registers an FFI call in flight. Called with the live-client registry locked, so
-    /// `lnr_delete_client` either sees this call or no longer finds the handle.
+    /// `lnr_delete_client` either sees this call (ordered by the registry mutex) or no longer
+    /// finds the handle.
     pub(crate) fn enter_ffi_call(&self) {
-        self.active_calls.fetch_add(1, Ordering::SeqCst);
+        self.active_calls.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Number of FFI calls in flight on this handle.
+    /// Number of FFI calls in flight on this handle. `Acquire` pairs with `Release` in
+    /// [`Self::leave_ffi_call`] (via the RMW release sequence) so work done before a call
+    /// left happens-before `lnr_delete_client` drops the client after observing `0`.
     pub(crate) fn in_flight_calls(&self) -> usize {
-        self.active_calls.load(Ordering::SeqCst)
+        self.active_calls.load(Ordering::Acquire)
     }
 
     /// Unregisters a call registered by [`Self::enter_ffi_call`].
     pub(crate) fn leave_ffi_call(&self) {
-        self.active_calls.fetch_sub(1, Ordering::SeqCst);
+        self.active_calls.fetch_sub(1, Ordering::Release);
     }
 
     pub fn unique_name(&self) -> &str {
@@ -487,8 +658,19 @@ impl ClientRepr {
         })
     }
 
-    /// Set or clear the status / background-error callback. Pass `None` to clear.
-    /// Not allowed inside a user callback (receive, status or log): `false`, nothing changes.
+    /// `true` while `run` has not fully stopped: `state.is_run`, teardown (`state.stopping`),
+    /// or a live `Listener` (whose `receive_thread` can keep running after `is_running()` turns
+    /// `false` due to a dead `sender_thread` or `stream_thread`).
+    pub(crate) fn is_run_or_stopping(&self) -> bool {
+        let state = self.lock_state();
+        state.is_run || state.stopping || state.listener.is_some()
+    }
+
+    /// Set the status / background-error callback once before the first `run` (init-only).
+    ///
+    /// Passing `None`, calling again after a successful call, calling during or after the first
+    /// `run` (including after `stop`), or calling inside a user callback returns `false` with
+    /// `InvalidArg` and leaves the slot unchanged.
     pub fn set_status_cb(&self, cb: Option<StatusCbackIntern>, udata: UData) -> bool {
         if crate::status::in_user_callback() {
             return set_fail(
@@ -497,10 +679,42 @@ impl ClientRepr {
                 "set_status_cb is not allowed inside a user callback",
             );
         }
-        self.status_emitter.set_callback(cb, udata);
+        if cb.is_none() {
+            return set_fail(
+                self.client_id,
+                ErrorCode::InvalidArg,
+                "set_status_cb: callback must not be null",
+            );
+        }
+        let installed = {
+            let state = self.lock_state();
+            if state.is_run || state.has_run {
+                drop(state);
+                return set_fail(
+                    self.client_id,
+                    ErrorCode::InvalidArg,
+                    "set_status_cb is allowed only before the first run",
+                );
+            }
+            self.status_emitter.set_callback(cb, udata)
+        };
+        if !installed {
+            return set_fail(
+                self.client_id,
+                ErrorCode::InvalidArg,
+                "set_status_cb: status callback is already set",
+            );
+        }
+        set_ok(self.client_id);
         true
     }
 
+    /// For the tests of the C API: to raise a status on a thread of the test, where no call
+    /// of the library is in flight.
+    #[cfg(test)]
+    pub(crate) fn status_emitter(&self) -> &StatusEmitter {
+        &self.status_emitter
+    }
 }
 
 // Thread-local on purpose: `run` subscribes the internal channel on the thread that calls it,
@@ -515,7 +729,6 @@ thread_local! {
 fn test_force_internal_subscribe_error_load() -> bool {
     FORCE_INTERNAL_SUBSCRIBE_ERR.with(|flag| flag.get())
 }
-
 
 #[cfg(test)]
 mod tests;

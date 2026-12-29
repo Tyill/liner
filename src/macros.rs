@@ -3,7 +3,7 @@ macro_rules! print_error {
     ($arg:expr) => {{
         let line = format!("Error {}:{}: {}", file!(), line!(), $arg);
         $crate::log::emit_error_line(&line);
-    }}
+    }};
 }
 
 // The debug version
@@ -22,5 +22,5 @@ macro_rules! print_debug {
 #[cfg(not(feature = "liner_debug"))]
 #[macro_export]
 macro_rules! print_debug {
-    ($( $args:expr ),*) => {}
+    ($( $args:expr ),*) => {};
 }

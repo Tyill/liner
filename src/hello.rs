@@ -38,8 +38,7 @@ const LEN_PREFIX: usize = std::mem::size_of::<u32>();
 const ACK_ENTRY_LEN: usize = std::mem::size_of::<i32>() + HELLO_TOPIC_LEN;
 const ACK_FIXED_LEN: usize = 4 + 2 + 1 + 1 + 4 + HELLO_NAME_LEN + HELLO_ADDR_LEN + 2;
 
-pub const HELLO_BODY_LEN: usize =
-    4 + 2 + 4 + HELLO_NAME_LEN + HELLO_TOPIC_LEN + HELLO_ADDR_LEN;
+pub const HELLO_BODY_LEN: usize = 4 + 2 + 4 + HELLO_NAME_LEN + HELLO_TOPIC_LEN + HELLO_ADDR_LEN;
 pub const HELLO_FRAME_LEN: usize = LEN_PREFIX + HELLO_BODY_LEN;
 /// Body length of a hello-ack without topics (the fixed part, entry count included).
 pub const HELLO_ACK_BODY_MIN_LEN: usize = ACK_FIXED_LEN;
@@ -83,7 +82,7 @@ pub fn is_ping_body(body: &[u8]) -> bool {
 /// Number of table entries of a hello-ack with body length `body_len`; `None` when no valid
 /// hello-ack has that length. Checked before anything is allocated for the frame.
 pub fn ack_topics_count(body_len: usize) -> Option<usize> {
-    if body_len < HELLO_ACK_BODY_MIN_LEN || body_len > HELLO_ACK_BODY_MAX_LEN {
+    if !(HELLO_ACK_BODY_MIN_LEN..=HELLO_ACK_BODY_MAX_LEN).contains(&body_len) {
         return None;
     }
     match (body_len - HELLO_ACK_BODY_MIN_LEN) % ACK_ENTRY_LEN {
@@ -121,9 +120,16 @@ impl HelloResult {
 /// Why a hello frame was not encoded or not accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HelloError {
-    TooLong { field: &'static str, len: usize, max: usize },
+    TooLong {
+        field: &'static str,
+        len: usize,
+        max: usize,
+    },
     Empty(&'static str),
-    BadLength { expected: usize, got: usize },
+    BadLength {
+        expected: usize,
+        got: usize,
+    },
     BadMagic,
     UnsupportedVersion(u16),
     BadResult(u8),
@@ -135,15 +141,21 @@ pub enum HelloError {
 impl fmt::Display for HelloError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooLong { field, len, max } => write!(f, "hello: {field} is {len} bytes, max {max}"),
+            Self::TooLong { field, len, max } => {
+                write!(f, "hello: {field} is {len} bytes, max {max}")
+            }
             Self::Empty(field) => write!(f, "hello: {field} is empty"),
-            Self::BadLength { expected, got } => write!(f, "hello: frame length {got}, expected {expected}"),
+            Self::BadLength { expected, got } => {
+                write!(f, "hello: frame length {got}, expected {expected}")
+            }
             Self::BadMagic => write!(f, "hello: bad magic"),
             Self::UnsupportedVersion(v) => write!(f, "hello: unsupported version {v}"),
             Self::BadResult(v) => write!(f, "hello: unknown result code {v}"),
             Self::BadFlags(v) => write!(f, "hello: unknown flags {v:#04x}"),
             Self::InvalidUtf8(field) => write!(f, "hello: {field} is not valid UTF-8"),
-            Self::BytesAfterNul(field) => write!(f, "hello: {field} has bytes after the terminating zero"),
+            Self::BytesAfterNul(field) => {
+                write!(f, "hello: {field} has bytes after the terminating zero")
+            }
         }
     }
 }
@@ -178,12 +190,25 @@ fn get_str<'a>(buf: &'a [u8], field: &'static str) -> Result<&'a str, HelloError
     std::str::from_utf8(&buf[..end]).map_err(|_| HelloError::InvalidUtf8(field))
 }
 
-fn check_field(value: &str, field: &'static str, max: usize, allow_empty: bool) -> Result<(), HelloError> {
+fn check_field(
+    value: &str,
+    field: &'static str,
+    max: usize,
+    allow_empty: bool,
+) -> Result<(), HelloError> {
     if value.is_empty() {
-        return if allow_empty { Ok(()) } else { Err(HelloError::Empty(field)) };
+        return if allow_empty {
+            Ok(())
+        } else {
+            Err(HelloError::Empty(field))
+        };
     }
     if value.len() > max {
-        return Err(HelloError::TooLong { field, len: value.len(), max });
+        return Err(HelloError::TooLong {
+            field,
+            len: value.len(),
+            max,
+        });
     }
     if value.as_bytes().contains(&0) {
         return Err(HelloError::BytesAfterNul(field));
@@ -249,7 +274,10 @@ impl Hello {
     /// Parse exactly [`HELLO_FRAME_LEN`] bytes.
     pub fn decode(frame: &[u8]) -> Result<Self, HelloError> {
         if frame.len() != HELLO_FRAME_LEN {
-            return Err(HelloError::BadLength { expected: HELLO_FRAME_LEN, got: frame.len() });
+            return Err(HelloError::BadLength {
+                expected: HELLO_FRAME_LEN,
+                got: frame.len(),
+            });
         }
         let mut body = &frame[LEN_PREFIX..];
         if body[..4] != MAGIC_HELLO.to_be_bytes() {
@@ -342,7 +370,11 @@ impl HelloAck {
         out.extend_from_slice(&MAGIC_ACK.to_be_bytes());
         out.extend_from_slice(&HELLO_VERSION.to_be_bytes());
         out.push(self.result as u8);
-        out.push(if self.truncated { HELLO_FLAG_TOPICS_TRUNCATED } else { 0 });
+        out.push(if self.truncated {
+            HELLO_FLAG_TOPICS_TRUNCATED
+        } else {
+            0
+        });
         out.extend_from_slice(&self.key.to_be_bytes());
         out.extend_from_slice(&self.name);
         out.extend_from_slice(&self.addr);
@@ -363,12 +395,18 @@ impl HelloAck {
             HELLO_ACK_FRAME_MIN_LEN
         } else {
             let Some(count) = ack_topics_count(body_len_prefix(frame)) else {
-                return Err(HelloError::BadLength { expected: HELLO_ACK_FRAME_MIN_LEN, got: frame.len() });
+                return Err(HelloError::BadLength {
+                    expected: HELLO_ACK_FRAME_MIN_LEN,
+                    got: frame.len(),
+                });
             };
             ack_frame_len(count)
         };
         if frame.len() != expected {
-            return Err(HelloError::BadLength { expected, got: frame.len() });
+            return Err(HelloError::BadLength {
+                expected,
+                got: frame.len(),
+            });
         }
         let mut body = &frame[LEN_PREFIX..];
         if body[..4] != MAGIC_ACK.to_be_bytes() {
@@ -404,7 +442,10 @@ impl HelloAck {
         let (count, mut rest) = rest.split_at(2);
         let count = u16::from_be_bytes(count.try_into().unwrap()) as usize;
         if frame.len() != LEN_PREFIX + ACK_FIXED_LEN + count * ACK_ENTRY_LEN {
-            return Err(HelloError::BadLength { expected: ack_frame_len(count), got: frame.len() });
+            return Err(HelloError::BadLength {
+                expected: ack_frame_len(count),
+                got: frame.len(),
+            });
         }
         if ack.truncated && count < HELLO_ACK_TOPICS_MAX {
             return Err(HelloError::BadFlags(HELLO_FLAG_TOPICS_TRUNCATED));
@@ -442,14 +483,20 @@ mod tests {
         assert_eq!(HELLO_FRAME_LEN, 270);
         assert_eq!(HELLO_ACK_FRAME_MIN_LEN, 146);
         assert_eq!(ack_frame_len(1), 146 + 132);
-        assert_eq!(ack_frame_len(HELLO_ACK_TOPICS_MAX), 146 + 132 * HELLO_ACK_TOPICS_MAX);
+        assert_eq!(
+            ack_frame_len(HELLO_ACK_TOPICS_MAX),
+            146 + 132 * HELLO_ACK_TOPICS_MAX
+        );
         for topics in [0, 1, 16, HELLO_ACK_TOPICS_MAX] {
             assert_eq!(ack_topics_count(ack_body_len(topics)), Some(topics));
         }
         assert_eq!(ack_topics_count(0), None);
         assert_eq!(ack_topics_count(HELLO_ACK_BODY_MIN_LEN - 1), None);
         assert_eq!(ack_topics_count(HELLO_ACK_BODY_MIN_LEN + 1), None);
-        assert_eq!(ack_topics_count(ack_body_len(HELLO_ACK_TOPICS_MAX) + 1), None);
+        assert_eq!(
+            ack_topics_count(ack_body_len(HELLO_ACK_TOPICS_MAX) + 1),
+            None
+        );
         assert_eq!(ack_topics_count(u32::MAX as usize), None);
     }
 
@@ -492,21 +539,42 @@ mod tests {
 
     #[test]
     fn hello_rejects_empty_and_too_long_fields() {
-        assert_eq!(Hello::new("", "topic", "", 0), Err(HelloError::Empty("name")));
-        assert_eq!(Hello::new("peer", "", "", 0), Err(HelloError::Empty("topic")));
+        assert_eq!(
+            Hello::new("", "topic", "", 0),
+            Err(HelloError::Empty("name"))
+        );
+        assert_eq!(
+            Hello::new("peer", "", "", 0),
+            Err(HelloError::Empty("topic"))
+        );
         assert_eq!(
             Hello::new(&"n".repeat(HELLO_NAME_LEN + 1), "topic", "", 0),
-            Err(HelloError::TooLong { field: "name", len: HELLO_NAME_LEN + 1, max: HELLO_NAME_LEN })
+            Err(HelloError::TooLong {
+                field: "name",
+                len: HELLO_NAME_LEN + 1,
+                max: HELLO_NAME_LEN
+            })
         );
         assert_eq!(
             Hello::new("peer", &"t".repeat(HELLO_TOPIC_LEN + 1), "", 0),
-            Err(HelloError::TooLong { field: "topic", len: HELLO_TOPIC_LEN + 1, max: HELLO_TOPIC_LEN })
+            Err(HelloError::TooLong {
+                field: "topic",
+                len: HELLO_TOPIC_LEN + 1,
+                max: HELLO_TOPIC_LEN
+            })
         );
         assert_eq!(
             Hello::new("peer", "topic", &"a".repeat(HELLO_ADDR_LEN + 1), 0),
-            Err(HelloError::TooLong { field: "addr", len: HELLO_ADDR_LEN + 1, max: HELLO_ADDR_LEN })
+            Err(HelloError::TooLong {
+                field: "addr",
+                len: HELLO_ADDR_LEN + 1,
+                max: HELLO_ADDR_LEN
+            })
         );
-        assert_eq!(Hello::new("peer", "topic", "a\0b", 0), Err(HelloError::BytesAfterNul("addr")));
+        assert_eq!(
+            Hello::new("peer", "topic", "a\0b", 0),
+            Err(HelloError::BytesAfterNul("addr"))
+        );
     }
 
     #[test]
@@ -525,11 +593,20 @@ mod tests {
 
         assert_eq!(
             Hello::decode(&frame[..HELLO_FRAME_LEN - 1]),
-            Err(HelloError::BadLength { expected: HELLO_FRAME_LEN, got: HELLO_FRAME_LEN - 1 })
+            Err(HelloError::BadLength {
+                expected: HELLO_FRAME_LEN,
+                got: HELLO_FRAME_LEN - 1
+            })
         );
         let mut long = frame.clone();
         long.push(0);
-        assert_eq!(Hello::decode(&long), Err(HelloError::BadLength { expected: HELLO_FRAME_LEN, got: HELLO_FRAME_LEN + 1 }));
+        assert_eq!(
+            Hello::decode(&long),
+            Err(HelloError::BadLength {
+                expected: HELLO_FRAME_LEN,
+                got: HELLO_FRAME_LEN + 1
+            })
+        );
     }
 
     #[test]
@@ -567,20 +644,29 @@ mod tests {
         assert_eq!(back.name(), "listener_b");
         assert_eq!(back.addr(), "127.0.0.1:2001");
         assert_eq!(back.key, 42);
-        assert_eq!(back.topics, vec![(3, "topic_b".to_owned()), (7, "topic_b_plus".to_owned())]);
+        assert_eq!(
+            back.topics,
+            vec![(3, "topic_b".to_owned()), (7, "topic_b_plus".to_owned())]
+        );
     }
 
     #[test]
     fn ack_table_is_cut_at_capacity_and_flagged() {
         let mut ack = HelloAck::ok(1, "listener_b", "").unwrap();
         for i in 0..(HELLO_ACK_TOPICS_MAX + 3) {
-            assert_eq!(ack.push_topic(i as i32, &format!("topic_{i}")), i < HELLO_ACK_TOPICS_MAX);
+            assert_eq!(
+                ack.push_topic(i as i32, &format!("topic_{i}")),
+                i < HELLO_ACK_TOPICS_MAX
+            );
         }
         assert!(ack.truncated);
         assert_eq!(ack.topics.len(), HELLO_ACK_TOPICS_MAX);
         let mut frame = Vec::new();
         ack.encode(&mut frame);
-        assert_eq!(ack_topics_count(body_len_prefix(&frame)), Some(HELLO_ACK_TOPICS_MAX));
+        assert_eq!(
+            ack_topics_count(body_len_prefix(&frame)),
+            Some(HELLO_ACK_TOPICS_MAX)
+        );
         let back = HelloAck::decode(&frame).unwrap();
         assert_eq!(back, ack);
     }
@@ -608,25 +694,41 @@ mod tests {
         assert_eq!(HelloAck::decode(&frame).unwrap(), ack);
 
         // A length that is no hello-ack length at all is refused by the prefix alone.
-        for bad_len in [0usize, 1, HELLO_ACK_BODY_MIN_LEN - 1, HELLO_ACK_BODY_MIN_LEN + 1, HELLO_ACK_BODY_MAX_LEN + 1] {
+        for bad_len in [
+            0usize,
+            1,
+            HELLO_ACK_BODY_MIN_LEN - 1,
+            HELLO_ACK_BODY_MIN_LEN + 1,
+            HELLO_ACK_BODY_MAX_LEN + 1,
+        ] {
             let mut bad = (bad_len as u32).to_be_bytes().to_vec();
             bad.extend_from_slice(&frame[LEN_PREFIX..]);
             assert_eq!(
                 HelloAck::decode(&bad),
-                Err(HelloError::BadLength { expected: HELLO_ACK_FRAME_MIN_LEN, got: bad.len() })
+                Err(HelloError::BadLength {
+                    expected: HELLO_ACK_FRAME_MIN_LEN,
+                    got: bad.len()
+                })
             );
         }
         // An entry count that does not explain the length is refused without reading the table.
         let mut bad = frame.clone();
-        bad[LEN_PREFIX + ACK_FIXED_LEN - 2..LEN_PREFIX + ACK_FIXED_LEN].copy_from_slice(&1u16.to_be_bytes());
+        bad[LEN_PREFIX + ACK_FIXED_LEN - 2..LEN_PREFIX + ACK_FIXED_LEN]
+            .copy_from_slice(&1u16.to_be_bytes());
         assert_eq!(
             HelloAck::decode(&bad),
-            Err(HelloError::BadLength { expected: ack_frame_len(1), got: bad.len() })
+            Err(HelloError::BadLength {
+                expected: ack_frame_len(1),
+                got: bad.len()
+            })
         );
         // Truncated is only valid for a table at capacity.
         let mut bad = frame.clone();
         bad[LEN_PREFIX + 7] = HELLO_FLAG_TOPICS_TRUNCATED;
-        assert_eq!(HelloAck::decode(&bad), Err(HelloError::BadFlags(HELLO_FLAG_TOPICS_TRUNCATED)));
+        assert_eq!(
+            HelloAck::decode(&bad),
+            Err(HelloError::BadFlags(HELLO_FLAG_TOPICS_TRUNCATED))
+        );
         // An empty topic name in the table is refused.
         let mut bad = frame.clone();
         let last_entry = bad.len() - HELLO_TOPIC_LEN;
@@ -634,14 +736,27 @@ mod tests {
         assert_eq!(HelloAck::decode(&bad), Err(HelloError::Empty("topic")));
         assert_eq!(
             HelloAck::decode(&frame[..LEN_PREFIX]),
-            Err(HelloError::BadLength { expected: ack_frame_len(2), got: LEN_PREFIX })
+            Err(HelloError::BadLength {
+                expected: ack_frame_len(2),
+                got: LEN_PREFIX
+            })
         );
-        assert_eq!(HelloAck::decode(&[]), Err(HelloError::BadLength { expected: HELLO_ACK_FRAME_MIN_LEN, got: 0 }));
+        assert_eq!(
+            HelloAck::decode(&[]),
+            Err(HelloError::BadLength {
+                expected: HELLO_ACK_FRAME_MIN_LEN,
+                got: 0
+            })
+        );
     }
 
     #[test]
     fn ack_roundtrip_without_topics_for_every_failure() {
-        for result in [HelloResult::BadVersion, HelloResult::StoreError, HelloResult::Rejected] {
+        for result in [
+            HelloResult::BadVersion,
+            HelloResult::StoreError,
+            HelloResult::Rejected,
+        ] {
             let ack = HelloAck::new(result);
             let mut frame = Vec::new();
             ack.encode(&mut frame);
@@ -651,7 +766,10 @@ mod tests {
 
     #[test]
     fn ack_ok_requires_a_name() {
-        assert_eq!(HelloAck::ok(1, "", "127.0.0.1:2001"), Err(HelloError::Empty("name")));
+        assert_eq!(
+            HelloAck::ok(1, "", "127.0.0.1:2001"),
+            Err(HelloError::Empty("name"))
+        );
         let mut frame = Vec::new();
         HelloAck::new(HelloResult::Ok).encode(&mut frame);
         assert_eq!(HelloAck::decode(&frame), Err(HelloError::Empty("name")));
@@ -660,7 +778,9 @@ mod tests {
     #[test]
     fn ack_decode_rejects_foreign_frames() {
         let mut frame = Vec::new();
-        HelloAck::ok(1, "listener_b", "").unwrap().encode(&mut frame);
+        HelloAck::ok(1, "listener_b", "")
+            .unwrap()
+            .encode(&mut frame);
 
         let mut bad = frame.clone();
         bad[LEN_PREFIX..LEN_PREFIX + 4].copy_from_slice(&MAGIC_HELLO.to_be_bytes());
@@ -668,7 +788,10 @@ mod tests {
 
         let mut bad = frame.clone();
         bad[LEN_PREFIX + 4..LEN_PREFIX + 6].copy_from_slice(&0u16.to_be_bytes());
-        assert_eq!(HelloAck::decode(&bad), Err(HelloError::UnsupportedVersion(0)));
+        assert_eq!(
+            HelloAck::decode(&bad),
+            Err(HelloError::UnsupportedVersion(0))
+        );
 
         let mut bad = frame.clone();
         bad[LEN_PREFIX + 6] = 9;
@@ -680,14 +803,28 @@ mod tests {
 
         assert_eq!(
             HelloAck::decode(&frame[..16]),
-            Err(HelloError::BadLength { expected: HELLO_ACK_FRAME_MIN_LEN, got: 16 })
+            Err(HelloError::BadLength {
+                expected: HELLO_ACK_FRAME_MIN_LEN,
+                got: 16
+            })
         );
     }
 
     #[test]
     fn error_messages_name_the_field() {
-        assert_eq!(HelloError::TooLong { field: "topic", len: 129, max: 128 }.to_string(), "hello: topic is 129 bytes, max 128");
-        assert_eq!(HelloError::Empty("name").to_string(), "hello: name is empty");
+        assert_eq!(
+            HelloError::TooLong {
+                field: "topic",
+                len: 129,
+                max: 128
+            }
+            .to_string(),
+            "hello: topic is 129 bytes, max 128"
+        );
+        assert_eq!(
+            HelloError::Empty("name").to_string(),
+            "hello: name is empty"
+        );
         assert_eq!(HelloError::BadMagic.to_string(), "hello: bad magic");
     }
 }

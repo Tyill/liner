@@ -19,8 +19,8 @@ int main(int argc, char* argv[])
     clock_t send_begin = clock();
     clock_t send_end = clock();
 
-    client1.run([](const std::string& to, const std::string& from, const std::string& data){});
-    client2.run([&receive_count, &send_end](const std::string& to, const std::string& from, const std::string& data){
+    client1.run([](std::string_view to, std::string_view from, std::string_view data){});
+    client2.run([&receive_count, &send_end](std::string_view to, std::string_view from, std::string_view data){
         receive_count += 1;
         if (receive_count == MESS_SEND_COUNT){
             receive_count = 0;

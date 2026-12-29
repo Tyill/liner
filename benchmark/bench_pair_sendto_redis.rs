@@ -7,8 +7,18 @@ use std::{thread, time};
 use liner_broker::Liner;
 
 fn main() {
-    let mut client1 = Liner::new("client1", "topic_client1", "localhost:2255", "redis://localhost/");
-    let mut client2 = Liner::new("client2", "topic_client2", "localhost:2256", "redis://localhost/");
+    let mut client1 = Liner::new(
+        "client1",
+        "topic_client1",
+        "localhost:2255",
+        "redis://localhost/",
+    );
+    let mut client2 = Liner::new(
+        "client2",
+        "topic_client2",
+        "localhost:2256",
+        "redis://localhost/",
+    );
 
     client1.clear_stored_messages();
     client2.clear_stored_messages();
@@ -31,7 +41,10 @@ fn main() {
         receive_count += 1;
         if receive_count == MESS_SEND_COUNT as i32 {
             receive_count = 0;
-            println!("receive_from {} ms", current_time_ms() - *_send_end.lock().unwrap());
+            println!(
+                "receive_from {} ms",
+                current_time_ms() - *_send_end.lock().unwrap()
+            );
         }
     }));
 

@@ -29,7 +29,7 @@ This document is for **people debugging production**: what gets written to **Red
    The sender persists **`save_listener_for_sender(addr, listener_topic)`** so that after restart it can **`get_listeners_of_sender`** and reconnect to the same peers.
 
 4. **Stale address cache**  
-   The client caches addresses per topic in memory. While peers are running, the **internal channel** (`__#internal_channel`) refreshes the cache on connect/disconnect/subscribe/unsubscribe. Call **`refresh_address_topic`** to force a reload from the store when needed (port change, races, subscribe-before-`run`) — see [using-the-api.md](using-the-api.md).
+   The client caches addresses per topic in memory. While peers are running, the **internal channel** (`__#internal_channel`) refreshes the cache on connect/disconnect/subscribe/unsubscribe. Call **`refresh_address_topic`** to force a reload from the store when needed (port change, races, subscribe-before-`run`) — see [using-the-api.md](using-the-api.md). After a listener restarts on the same address, delivery of a live message can pause for up to ~20 s (on a failed connect, `drain_failed_addrs()` drains `failed_addrs`: if that was the topic's only address, the topic is dropped from `address_topic` and re-read from the store on the next `send_to`; if the topic has multiple addresses, the failed address moves to `lost_routes` and stays excluded from `route.addrs` until `refresh_address_topic` or a reconnect event).
 
 5. **SQLite ordering**  
    Addresses for a topic are read **`ORDER BY addr ASC`**, which affects round-robin order. Redis uses **`HGETALL`** order (do not rely on a specific order for operations).

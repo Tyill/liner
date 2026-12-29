@@ -1,22 +1,34 @@
 use crate::hello;
-use crate::{print_error, settings};
 use crate::mempool::Mempool;
+use crate::message::{FrameHeader, FRAME_PREFIX_LEN};
+#[cfg(test)]
+use crate::print_error;
+use crate::settings;
 
+#[cfg(test)]
 use std::io::{Read, Write};
-use std::time::{Duration, Instant};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+#[cfg(test)]
 use std::thread;
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
+#[cfg(test)]
 fn would_block_timeout() -> Duration {
     Duration::from_millis(settings::BYTESTREAM_WOULD_BLOCK_TIMEOUT_MS)
 }
 
-/// Incremental framed-message reader: 4-byte BE length, then payload into mempool.
-/// `msize == 0` means the length header is still incomplete.
+/// Incremental framed-message reader: 4-byte BE length, then 21-byte prefix validated before
+/// allocating in mempool, then full body (`prefix + payload`) into mempool.
+/// `msize == 0` means the length header is still incomplete; `header.is_some()` means
+/// `mempool` holds an in-progress allocation for the current frame.
 pub struct FrameReadState {
     msize: usize,
     hdr: [u8; 4],
     hdr_got: u8,
+    prefix: [u8; FRAME_PREFIX_LEN],
+    prefix_got: u8,
+    header: Option<FrameHeader>,
     mem_pos: usize,
     mem_fill: usize,
     /// When a wire frame length exceeds `max_message_size`, we drain its entire body
@@ -35,14 +47,65 @@ pub struct FrameReadState {
 #[derive(Debug, PartialEq, Eq)]
 pub enum FeedOutcome {
     NeedMore,
-    Frame { mem_pos: usize, mem_len: usize },
+    /// A frame is complete in `mempool`, its header read with its last bytes.
+    Frame {
+        mem_pos: usize,
+        mem_len: usize,
+        header: crate::message::FrameHeader,
+    },
     /// A ping frame ([`hello::PING_FRAME`]) was consumed. Nothing was allocated in `mempool`.
     Ping,
     /// Wire frame length exceeded `max_message_size`; its body was drained without
     /// allocation and `number_mess` was read from the start of the body so the listener
     /// can drop/advance cursor and report via `status_cb` without closing the stream.
-    TooLarge { number_mess: u64 },
+    TooLarge {
+        number_mess: u64,
+    },
     Shutdown,
+}
+
+/// Bytes that are not a frame, as [`FrameReadState::feed_locked`] hands them back: the caller
+/// logs them once it holds no pool lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FeedRefused {
+    /// Wire frame length `0`, past `max_message_size`, or below the least a message has.
+    Length(usize),
+    /// A frame of the ping length whose body is not a ping.
+    NotAPing,
+    /// A frame whose payload length does not fit the frame: the frame freed by the header read.
+    PayloadOverrunsAlloc { need: usize, have: usize },
+}
+
+impl FeedRefused {
+    /// The log line of the refusal.
+    pub(crate) fn log_line(&self) -> String {
+        match self {
+            Self::Length(len) if *len > settings::max_message_size() => format!(
+                "invalid bytestream length: {} (max {})",
+                len,
+                settings::max_message_size()
+            ),
+            Self::Length(0) => format!(
+                "invalid bytestream length: 0 (max {})",
+                settings::max_message_size()
+            ),
+            Self::Length(len) => format!(
+                "invalid bytestream length: {} (min {})",
+                len, FRAME_PREFIX_LEN
+            ),
+            Self::PayloadOverrunsAlloc { need, have } => {
+                format!(
+                    "message payload overruns alloc: need {}, have {}",
+                    need, have
+                )
+            }
+            Self::NotAPing => format!(
+                "message too short: {} (min {})",
+                hello::PING_BODY_LEN,
+                FRAME_PREFIX_LEN
+            ),
+        }
+    }
 }
 
 impl Default for FrameReadState {
@@ -57,6 +120,9 @@ impl FrameReadState {
             msize: 0,
             hdr: [0; 4],
             hdr_got: 0,
+            prefix: [0; FRAME_PREFIX_LEN],
+            prefix_got: 0,
+            header: None,
             mem_pos: 0,
             mem_fill: 0,
             skip_remaining: 0,
@@ -71,11 +137,11 @@ impl FrameReadState {
     /// Incomplete payload alloc still held in `mempool`.
     #[cfg(test)]
     pub fn has_in_progress_alloc(&self) -> bool {
-        self.msize > 0
+        self.header.is_some()
     }
 
-    pub fn abort(&mut self, mempool: &Arc<Mutex<Mempool>>) {
-        if self.msize > 0 {
+    pub fn abort(&mut self, mempool: &Mutex<Mempool>) {
+        if self.header.is_some() {
             let len = self.msize;
             if let Ok(mut mp) = mempool.lock() {
                 mp.free(self.mem_pos, len);
@@ -109,47 +175,71 @@ impl FrameReadState {
     }
 
     /// Body of a frame of the ping length. By its magic it is a ping, or no message at all: a
-    /// data frame is never that short, so the other body goes out as a frame and the reader
-    /// closes the connection when it cannot decode it, as it did before the ping existed.
-    fn feed_ping(&mut self, data: &[u8], mempool: &Arc<Mutex<Mempool>>) -> (usize, FeedOutcome) {
+    /// data frame is never that short. The reader closes the connection on the latter, as it
+    /// did before the ping existed.
+    fn feed_ping(&mut self, data: &[u8]) -> (usize, FeedOutcome, Option<FeedRefused>) {
         if data.is_empty() {
-            return (0, FeedOutcome::NeedMore);
+            return (0, FeedOutcome::NeedMore, None);
         }
         let take = (hello::PING_BODY_LEN - self.ping_got as usize).min(data.len());
         let start = self.ping_got as usize;
         self.ping_buf[start..start + take].copy_from_slice(&data[..take]);
         self.ping_got += take as u8;
         if (self.ping_got as usize) < hello::PING_BODY_LEN {
-            return (take, FeedOutcome::NeedMore);
+            return (take, FeedOutcome::NeedMore, None);
         }
         let body = self.ping_buf;
         *self = Self::new();
         if hello::is_ping_body(&body) {
-            return (take, FeedOutcome::Ping);
+            return (take, FeedOutcome::Ping, None);
         }
-        let Ok(mut mp) = mempool.lock() else {
-            print_error!("FrameReadState: mempool lock poisoned");
-            return (take, FeedOutcome::Shutdown);
-        };
-        let (mem_pos, mem_len) = mp.alloc(hello::PING_BODY_LEN);
-        mp.write_data(mem_pos, &body);
-        (take, FeedOutcome::Frame { mem_pos, mem_len })
+        // Reported by the caller, outside the pool it holds.
+        (take, FeedOutcome::Shutdown, Some(FeedRefused::NotAPing))
     }
 
     /// Consume a prefix of `data`. Returns bytes used and whether a frame finished,
     /// more input is needed, or the stream should be closed.
-    pub fn feed(&mut self, data: &[u8], mempool: &Arc<Mutex<Mempool>>) -> (usize, FeedOutcome) {
+    #[cfg(test)]
+    pub fn feed(&mut self, data: &[u8], mempool: &Mutex<Mempool>) -> (usize, FeedOutcome) {
         if data.is_empty() {
             return (0, FeedOutcome::NeedMore);
+        }
+        let Ok(mut mp) = mempool.lock() else {
+            print_error!("FrameReadState: mempool lock poisoned");
+            *self = Self::new();
+            return (0, FeedOutcome::Shutdown);
+        };
+        let (consumed, outcome, refused) = self.feed_locked(data, &mut mp);
+        drop(mp);
+        if let Some(refused) = refused {
+            print_error!(&refused.log_line());
+        }
+        (consumed, outcome)
+    }
+
+    /// [`Self::feed`] under a pool the caller has taken and keeps, as a reader does across a
+    /// whole read: the frame is allocated and written under it and nothing else is, so the
+    /// reader lets go of it around its own logging, replies and hand-overs and takes it again.
+    /// Bytes that are not a frame come back in the third element: the caller logs them once
+    /// the pool is let go, the log callback does not run under the pool's lock. The outcome is
+    /// the same as `feed` would give, in the same call.
+    pub(crate) fn feed_locked(
+        &mut self,
+        data: &[u8],
+        mp: &mut Mempool,
+    ) -> (usize, FeedOutcome, Option<FeedRefused>) {
+        if data.is_empty() {
+            return (0, FeedOutcome::NeedMore, None);
         }
         let mut consumed = 0usize;
 
         if self.skip_remaining > 0 {
-            return self.feed_skip(data);
+            let (used, outcome) = self.feed_skip(data);
+            return (used, outcome, None);
         }
 
         if self.in_ping {
-            return self.feed_ping(data, mempool);
+            return self.feed_ping(data);
         }
 
         if self.msize == 0 {
@@ -160,24 +250,12 @@ impl FrameReadState {
             self.hdr_got += take as u8;
             consumed += take;
             if self.hdr_got < 4 {
-                return (consumed, FeedOutcome::NeedMore);
+                return (consumed, FeedOutcome::NeedMore, None);
             }
             let msg_len = u32::from_be_bytes(self.hdr) as usize;
-            if msg_len == 0 {
-                print_error!(&format!(
-                    "invalid bytestream length: {} (max {})",
-                    msg_len,
-                    settings::max_message_size()
-                ));
-                *self = Self::new();
-                return (consumed, FeedOutcome::Shutdown);
-            }
+            // The log line goes back with the outcome, not out from under the pool: the same
+            // three refusals as before, and an oversized frame still drained for its number.
             if msg_len > settings::max_message_size() {
-                print_error!(&format!(
-                    "invalid bytestream length: {} (max {})",
-                    msg_len,
-                    settings::max_message_size()
-                ));
                 // If the frame is large enough to contain a u64 message number, drain
                 // its body without allocating so the listener can advance the cursor,
                 // report the drop, and keep reading subsequent frames on the same TCP.
@@ -185,63 +263,167 @@ impl FrameReadState {
                     self.skip_remaining = msg_len;
                     self.skip_num_got = 0;
                     let (used, outcome) = self.feed_skip(&data[consumed..]);
-                    return (consumed + used, outcome);
+                    return (consumed + used, outcome, Some(FeedRefused::Length(msg_len)));
                 }
                 *self = Self::new();
-                return (consumed, FeedOutcome::Shutdown);
+                return (
+                    consumed,
+                    FeedOutcome::Shutdown,
+                    Some(FeedRefused::Length(msg_len)),
+                );
             }
             if msg_len == hello::PING_BODY_LEN {
                 self.in_ping = true;
                 self.ping_got = 0;
-                let (used, outcome) = self.feed_ping(&data[consumed..], mempool);
-                return (consumed + used, outcome);
+                let (used, outcome, refused) = self.feed_ping(&data[consumed..]);
+                return (consumed + used, outcome, refused);
             }
-            let Ok(mut mp) = mempool.lock() else {
-                print_error!("FrameReadState: mempool lock poisoned");
+            if msg_len == 0 || msg_len < FRAME_PREFIX_LEN {
                 *self = Self::new();
-                return (consumed, FeedOutcome::Shutdown);
-            };
-            let (mem_pos, mem_alloc_length) = mp.alloc(msg_len);
-            assert_eq!(msg_len, mem_alloc_length);
-            drop(mp);
+                return (
+                    consumed,
+                    FeedOutcome::Shutdown,
+                    Some(FeedRefused::Length(msg_len)),
+                );
+            }
             self.msize = msg_len;
+            debug_assert_eq!(self.prefix_got, 0);
+            debug_assert!(self.header.is_none());
+        }
+
+        if self.header.is_none() {
+            let rest = &data[consumed..];
+            if self.prefix_got == 0 && rest.len() >= FRAME_PREFIX_LEN {
+                // Fast path: full 21-byte prefix arrived in `data`, validate before allocating.
+                let prefix: &[u8; FRAME_PREFIX_LEN] = rest[..FRAME_PREFIX_LEN].try_into().unwrap();
+                let header = match FrameHeader::from_prefix_bytes(prefix, self.msize) {
+                    Ok(header) => header,
+                    Err(refused) => {
+                        *self = Self::new();
+                        return (
+                            consumed + FRAME_PREFIX_LEN,
+                            FeedOutcome::Shutdown,
+                            Some(refused),
+                        );
+                    }
+                };
+                let mem_len = self.msize;
+                let (mem_pos, mem_alloc_length) = mp.alloc(mem_len);
+                assert_eq!(mem_len, mem_alloc_length);
+                if rest.len() >= mem_len {
+                    // Single-shot frame: avoid touching `self.mem_pos`/`self.mem_fill`/`self.header`.
+                    mp.write_data(mem_pos, &rest[..mem_len]);
+                    self.msize = 0;
+                    self.hdr_got = 0;
+                    return (
+                        consumed + mem_len,
+                        FeedOutcome::Frame {
+                            mem_pos,
+                            mem_len,
+                            header,
+                        },
+                        None,
+                    );
+                }
+                mp.write_data(mem_pos, rest);
+                self.mem_pos = mem_pos;
+                self.header = Some(header);
+                self.mem_fill = rest.len();
+                return (consumed + rest.len(), FeedOutcome::NeedMore, None);
+            }
+            // Fragmented prefix: accumulate on stack until complete, then validate before alloc.
+            let need = FRAME_PREFIX_LEN - self.prefix_got as usize;
+            let take = need.min(rest.len());
+            let start = self.prefix_got as usize;
+            if take > 0 {
+                self.prefix[start..start + take].copy_from_slice(&rest[..take]);
+                self.prefix_got += take as u8;
+                consumed += take;
+            }
+            if (self.prefix_got as usize) < FRAME_PREFIX_LEN {
+                return (consumed, FeedOutcome::NeedMore, None);
+            }
+            let mem_len = self.msize;
+            let header = match FrameHeader::from_prefix_bytes(&self.prefix, mem_len) {
+                Ok(header) => header,
+                Err(refused) => {
+                    *self = Self::new();
+                    return (consumed, FeedOutcome::Shutdown, Some(refused));
+                }
+            };
+            let (mem_pos, mem_alloc_length) = mp.alloc(mem_len);
+            assert_eq!(mem_len, mem_alloc_length);
+            mp.write_data(mem_pos, &self.prefix);
+            let body_rest = &data[consumed..];
+            let body_remain = mem_len - FRAME_PREFIX_LEN;
+            let body_take = body_remain.min(body_rest.len());
+            if body_take > 0 {
+                mp.write_data(mem_pos + FRAME_PREFIX_LEN, &body_rest[..body_take]);
+                consumed += body_take;
+            }
+            let filled = FRAME_PREFIX_LEN + body_take;
+            if filled == mem_len {
+                self.msize = 0;
+                self.hdr_got = 0;
+                self.prefix_got = 0;
+                return (
+                    consumed,
+                    FeedOutcome::Frame {
+                        mem_pos,
+                        mem_len,
+                        header,
+                    },
+                    None,
+                );
+            }
             self.mem_pos = mem_pos;
-            self.mem_fill = 0;
+            self.header = Some(header);
+            self.mem_fill = filled;
+            return (consumed, FeedOutcome::NeedMore, None);
         }
 
         let rest = &data[consumed..];
         let remain = self.msize - self.mem_fill;
         let take = remain.min(rest.len());
         if take > 0 {
-            let Ok(mut mp) = mempool.lock() else {
-                print_error!("FrameReadState: mempool lock poisoned");
-                self.abort(mempool);
-                return (consumed, FeedOutcome::Shutdown);
-            };
             mp.write_data(self.mem_pos + self.mem_fill, &rest[..take]);
-            drop(mp);
             self.mem_fill += take;
             consumed += take;
         }
         if self.mem_fill == self.msize {
+            // `header` was parsed from the prefix before allocating, so no `mempool` read here.
             let mem_pos = self.mem_pos;
             let mem_len = self.msize;
-            *self = Self::new();
-            return (consumed, FeedOutcome::Frame { mem_pos, mem_len });
+            let header = self.header.take().unwrap();
+            // skip_remaining == 0 and !in_ping are already guaranteed above;
+            // mem_pos/mem_fill are overwritten when the next header finishes,
+            // hdr is only read when hdr_got == 4, and prefix when prefix_got == FRAME_PREFIX_LEN.
+            self.msize = 0;
+            self.hdr_got = 0;
+            self.prefix_got = 0;
+            return (
+                consumed,
+                FeedOutcome::Frame {
+                    mem_pos,
+                    mem_len,
+                    header,
+                },
+                None,
+            );
         }
-        (consumed, FeedOutcome::NeedMore)
+        (consumed, FeedOutcome::NeedMore, None)
     }
 }
 
 // return: mem_pos, mem_alloc_length, is_shutdown
-pub fn read_stream<T>(stream: &mut T, mempool: &Arc<Mutex<Mempool>>) -> (usize, usize, bool)
+#[cfg(test)]
+pub fn read_stream<T>(stream: &mut T, mempool: &Mutex<Mempool>) -> (usize, usize, bool)
 where
     T: Read,
 {
     let mut buff = [0; settings::BYTESTREAM_READ_BUFFER_SIZE];
     let mut len_hdr = [0u8; 4];
     let mut hdr_offs: usize = 0;
-    let msg_len: usize;
     let mem_pos: usize;
     let mem_alloc_length: usize;
     let mut mem_fill_length: usize = 0;
@@ -281,7 +463,7 @@ where
         }
     }
 
-    msg_len = u32::from_be_bytes(len_hdr) as usize;
+    let msg_len = u32::from_be_bytes(len_hdr) as usize;
     if msg_len == 0 || msg_len > settings::max_message_size() {
         print_error!(&format!(
             "invalid bytestream length: {} (max {})",
@@ -305,11 +487,17 @@ where
         match stream.read(&mut buff[..want]) {
             Ok(0) => {
                 // Stream closed mid-message: free and signal shutdown.
-                mempool.lock().unwrap_or_else(|e| e.into_inner()).free(mem_pos, mem_alloc_length);
+                mempool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .free(mem_pos, mem_alloc_length);
                 return (0, 0, true);
             }
             Ok(n) => {
-                mempool.lock().unwrap_or_else(|e| e.into_inner()).write_data(mem_pos + mem_fill_length, &buff[..n]);
+                mempool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write_data(mem_pos + mem_fill_length, &buff[..n]);
                 mem_fill_length += n;
                 payload_wait_start = None;
             }
@@ -322,14 +510,20 @@ where
                     let started = payload_wait_start.get_or_insert_with(Instant::now);
                     if started.elapsed() > would_block_timeout() {
                         print_error!("bytestream payload WouldBlock timeout");
-                        mempool.lock().unwrap_or_else(|e| e.into_inner()).free(mem_pos, mem_alloc_length);
+                        mempool
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .free(mem_pos, mem_alloc_length);
                         return (0, 0, true);
                     }
                     thread::yield_now();
                     continue;
                 }
                 print_error!(&format!("{}", k));
-                mempool.lock().unwrap_or_else(|e| e.into_inner()).free(mem_pos, mem_alloc_length);
+                mempool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .free(mem_pos, mem_alloc_length);
                 return (0, 0, true);
             }
         }
@@ -338,42 +532,49 @@ where
     (mem_pos, mem_alloc_length, false)
 }
 
-pub fn write_stream<T>(stream: &mut T, mem_alloc_pos: usize, mem_alloc_length: usize, mempool: &Arc<Mutex<Mempool>>)->bool
+#[cfg(test)]
+pub fn write_stream<T>(
+    stream: &mut T,
+    mem_alloc_pos: usize,
+    mem_alloc_length: usize,
+    mempool: &Mutex<Mempool>,
+) -> bool
 where
     T: Write,
-{    
+{
     const BUFF_LEN: usize = settings::BYTESTREAM_WRITE_BUFFER_SIZE;
     let mut buff = [0; BUFF_LEN];
-    buff[..std::mem::size_of::<u32>()].copy_from_slice((mem_alloc_length as u32).to_be_bytes().as_ref());
+    buff[..std::mem::size_of::<u32>()]
+        .copy_from_slice((mem_alloc_length as u32).to_be_bytes().as_ref());
     let mut wsz: usize = 0;
     let mut offs: usize = std::mem::size_of::<u32>();
     let mut is_continue = false;
     let mess_size = mem_alloc_length;
-    while wsz < mess_size{
+    while wsz < mess_size {
         let endlen = std::cmp::min(mess_size - wsz + offs, BUFF_LEN);
-        if !is_continue{
+        if !is_continue {
             let Ok(mp) = mempool.lock() else {
                 print_error!("write_stream: mempool lock poisoned");
                 return false;
             };
             mp.read_data(mem_alloc_pos + wsz, &mut buff[offs..endlen]);
         }
-        match stream.write_all(&buff[..endlen]){
+        match stream.write_all(&buff[..endlen]) {
             Ok(_) => {
                 wsz += endlen - offs;
                 offs = 0;
                 is_continue = false;
-            },
+            }
             Err(err) => {
                 let e = err.kind();
-                if e == std::io::ErrorKind::WouldBlock || e == std::io::ErrorKind::Interrupted{
+                if e == std::io::ErrorKind::WouldBlock || e == std::io::ErrorKind::Interrupted {
                     is_continue = true;
                     continue;
-                }else{
+                } else {
                     print_error!(&format!("{}", e));
-                    break;                  
+                    break;
                 }
-            },            
+            }
         }
     }
     wsz == mess_size
@@ -382,7 +583,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::HEADER_LEN;
     use std::io::{Cursor, Error, ErrorKind};
+    use std::sync::Arc;
 
     fn mp() -> Arc<Mutex<Mempool>> {
         Arc::new(Mutex::new(Mempool::new()))
@@ -410,20 +613,27 @@ mod tests {
 
     impl WouldBlockReader {
         fn new(data: Vec<u8>, plan: Vec<Result<usize, ErrorKind>>) -> Self {
-            Self { data, pos: 0, plan, step: 0 }
+            Self {
+                data,
+                pos: 0,
+                plan,
+                step: 0,
+            }
         }
     }
 
     impl Read for WouldBlockReader {
         fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
             if self.step < self.plan.len() {
-                let a = self.plan[self.step].clone();
+                let a = self.plan[self.step];
                 self.step += 1;
                 match a {
                     Err(k) => return Err(Error::from(k)),
                     Ok(0) => return Ok(0),
                     Ok(max_n) => {
-                        let n = max_n.min(out.len()).min(self.data.len().saturating_sub(self.pos));
+                        let n = max_n
+                            .min(out.len())
+                            .min(self.data.len().saturating_sub(self.pos));
                         if n == 0 {
                             return Ok(0);
                         }
@@ -452,7 +662,11 @@ mod tests {
 
     impl WouldBlockWriter {
         fn new(plan: Vec<Result<(), ErrorKind>>) -> Self {
-            Self { sink: Vec::new(), plan, step: 0 }
+            Self {
+                sink: Vec::new(),
+                plan,
+                step: 0,
+            }
         }
         fn into_inner(self) -> Vec<u8> {
             self.sink
@@ -462,7 +676,7 @@ mod tests {
     impl Write for WouldBlockWriter {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
             if self.step < self.plan.len() {
-                let a = self.plan[self.step].clone();
+                let a = self.plan[self.step];
                 self.step += 1;
                 match a {
                     Err(k) => return Err(Error::from(k)),
@@ -555,10 +769,7 @@ mod tests {
         msg.extend_from_slice(&payload);
 
         // WouldBlock before any bytes are available: should be retryable with no allocation.
-        let mut r = WouldBlockReader::new(
-            msg.clone(),
-            vec![Err(ErrorKind::WouldBlock)],
-        );
+        let mut r = WouldBlockReader::new(msg.clone(), vec![Err(ErrorKind::WouldBlock)]);
         let (p1, l1, s1) = read_stream(&mut r, &mp);
         assert_eq!((p1, l1, s1), (0, 0, false));
 
@@ -618,7 +829,7 @@ mod tests {
     #[test]
     fn read_eof_mid_payload_shutdown_and_frees() {
         let mp = mp();
-        let payload = vec![1u8; 32];
+        let payload = [1u8; 32];
         let mut msg = Vec::new();
         msg.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         msg.extend_from_slice(&payload[..10]); // truncated payload => EOF mid-message
@@ -658,10 +869,7 @@ mod tests {
         let data: Vec<u8> = (0..5000).map(|i| (i % 251) as u8).collect();
         let (pos, len) = alloc_and_write(&mp, &data);
 
-        let mut w = WouldBlockWriter::new(vec![
-            Err(ErrorKind::Interrupted),
-            Ok(()),
-        ]);
+        let mut w = WouldBlockWriter::new(vec![Err(ErrorKind::Interrupted), Ok(())]);
         assert!(write_stream(&mut w, pos, len, &mp));
 
         let out = w.into_inner();
@@ -696,11 +904,23 @@ mod tests {
         msg
     }
 
+    /// A wire frame of a well-formed message: header, length of the data, the data.
+    fn message_frame(payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u64.to_be_bytes());
+        body.extend_from_slice(&0i32.to_be_bytes());
+        body.extend_from_slice(&0i32.to_be_bytes());
+        body.push(0);
+        body.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        body.extend_from_slice(payload);
+        wire_frame(&body)
+    }
+
     #[test]
     fn feed_split_header_then_payload() {
         let mp = mp();
         let payload = b"hello-feed";
-        let msg = wire_frame(payload);
+        let msg = message_frame(payload);
         let mut st = FrameReadState::new();
 
         let (n, o) = st.feed(&msg[..2], &mp);
@@ -711,18 +931,21 @@ mod tests {
         let (n, o) = st.feed(&msg[2..4], &mp);
         assert_eq!(n, 2);
         assert_eq!(o, FeedOutcome::NeedMore);
-        assert!(st.has_in_progress_alloc());
+        // No allocation until the 21-byte prefix has arrived and validated.
+        assert!(!st.has_in_progress_alloc());
 
         let (n, o) = st.feed(&msg[4..8], &mp);
         assert_eq!(n, 4);
         assert_eq!(o, FeedOutcome::NeedMore);
 
         let (n, o) = st.feed(&msg[8..], &mp);
-        assert_eq!(n, payload.len() - 4);
+        assert_eq!(n, msg.len() - 8);
         match o {
-            FeedOutcome::Frame { mem_pos, mem_len } => {
-                assert_eq!(mem_len, payload.len());
-                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), payload);
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
+                assert_eq!(mem_len, msg.len() - 4);
+                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), msg[4..]);
             }
             other => panic!("{:?}", other),
         }
@@ -734,23 +957,30 @@ mod tests {
         let mp = mp();
         let a = b"aa";
         let b = b"bbb";
-        let mut msg = wire_frame(a);
-        msg.extend_from_slice(&wire_frame(b));
+        let mut msg = message_frame(a);
+        msg.extend_from_slice(&message_frame(b));
         let mut st = FrameReadState::new();
 
         let (n1, o1) = st.feed(&msg, &mp);
         match o1 {
-            FeedOutcome::Frame { mem_pos, mem_len } => {
-                assert_eq!(mem_len, a.len());
-                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), a);
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
+                assert_eq!(mem_len, HEADER_LEN + 4 + a.len());
+                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), msg[4..4 + mem_len]);
             }
             other => panic!("{:?}", other),
         }
         let (n2, o2) = st.feed(&msg[n1..], &mp);
         match o2 {
-            FeedOutcome::Frame { mem_pos, mem_len } => {
-                assert_eq!(mem_len, b.len());
-                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), b);
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
+                assert_eq!(mem_len, HEADER_LEN + 4 + b.len());
+                assert_eq!(
+                    read_from_mp(&mp, mem_pos, mem_len),
+                    msg[msg.len() - mem_len..]
+                );
             }
             other => panic!("{:?}", other),
         }
@@ -762,9 +992,9 @@ mod tests {
         let mp = mp();
         let ping = crate::hello::PING_FRAME;
         assert_eq!(crate::hello::PING_BODY_LEN, 4);
-        let mut wire = wire_frame(b"before");
+        let mut wire = message_frame(b"before");
         wire.extend_from_slice(&ping);
-        wire.extend_from_slice(&wire_frame(b"after"));
+        wire.extend_from_slice(&message_frame(b"after"));
         let mut st = FrameReadState::new();
         let mut frames = 0;
         let mut pings = 0;
@@ -793,14 +1023,92 @@ mod tests {
         let mut st = FrameReadState::new();
         let (n, outcome) = st.feed(&wire, &mp);
         assert_eq!(n, wire.len());
-        let FeedOutcome::Frame { mem_pos, mem_len } = outcome else {
-            panic!("{:?}", outcome);
-        };
-        assert_eq!(mem_len, 4);
-        assert_eq!(read_from_mp(&mp, mem_pos, mem_len), b"XXXX".to_vec());
-        // Not a message either: the reader closes the connection, as before the ping existed.
-        assert!(crate::message::Message::from_alloc(&mp, mem_pos, mem_len).is_none());
+        // Not a message either: too short for a header. The reader closes the connection, as
+        // before the ping existed, and nothing is left allocated.
+        assert_eq!(outcome, FeedOutcome::Shutdown);
         assert!(!st.has_in_progress_alloc());
+        // The next frame on the pool is allocated where the refused one would be.
+        let (mem_pos, _) = mp.lock().unwrap().alloc(4);
+        assert_eq!(mem_pos, 0);
+    }
+
+    #[test]
+    fn feed_refuses_a_frame_without_room_for_a_header_before_allocating() {
+        let mp = mp();
+        let mut st = FrameReadState::new();
+        for body_len in [crate::hello::PING_BODY_LEN + 1, HEADER_LEN + 3] {
+            let mut wire = (body_len as u32).to_be_bytes().to_vec();
+            wire.resize(4 + body_len, 0x11);
+            let (n, outcome) = st.feed(&wire, &mp);
+            // Only the length is taken: there is nothing behind it to read.
+            assert_eq!((n, outcome), (4, FeedOutcome::Shutdown));
+            assert!(!st.has_in_progress_alloc());
+        }
+        let (mem_pos, _) = mp.lock().unwrap().alloc(4);
+        assert_eq!(mem_pos, 0);
+    }
+
+    #[test]
+    fn feed_reads_the_header_with_the_frame_and_frees_one_that_overruns() {
+        let mp = mp();
+        let payload = b"hello-header";
+        let mut wire = message_frame(payload);
+        let number: [u8; 8] = 0x0102_0304_0506_0708u64.to_be_bytes();
+        let mut connection_key = 5i32.to_be_bytes();
+        connection_key[0] = 0xFF;
+        wire[4..12].copy_from_slice(&number);
+        wire[12..16].copy_from_slice(&connection_key);
+        wire[16..20].copy_from_slice(&7i32.to_be_bytes());
+        // Uncompressed, at-least-once.
+        wire[20] = 0x02;
+        let mut st = FrameReadState::new();
+        // The frame in two parts: the header comes with the second, like the last bytes.
+        let (n, outcome) = st.feed(&wire[..5], &mp);
+        assert_eq!((n, outcome), (5, FeedOutcome::NeedMore));
+        let (
+            n,
+            FeedOutcome::Frame {
+                mem_pos,
+                mem_len,
+                header,
+            },
+        ) = st.feed(&wire[5..], &mp)
+        else {
+            panic!("expected a frame");
+        };
+        assert_eq!(n, wire.len() - 5);
+        assert_eq!(mem_len, wire.len() - 4);
+        assert_eq!(
+            header,
+            FrameHeader {
+                number_mess: 0x0102_0304_0506_0708,
+                connection_key: -16777211,
+                listener_topic_key: 7,
+                flags: 0x02,
+                payload_len: payload.len() as u32,
+            }
+        );
+        let mess = crate::message::Message::from_header(mem_pos, mem_len, header);
+        assert_eq!(mess.number_mess, 0x0102_0304_0506_0708);
+        assert_eq!(mess.connection_key(&mp), -16777211);
+        assert_eq!(mess.listener_topic_key, 7);
+        assert!(mess.at_least_once_delivery());
+
+        // The payload's own length field says more than the frame holds: rejected on the
+        // 21-byte prefix without allocating or writing in `mempool`.
+        let fresh_mp = Arc::new(Mutex::new(Mempool::new()));
+        let mut overruns = message_frame(payload);
+        overruns[21..25].copy_from_slice(&(payload.len() as u32 + 1).to_be_bytes());
+        let (n, outcome) = st.feed(&overruns, &fresh_mp);
+        assert_eq!((n, outcome), (4 + FRAME_PREFIX_LEN, FeedOutcome::Shutdown));
+        assert!(!st.has_in_progress_alloc());
+        assert_eq!(fresh_mp.lock().unwrap().debug_free_len(), 0);
+        assert_eq!(fresh_mp.lock().unwrap().debug_free_count(), 0);
+        assert_eq!(
+            mess.get_data(&mp, &mut Vec::new(), &mut Vec::new()),
+            Some(payload.len())
+        );
+        mess.free(&mp);
     }
 
     #[test]
@@ -830,7 +1138,7 @@ mod tests {
         oversized.resize(4 + body_len, 0xAB);
 
         let next_payload = b"next_ok";
-        let next_frame = wire_frame(next_payload);
+        let next_frame = message_frame(next_payload);
         let mut combined = oversized.clone();
         combined.extend_from_slice(&next_frame);
 
@@ -844,8 +1152,10 @@ mod tests {
         let (n_next, o_next) = st.feed(&combined[n..], &mp);
         assert_eq!(n_next, next_frame.len());
         match o_next {
-            FeedOutcome::Frame { mem_pos, mem_len } => {
-                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), next_payload);
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
+                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), next_frame[4..]);
             }
             other => panic!("expected next frame after skip, got {:?}", other),
         }
@@ -876,8 +1186,10 @@ mod tests {
         let (n6, o6) = st.feed(&combined[52 + n5..], &mp);
         assert_eq!(n6, next_frame.len());
         match o6 {
-            FeedOutcome::Frame { mem_pos, mem_len } => {
-                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), next_payload);
+            FeedOutcome::Frame {
+                mem_pos, mem_len, ..
+            } => {
+                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), next_frame[4..]);
             }
             other => panic!("expected next frame after split skip, got {:?}", other),
         }
@@ -887,9 +1199,14 @@ mod tests {
     fn feed_abort_frees_partial_payload() {
         let mp = mp();
         let payload = vec![7u8; 32];
-        let msg = wire_frame(&payload);
+        let msg = message_frame(&payload);
         let mut st = FrameReadState::new();
+        // Before the full 21-byte prefix arrives, nothing is allocated in mempool.
         let (_n, o) = st.feed(&msg[..10], &mp);
+        assert_eq!(o, FeedOutcome::NeedMore);
+        assert!(!st.has_in_progress_alloc());
+        // Once length + 21-byte prefix arrive, mempool holds an in-progress allocation.
+        let (_n, o) = st.feed(&msg[10..4 + FRAME_PREFIX_LEN], &mp);
         assert_eq!(o, FeedOutcome::NeedMore);
         assert!(st.has_in_progress_alloc());
         st.abort(&mp);
@@ -898,8 +1215,36 @@ mod tests {
         let (n, o) = st.feed(&msg, &mp);
         assert_eq!(n, msg.len());
         match o {
-            FeedOutcome::Frame { mem_len, .. } => assert_eq!(mem_len, payload.len()),
+            FeedOutcome::Frame { mem_len, .. } => assert_eq!(mem_len, msg.len() - 4),
             other => panic!("{:?}", other),
         }
+    }
+
+    #[test]
+    fn feed_fragmented_prefix_and_zero_payload() {
+        let mp = mp();
+        let msg = message_frame(&[]);
+        assert_eq!(msg.len(), 4 + FRAME_PREFIX_LEN);
+        let mut st = FrameReadState::new();
+        // Split length + prefix across 3 chunks: 4B, 10B, 11B.
+        assert_eq!(st.feed(&msg[..4], &mp), (4, FeedOutcome::NeedMore));
+        assert!(!st.has_in_progress_alloc());
+        assert_eq!(st.feed(&msg[4..14], &mp), (10, FeedOutcome::NeedMore));
+        assert!(!st.has_in_progress_alloc());
+        let (n, o) = st.feed(&msg[14..], &mp);
+        assert_eq!(n, FRAME_PREFIX_LEN - 10);
+        match o {
+            FeedOutcome::Frame {
+                mem_pos,
+                mem_len,
+                header,
+            } => {
+                assert_eq!(mem_len, FRAME_PREFIX_LEN);
+                assert_eq!(header.payload_len, 0);
+                assert_eq!(read_from_mp(&mp, mem_pos, mem_len), msg[4..]);
+            }
+            other => panic!("expected zero-payload frame, got {:?}", other),
+        }
+        assert!(!st.has_in_progress_alloc());
     }
 }

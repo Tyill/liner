@@ -18,8 +18,8 @@ use std::sync::{Mutex, OnceLock};
 
 pub(crate) use self::callbacks::UCbackIntern;
 use self::handles::*;
-pub use self::{callbacks::*, ffi::*};
 pub use self::liner::Liner;
+pub use self::{callbacks::*, ffi::*};
 
 #[cfg(test)]
 mod tests;

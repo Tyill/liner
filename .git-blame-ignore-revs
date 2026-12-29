@@ -1,0 +1,2 @@
+# style: format Rust sources with cargo fmt and check in CI
+85397b61575d76a6fd752ee1c2f0a60c9a5d6126

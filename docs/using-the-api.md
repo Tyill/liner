@@ -18,7 +18,7 @@ Use this sequence for a normal integration:
 1. **Create** a client with store parameters and local identity: `unique_name`, initial source `topic`, TCP **bind** string (`localhost`), and a Redis URL, SQLite path, or PostgreSQL URL (depending on backend).
 2. Optionally call **`set_advertise_addr`** / `lnr_set_advertise_addr` **before** `run` if peers should connect to a different address than the bind string (for example when you bind `0.0.0.0` or an ephemeral port but want to publish `127.0.0.1` or a public/VPN address).
 3. Optionally call **`subscribe` / `unsubscribe`** before `run`. Subscriptions are queued and applied when the listener starts.
-4. Optionally register a **status callback** (`lnr_set_status_cb` / `Client::set_status_cb` / Python `set_status_callback`) for peer events and background sender/listener errors. You may set or clear it before or after `run`.
+4. Optionally register a **status callback** (`lnr_set_status_cb` / `Client::set_status_cb` / Python `set_status_callback`) for peer events and background sender/listener errors. It is init-only: register it **once, before the first `run`**. It cannot be replaced, cleared, or set after the first `run` (even after `stop`).
 5. Optionally install a **process-global log hook** once (`lnr_set_log_cb` / Python `set_log_callback`) if you do not want `print_error!` lines on stderr.
 6. Optionally tune **runtime size limits** (`lnr_set_max_message_size`, `lnr_set_compress_threshold`) before `run`. Prefer setting them early so the first frames already use the intended caps.
 7. Call **`run`** (C: `lnr_run`) to bind TCP, register in the store catalog, and start the internal listener and sender loops.
@@ -42,7 +42,7 @@ Use this sequence for a normal integration:
   - **`last_error`** / **`last_error_message`** are tracked per calling thread in a thread-local map keyed by `client_id` without acquiring the client state mutex (when the per-thread map reaches 64 entries, stale entries for deleted clients are pruned via `LIVE_CLIENTS`). C string pointers returned by `lnr_last_error_message`, `lnr_advertise_addr`, `lnr_bound_listen_addr`, and `lnr_published_addr` are stored in independent thread-local buffers and remain valid until the next call to the **same** function on the **same** thread (not invalidated by other threads).
   - User **`receive_cb`** and **`status_cb`** callbacks are invoked **without** holding the client state mutex, so calling client getters or `send_to` directly from a callback does not deadlock. `stop` is not allowed there at all (next item). A helper thread does not make it allowed either: one started from a callback that calls `stop` and is joined inside the callback is not recognized as the stopping worker and will wait for an external `stop` to finish, causing a deadlock. A `status_cb` is never re-entered and never runs on two threads at once. A status raised inside the callback on the same thread (for example `LNR_SENDER_BUSY` from a `send_to` / `send_all` made inside the callback) goes to the error log instead of the callback. A status raised on another thread while the callback is running (for example `stream closed` from a worker thread) is queued and delivered by the thread that ran the callback as soon as it returns: nothing is lost and no thread waits.
   - Never call `lnr_stop`, `lnr_delete_client`, `lnr_set_status_cb` or `lnr_set_log_cb` from inside a user callback (`receive_cb`, `status_cb`, log callback, or the `lnr_list_addresses` / `lnr_pending_by_peer` / `lnr_list_peer_addrs` enumeration callbacks): the call returns `false` and changes nothing; for `lnr_stop`, `lnr_delete_client` and `lnr_set_status_cb` the handle's code is `LNR_ERR_INVALID_ARG`, the refusal of `lnr_set_log_cb` is told by the returned `false` and the line in the log. `lnr_stop` is not allowed there either: the client keeps running until it is stopped from outside any callback. Delete the client from outside any callback. The Rust `Liner` wrapper must not be dropped inside a user callback on the same thread either: its `drop` can neither stop nor delete the client there, so the client keeps running and the wrapper's callbacks are leaked.
-  - Outside a callback, `lnr_delete_client`, `lnr_stop` and `lnr_set_status_cb` must not run concurrently with any other call on the same handle: call them when no other call on that client (including its callbacks) is in flight. All three enforce this: while another call is in flight they return `false` and set `LNR_ERR_BUSY` without changing anything — retry after that call returns. Calls to the remaining functions stay safe to make concurrently. `lnr_set_status_cb` does not wait for a `status_cb` invocation that a background thread has already started, so while the client is running keep the previous `udata` valid until such invocations finish (or until `lnr_stop`). After `lnr_delete_client` returns, no callback is running; any further FFI call on that handle fails immediately.
+  - Outside a callback, `lnr_delete_client` and `lnr_stop` must not run concurrently with any other call on the same handle: call them when no other call on that client (including its callbacks) is in flight. Both enforce this: while another call is in flight they return `false` and set `LNR_ERR_BUSY` without changing anything — retry after that call returns. Calls to the remaining functions stay safe to make concurrently. `lnr_set_status_cb` is init-only (set once before the first `run`, non-null); calls with `NULL`, repeat calls, or calls during/after the first `run` (even after `stop`) return `false` and set `LNR_ERR_INVALID_ARG` without changing anything. After `lnr_delete_client` returns, no callback is running; any further FFI call on that handle fails immediately.
 - The convenience Rust wrapper **`Liner`** still takes `&mut self` and is single-threaded.
 - After **`run`**, the **listener** and **sender** tasks share the client’s store handle (`Arc<Mutex<dyn Store>>`). They do **not** open a second independent store connection at startup.
 
@@ -152,7 +152,7 @@ Every running client is subscribed to the reserved topic **`__#internal_channel`
 | `subscribed` | after **`subscribe`** while running | refresh cache for the **subscribed topic** |
 | `unsubscribed` | after **`unsubscribe`** while running | refresh cache for that topic (no subscribers left ⇒ **`send_to`** fails after refresh) |
 
-Payloads are JSON, for example: `{"event":"subscribed","client":"peer_name","topic":"foo"}`.
+Payloads use an internal binary frame: magic **`LNIC`** (4 bytes), version **`1`** (1 byte), event kind (1 byte: `1`=`client_connected`, `2`=`client_disconnected`, `3`=`subscribed`, `4`=`unsubscribed`), followed by length-prefixed (`u32` big-endian) UTF-8 strings **`client`**, **`topic`**, and **`addr`** (non-empty only for `client_connected` and `unsubscribed`).
 
 **Typical mesh (happy path):** a producer does **not** need **`refresh_address_topic`** before every **`send_to`** when peers **`run`** or **`subscribe`** while the producer is already running — peers learn each other’s routes via these events.
 
@@ -208,7 +208,7 @@ Additive API:
 - Rust: **`Client::set_status_cb`** / **`Liner::set_status_callback`**
 - Python: **`set_status_callback`**
 
-Pass a null / empty callback to clear. Safe before or after **`run`**. The Rust setters (`Client::set_status_cb`, `set_log_cb`, `Liner::set_log_callback`) refuse a call inside a user callback the same way: they return `false` and change nothing.
+Init-only: register a non-null callback **once, before the first `run`**. A null / empty callback, a repeat call, a call during or after the first `run` (even after `stop`), or a call inside a user callback returns `false` with `LNR_ERR_INVALID_ARG` and changes nothing (the callback cannot be replaced or cleared). The init-only log setters (`set_log_cb`, `Liner::set_log_callback`, described below) behave the same way regarding null, repeat, and inside-callback calls.
 
 C signature:
 
@@ -242,11 +242,11 @@ Synchronous API failures still return **`false` / `NULL`** and may log to **stde
 
 By default, `print_error!` writes to stderr. You can install one process-wide sink:
 
-- C: `lnr_set_log_cb(lnr_log_cb cb, lnr_uData)` — pass `cb == NULL` to restore stderr
+- C: `lnr_set_log_cb(lnr_log_cb cb, lnr_uData)` — init-only; `cb == NULL` is rejected
 - Rust: `set_log_cb` / `Liner::set_log_callback`
 - Python: `set_log_callback`
 
-The hook is **not** per-client. A later `set` replaces the previous callback. `lnr_set_log_cb` is not allowed inside a user callback and while another call of the library is in flight: it returns `false` and keeps the current hook. See [errors-and-logging.md](errors-and-logging.md).
+The hook is **not** per-client and can be installed **only once** per process (`udata` must stay valid until process exit). A call with `cb == NULL` or after a successful install returns `false` and keeps the current state (a rejected `cb == NULL` does not occupy the slot). Calling it inside a user callback returns `false` without occupying the slot; an in-flight non-callback call of the library does not block the first install. See [errors-and-logging.md](errors-and-logging.md).
 
 ---
 

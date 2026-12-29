@@ -10,15 +10,209 @@ impl Sender {
         data: &[u8],
         at_least_once_delivery: bool,
     ) -> EnqueueResult {
-        self.apply_rebound_addrs();
-        if !self.ctx.is_alive.load(Ordering::Acquire) {
-            print_error!("send_to: sender thread is not alive");
-            return EnqueueResult::Fail;
-        }
-        let Some(&ix) = self.addrs_for.get(addr_to) else {
-            print_error!(&format!("send_to: address not prepared: {}", addr_to));
+        let compressed = Message::compress_if_worth(data);
+        self.send_to_compressed(
+            addr_to,
+            listener_topic,
+            data,
+            compressed.as_deref(),
+            at_least_once_delivery,
+        )
+    }
+
+    /// [`Self::send_to`] with the payload compressed by the caller ([`Message::compress_if_worth`]),
+    /// so that no lock is held across the compression.
+    pub fn send_to_compressed(
+        &mut self,
+        addr_to: &str,
+        listener_topic: &str,
+        data: &[u8],
+        compressed: Option<&[u8]>,
+        at_least_once_delivery: bool,
+    ) -> EnqueueResult {
+        let Some(route) = self.prepare_route(addr_to, listener_topic) else {
+            if self.ctx.is_alive.load(Ordering::Acquire) {
+                print_error!(&format!(
+                    "send_to: route not prepared: {} {}",
+                    addr_to, listener_topic
+                ));
+            } else {
+                print_error!("send_to: sender thread is not alive");
+            }
             return EnqueueResult::Fail;
         };
+        self.send_prepared(addr_to, route, data, compressed, at_least_once_delivery)
+    }
+
+    /// Enqueue through a route of [`Self::prepare_route`], taken on this `Sender` since its
+    /// last change: no lookup on the way.
+    pub fn send_prepared(
+        &mut self,
+        addr_to: &str,
+        route: PreparedRoute,
+        data: &[u8],
+        compressed: Option<&[u8]>,
+        at_least_once_delivery: bool,
+    ) -> EnqueueResult {
+        self.send_prepared_with_max(
+            addr_to,
+            route,
+            data,
+            compressed,
+            at_least_once_delivery,
+            settings::max_message_size(),
+        )
+    }
+
+    pub(crate) fn send_prepared_with_max(
+        &mut self,
+        addr_to: &str,
+        route: PreparedRoute,
+        data: &[u8],
+        compressed: Option<&[u8]>,
+        at_least_once_delivery: bool,
+        max_msg_size: usize,
+    ) -> EnqueueResult {
+        let PreparedRoute { ix, .. } = route;
+        let cap = settings::max_send_queue();
+        if self.slot_is_full(ix, cap) {
+            return EnqueueResult::Busy;
+        }
+        let (number_mess, mess) = match self.message_for(
+            addr_to,
+            route,
+            data,
+            compressed,
+            at_least_once_delivery,
+            max_msg_size,
+        ) {
+            Ok(made) => made,
+            Err(res) => return res,
+        };
+        match self.send_mess_notify(mess, ix, cap) {
+            EnqueueResult::Ok => {
+                // Commit sequence only after enqueue succeeded.
+                self.last_mess_number[ix] = number_mess;
+                EnqueueResult::Ok
+            }
+            other => other,
+        }
+    }
+
+    /// [`Self::send_prepared`] to every route of a `send_all`: the messages are made with
+    /// no lock held, the queue is taken once to put them. Each result goes to `done` with
+    /// its address, in the order of `addrs`.
+    #[cfg(test)]
+    pub fn send_prepared_each(
+        &mut self,
+        addrs: &[String],
+        routes: &[PreparedRoute],
+        data: &[u8],
+        compressed: Option<&[u8]>,
+        at_least_once_delivery: bool,
+        done: impl FnMut(&str, EnqueueResult),
+    ) {
+        self.send_prepared_each_with_max(
+            addrs,
+            routes,
+            data,
+            compressed,
+            at_least_once_delivery,
+            settings::max_message_size(),
+            done,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn send_prepared_each_with_max(
+        &mut self,
+        addrs: &[String],
+        routes: &[PreparedRoute],
+        data: &[u8],
+        compressed: Option<&[u8]>,
+        at_least_once_delivery: bool,
+        max_msg_size: usize,
+        mut done: impl FnMut(&str, EnqueueResult),
+    ) {
+        // The scratch of this `Sender`, out for the two loops: `message_for` takes the whole `self`.
+        let mut made = std::mem::take(&mut self.unqueued);
+        let mut results = std::mem::take(&mut self.unqueued_results);
+        made.clear();
+        results.clear();
+        let cap = settings::max_send_queue();
+        for (addr, route) in addrs.iter().zip(routes) {
+            // A slot that looks full is left before its message is made: nothing is
+            // allocated and copied for the queue to refuse.
+            let res = if self.slot_is_full(route.ix, cap) {
+                EnqueueResult::Busy
+            } else {
+                match self.message_for(
+                    addr,
+                    *route,
+                    data,
+                    compressed,
+                    at_least_once_delivery,
+                    max_msg_size,
+                ) {
+                    Ok((number_mess, mess)) => {
+                        made.push((results.len(), route.ix, number_mess, mess));
+                        EnqueueResult::Ok
+                    }
+                    Err(res) => res,
+                }
+            };
+            results.push(res);
+        }
+        // The queue for the putting only: no pool lock and no copy under it.
+        let mut wake = false;
+        let mut rejected = Vec::new();
+        {
+            let mut queue = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
+            for (at, ix, number_mess, mess) in made.drain(..) {
+                match queue_message(&mut queue, &self.unacked_counts, mess, ix, cap) {
+                    Ok(was_empty) => {
+                        wake |= was_empty;
+                        self.last_mess_number[ix] = number_mess;
+                    }
+                    Err((res, mess)) => {
+                        results[at] = res;
+                        rejected.push((ix, mess));
+                    }
+                }
+            }
+        }
+        // Free rejected messages after releasing the queue lock.
+        for (ix, mess) in rejected {
+            if let Some(mp) = self.peer_mempools.get(ix) {
+                mess.free(mp);
+            }
+        }
+        if wake {
+            self.ctx.wake();
+        }
+        for (addr, res) in addrs.iter().zip(results.iter()) {
+            done(addr, *res);
+        }
+        self.unqueued = made;
+        self.unqueued_results = results;
+    }
+
+    /// The message of one send through `route` with its number: every check of
+    /// [`Self::send_prepared`] short of the queue.
+    fn message_for(
+        &self,
+        addr_to: &str,
+        route: PreparedRoute,
+        data: &[u8],
+        compressed: Option<&[u8]>,
+        at_least_once_delivery: bool,
+        max_msg_size: usize,
+    ) -> Result<(u64, Message), EnqueueResult> {
+        let PreparedRoute {
+            ix,
+            listener_topic_key,
+            listed: _,
+        } = route;
         let connection_key = match self.connection_key.get(ix) {
             Some(v) => *v,
             None => {
@@ -26,15 +220,8 @@ impl Sender {
                     "send_to: connection_key index out of bounds: ix={}, addr={}",
                     ix, addr_to
                 ));
-                return EnqueueResult::Fail;
+                return Err(EnqueueResult::Fail);
             }
-        };
-        let Some(&listener_topic_key) = self.ctx.topic_keys.lock().unwrap_or_else(|e| e.into_inner()).get(listener_topic) else {
-            print_error!(&format!(
-                "send_to: topic_key not prepared: {}",
-                listener_topic
-            ));
-            return EnqueueResult::Fail;
         };
         let number_mess = match self.last_mess_number.get(ix) {
             Some(slot) => {
@@ -47,78 +234,59 @@ impl Sender {
                     "send_to: last_mess_number index out of bounds: ix={}, addr={}",
                     ix, addr_to
                 ));
-                return EnqueueResult::Fail;
+                return Err(EnqueueResult::Fail);
             }
         };
 
-        let cap = settings::max_send_queue();
         let mempool = match self.peer_mempools.get(ix) {
-            Some(mp) => mp.clone(),
+            Some(mp) => mp,
             None => {
                 print_error!(&format!(
                     "send_to: mempool index out of bounds: ix={}, addr={}",
                     ix, addr_to
                 ));
-                return EnqueueResult::Fail;
+                return Err(EnqueueResult::Fail);
             }
         };
-        let Some(mess) = Message::new(
+        let Some(mess) = Message::new_prepared(
             mempool,
             connection_key,
             listener_topic_key,
             number_mess,
             data,
+            compressed,
             at_least_once_delivery,
         ) else {
-            return EnqueueResult::Fail;
+            return Err(EnqueueResult::Fail);
         };
-        if mess.wire_body_len() > settings::max_message_size() {
+        if mess.wire_body_len() > max_msg_size {
             print_error!(&format!(
                 "send_to: encoded message body {} exceeds max_message_size {}",
                 mess.wire_body_len(),
-                settings::max_message_size()
+                max_msg_size
             ));
-            drop(mess);
-            return EnqueueResult::TooLarge;
+            mess.free(mempool);
+            return Err(EnqueueResult::TooLarge);
         }
-        match self.send_mess_notify(mess, ix, cap) {
-            EnqueueResult::Ok => {
-                // Commit sequence only after enqueue succeeded.
-                self.last_mess_number[ix] = number_mess;
-                EnqueueResult::Ok
-            }
-            other => other,
-        }
+        Ok((number_mess, mess))
     }
-    
-    pub(super) fn send_mess_notify(&mut self, mess: Message, ix: usize, cap: usize) -> EnqueueResult {
+
+    pub(super) fn send_mess_notify(
+        &mut self,
+        mess: Message,
+        ix: usize,
+        cap: usize,
+    ) -> EnqueueResult {
         let mut mess_lock = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
-        let was_empty = if let Some(slot) = mess_lock.get_mut(ix) {
-            let unacked = self
-                .unacked_counts
-                .get(ix)
-                .map(|c| c.load(Ordering::Acquire))
-                .unwrap_or(0);
-            let depth = slot.as_ref().map(|v| v.len()).unwrap_or(0) + unacked;
-            if cap > 0 && depth >= cap {
-                drop(mess);
-                return EnqueueResult::Busy;
+        let was_empty = match queue_message(&mut mess_lock, &self.unacked_counts, mess, ix, cap) {
+            Ok(was_empty) => was_empty,
+            Err((res, mess)) => {
+                drop(mess_lock);
+                if let Some(mp) = self.peer_mempools.get(ix) {
+                    mess.free(mp);
+                }
+                return res;
             }
-            if let Some(mbuff) = slot.as_mut() {
-                let empty = mbuff.is_empty();
-                mbuff.push(mess);
-                empty
-            } else {
-                *slot = Some(vec![mess]);
-                true
-            }
-        } else {
-            print_error!(&format!(
-                "send_mess_notify: messages index out of bounds: {}",
-                ix
-            ));
-            drop(mess); // Drop → free_inner
-            return EnqueueResult::Fail;
         };
         drop(mess_lock);
         if was_empty {
@@ -126,8 +294,58 @@ impl Sender {
         }
         EnqueueResult::Ok
     }
-     
-    pub(super) fn append_new_state(&mut self, db: &mut dyn Store, addr_to: &str, listener_topic: &str)->bool{
+
+    /// Whether slot `ix` looks full: its message is then not made at all. A look without
+    /// the queue lock, on the slot's count; [`queue_message`] checks again under it.
+    fn slot_is_full(&self, ix: usize, cap: usize) -> bool {
+        cap > 0
+            && self
+                .unacked_counts
+                .get(ix)
+                .is_some_and(|count| slot_count_written(count) + slot_count_queued(count) >= cap)
+    }
+}
+
+/// Puts `mess` on the queue of slot `ix`; returns the message on refusal so the caller
+/// frees it outside the queue lock.
+/// `Ok(true)`: the queue was empty before, the sender thread is to be woken.
+fn queue_message(
+    queue: &mut MessList,
+    unacked_counts: &[Arc<SlotCount>],
+    mess: Message,
+    ix: usize,
+    cap: usize,
+) -> Result<bool, (EnqueueResult, Message)> {
+    let Some(slot) = queue.get_mut(ix) else {
+        print_error!(&format!(
+            "send_mess_notify: messages index out of bounds: {}",
+            ix
+        ));
+        return Err((EnqueueResult::Fail, mess));
+    };
+    let depth = slot.len()
+        + unacked_counts
+            .get(ix)
+            .map(|c| slot_count_written(c))
+            .unwrap_or(0);
+    if cap > 0 && depth >= cap {
+        return Err((EnqueueResult::Busy, mess));
+    }
+    let was_empty = slot.is_empty();
+    slot.push_back(mess);
+    if let Some(count) = unacked_counts.get(ix) {
+        slot_count_set_queued(count, slot.len());
+    }
+    Ok(was_empty)
+}
+
+impl Sender {
+    pub(super) fn append_new_state(
+        &mut self,
+        db: &mut dyn Store,
+        addr_to: &str,
+        listener_topic: &str,
+    ) -> bool {
         let listener_name = match db.get_listener_unique_name(listener_topic, addr_to) {
             Ok(name) => name,
             Err(_) => {
@@ -183,7 +401,10 @@ impl Sender {
             }
         };
         if let Err(err) = db.set_sender_topic_by_connection_key_from_sender(connection_key) {
-            print_error!(&format!("db.set_sender_topic_by_connection_key_from_sender {}", err));
+            print_error!(&format!(
+                "db.set_sender_topic_by_connection_key_from_sender {}",
+                err
+            ));
             // A listener closes a handshake whose connection_key has no row in the store, so
             // connecting now would only be refused. The peer is not added: the next send (or
             // the next start, via `load_prev_connects`) runs this registration again.
@@ -205,21 +426,26 @@ impl Sender {
         self.slot_addrs.push(addr_to.to_string());
         self.slot_listener_names.push(listener_name);
         self.peer_mempools.push(mempool.clone());
-        self.unacked_counts.push(Arc::new(std::sync::atomic::AtomicUsize::new(0)));
-        self.ctx.mempools.lock().unwrap_or_else(|e| e.into_inner()).push(mempool);
+        self.unacked_counts.push(Arc::new(SlotCount::default()));
+        self.ctx
+            .mempools
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(mempool);
         {
             let mut messages = self.ctx.messages.lock().unwrap_or_else(|e| e.into_inner());
-            messages.push(Some(Vec::new()));
-            self.ctx.slot_connection_keys
+            messages.push(VecDeque::new());
+            self.ctx
+                .slot_connection_keys
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(connection_key);
         }
         self.route_topics.push(route_topic(listener_topic));
         if is_saved {
-            self.saved_routes.insert((addr_to.to_string(), listener_topic.to_string()));
+            self.saved_routes
+                .insert((addr_to.to_string(), listener_topic.to_string()));
         }
         true
     }
-
 }
