@@ -965,8 +965,8 @@ mod tests {
         db.set_source_topic("st");
         let ck = 42i32;
         let pool = Arc::new(Mutex::new(Mempool::new()));
-        let m1 = Message::new(pool.clone(), ck, 10, 1, b"a", true).unwrap();
-        let m2 = Message::new(pool.clone(), ck, 10, 2, b"b", true).unwrap();
+        let m1 = Message::new(&pool, ck, 10, 1, b"a", true).unwrap();
+        let m2 = Message::new(&pool, ck, 10, 2, b"b", true).unwrap();
         db.save_messages_from_sender(&pool, ck, vec![m1, m2]).unwrap();
 
         assert_eq!(db.count_pending_messages(ck).unwrap(), 2);
@@ -990,6 +990,9 @@ mod tests {
             .load_last_message_for_sender(&pool, ck)
             .unwrap()
             .is_none());
+        peek.free(&pool);
+        let mut loaded = loaded;
+        Message::free_all(&mut loaded, &pool);
     }
 
     #[test]
@@ -1048,8 +1051,8 @@ mod tests {
 
         let ck1 = s1.get_connection_key_for_sender("peer").unwrap();
         let ck2 = s2.get_connection_key_for_sender("peer").unwrap();
-        let m1 = Message::new(mp.clone(), ck1, 1, 1, b"one", true).unwrap();
-        let m2 = Message::new(mp.clone(), ck2, 1, 1, b"two", true).unwrap();
+        let m1 = Message::new(&mp, ck1, 1, 1, b"one", true).unwrap();
+        let m2 = Message::new(&mp, ck2, 1, 1, b"two", true).unwrap();
         s1.save_messages_from_sender(&mp, ck1, vec![m1]).unwrap();
         s2.save_messages_from_sender(&mp, ck2, vec![m2]).unwrap();
 
@@ -1076,7 +1079,7 @@ mod tests {
         writer.set_source_topic("s");
         let ck = writer.get_connection_key_for_sender("p").unwrap();
         let batch: Vec<Message> = (1..=5u64)
-            .map(|n| Message::new(mp.clone(), ck, 1, n, b"payload", true).unwrap())
+            .map(|n| Message::new(&mp, ck, 1, n, b"payload", true).unwrap())
             .collect();
         writer.save_messages_from_sender(&mp, ck, batch).unwrap();
 
@@ -1105,6 +1108,8 @@ mod tests {
 
         let nums: Vec<u64> = loaded.iter().map(|m| m.number_mess).collect();
         assert_eq!(nums, vec![1, 2, 3, 4, 5]);
+        let mut loaded = loaded;
+        Message::free_all(&mut loaded, &mp);
         assert_eq!(writer.count_pending_messages(ck).unwrap(), 0);
 
         let _ = std::fs::remove_file(&path);
@@ -1149,7 +1154,7 @@ mod tests {
 
         // Orphaned connection key in conn_key_map (no sender_listener / topic_addr entry).
         let orphan_ck = db.get_connection_key_for_sender("gone_peer").unwrap();
-        let msg = Message::new(mp.clone(), orphan_ck, 1, 1, b"orphan", true).unwrap();
+        let msg = Message::new(&mp, orphan_ck, 1, 1, b"orphan", true).unwrap();
         db.save_messages_from_sender(&mp, orphan_ck, vec![msg]).unwrap();
         assert!(db.set_last_mess_number_from_listener(orphan_ck, 0, 1).unwrap());
 
@@ -1348,8 +1353,8 @@ mod tests {
 
         let ck = 77i32;
         let pool = Arc::new(Mutex::new(Mempool::new()));
-        let msg1 = Message::new(pool.clone(), ck, 10, 1, b"valid-body-1", true).unwrap();
-        let msg2 = Message::new(pool.clone(), ck, 10, 2, b"valid-body-2", true).unwrap();
+        let msg1 = Message::new(&pool, ck, 10, 1, b"valid-body-1", true).unwrap();
+        let msg2 = Message::new(&pool, ck, 10, 2, b"valid-body-2", true).unwrap();
         store
             .save_messages_from_sender(&pool, ck, vec![msg1, msg2])
             .unwrap();

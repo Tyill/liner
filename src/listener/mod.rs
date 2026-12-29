@@ -110,7 +110,7 @@ impl QueuedMessage {
     /// A frame as a sender makes one: what the tests of the receive path queue.
     #[cfg(test)]
     fn new(mempool: &Arc<Mutex<Mempool>>, listener_topic_key: i32, number_mess: u64, data: &[u8], at_least_once: bool) -> Option<Self> {
-        let message = Message::new(mempool.clone(), 0, listener_topic_key, number_mess, data, at_least_once)?;
+        let message = Message::new(mempool, 0, listener_topic_key, number_mess, data, at_least_once)?;
         let (flags, mem_pos, mem_len, payload_len) = message.frame_place();
         std::mem::forget(message);
         Some(Self { number_mess, listener_topic_key, flags, payload_len, mem_pos, mem_len })

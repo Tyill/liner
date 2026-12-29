@@ -161,6 +161,7 @@ impl ClientRepr {
             }
         }
         state.is_run = true;
+        state.has_run = true;
         if let (Some(l), Some(s)) = (state.listener.as_ref(), state.sender.as_ref()) {
             *self.liveness.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some((l.alive_flag(), s.alive_flag()));
@@ -234,7 +235,7 @@ impl ClientRepr {
             state.subscriptions.clear();
             if let Some(self_addr) = state.published_addr.as_deref() {
                 if let Some(route) = state.address_topic.get_mut(INTERNAL_CHANNEL_TOPIC) {
-                    route.addrs.retain(|a| a != self_addr);
+                    route.retain_addrs(|a| a != self_addr);
                 }
             }
             if let Some(sender) = state.sender.as_mut() {

@@ -3,7 +3,7 @@
 use crate::UData;
 use std::ffi::{CStr, CString};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Peer registered / `run` (internal `client_connected`), related topic only.
 pub const LNR_PEER_CONNECTED: i32 = 1;
@@ -104,15 +104,19 @@ pub type StatusCbackIntern = extern "C" fn(
     udata: *mut libc::c_void,
 );
 
-struct StatusEmitterInner {
-    cb: Option<StatusCbackIntern>,
+struct StatusCbEntry {
+    cb: StatusCbackIntern,
     udata: UData,
 }
 
+// SAFETY: `StatusCbackIntern` is a function pointer; `UData` is required by the FFI
+// contract (`include/liner.h`) to be safe to pass across threads (`status_cb` calls
+// are serialized by `in_status_cb`).
+unsafe impl Sync for StatusCbEntry {}
+
 struct StatusEmitterShared {
-    inner: Mutex<StatusEmitterInner>,
-    /// Lock-free fast path when no user callback is registered.
-    enabled: AtomicBool,
+    /// Init-only callback installed at most once before the first `Client::run`.
+    cb: OnceLock<StatusCbEntry>,
     /// `true` from entering `status_cb` until the last status queued meanwhile is delivered:
     /// the callback of one client never runs on two threads at once. One flag per client.
     in_status_cb: AtomicBool,
@@ -144,11 +148,7 @@ impl StatusEmitter {
     pub fn new() -> Self {
         Self {
             shared: Arc::new(StatusEmitterShared {
-                inner: Mutex::new(StatusEmitterInner {
-                    cb: None,
-                    udata: UData::null(),
-                }),
-                enabled: AtomicBool::new(false),
+                cb: OnceLock::new(),
                 in_status_cb: AtomicBool::new(false),
                 pending: Mutex::new(Vec::new()),
                 queued: std::sync::atomic::AtomicUsize::new(0),
@@ -158,23 +158,16 @@ impl StatusEmitter {
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.shared.enabled.load(Ordering::Acquire)
+        self.shared.cb.get().is_some()
     }
 
-    /// `false` while the callback of this client runs on another thread, its queue drained
-    /// included: nothing changes. The caller frees `udata` only once `true` came back.
+    /// Install the status callback once (init-only). Returns `false` if `cb` is `None`
+    /// or a callback is already installed.
     pub fn set_callback(&self, cb: Option<StatusCbackIntern>, udata: UData) -> bool {
-        let mut inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-        // Checked under the lock of the pair. A delivery takes the pair under this lock only
-        // after it has taken the flag, and keeps the flag until its last call returned: refused
-        // here, a delivery holds the old pair right now.
-        if self.shared.in_status_cb.load(Ordering::Acquire) {
+        let Some(cb) = cb else {
             return false;
-        }
-        inner.cb = cb;
-        inner.udata = udata;
-        self.shared.enabled.store(cb.is_some(), Ordering::Release);
-        true
+        };
+        self.shared.cb.set(StatusCbEntry { cb, udata }).is_ok()
     }
 
     /// Emit with a raw detail string (e.g. internal-channel event name).
@@ -195,9 +188,6 @@ impl StatusEmitter {
     }
 
     fn emit_locked(&self, kind: i32, topic: &str, peer: &str, message: &str) {
-        if self.current_callback().is_none() {
-            return;
-        }
         if in_status_cb() {
             // Raised inside the callback on this thread (e.g. `send_to` called from the callback
             // reports a full queue). Delivered after the callback, it would start a new callback
@@ -226,13 +216,10 @@ impl StatusEmitter {
     /// Calls the user's `status_cb` once, with the callback registered at this moment. A panic
     /// inside it is logged and does not reach the caller.
     fn deliver_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
-        let (cb, udata) = {
-            let inner = self.shared.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(cb) = inner.cb else {
-                return;
-            };
-            (cb, inner.udata.0)
+        let Some(entry) = self.shared.cb.get() else {
+            return;
         };
+        let (cb, udata) = (entry.cb, entry.udata.0);
         // Empty strings: borrow static NUL, avoid three heap CString allocs on sparse fields.
         let topic_owned;
         let peer_owned;
@@ -264,11 +251,6 @@ impl StatusEmitter {
             crate::print_error!(&format!("panic in status callback: {detail}"));
         }
     }
-    /// The user's callback as registered at this moment.
-    fn current_callback(&self) -> Option<StatusCbackIntern> {
-        self.shared.inner.lock().unwrap_or_else(|e| e.into_inner()).cb
-    }
-
     /// Keep the status for whoever holds or takes the "callback is running" flag.
     fn queue_status(&self, kind: i32, topic: &str, peer: &str, message: &str) {
         #[cfg(test)]
@@ -675,7 +657,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn set_callback_is_refused_while_the_callback_runs_on_another_thread() {
+    fn set_callback_is_init_only() {
         struct Gate {
             entered: AtomicBool,
             go: AtomicBool,
@@ -709,6 +691,8 @@ mod tests {
         }
 
         let emitter = StatusEmitter::new();
+        assert!(!emitter.set_callback(None, UData::null()));
+        assert!(!emitter.is_enabled());
         let gate = Box::new(Gate {
             entered: AtomicBool::new(false),
             go: AtomicBool::new(false),
@@ -734,8 +718,9 @@ mod tests {
 
         drop(release);
         drop(worker);
-        assert!(emitter.set_callback(None, UData::null()));
-        assert!(!emitter.is_enabled());
+        assert!(!emitter.set_callback(None, UData::null()));
+        assert!(!emitter.set_callback(Some(gated_cb), UData::null()));
+        assert!(emitter.is_enabled());
     }
 
     #[test]

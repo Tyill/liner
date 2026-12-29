@@ -43,8 +43,7 @@ public:
       : m_hClient(other.m_hClient),
         m_receiveCb(std::move(other.m_receiveCb)),
         m_statusCb(std::move(other.m_statusCb)),
-        m_retiredReceiveCbs(std::move(other.m_retiredReceiveCbs)),
-        m_retiredStatusCbs(std::move(other.m_retiredStatusCbs)) {
+        m_retiredReceiveCbs(std::move(other.m_retiredReceiveCbs)) {
       other.m_hClient = nullptr;
   }
   LinerBroker& operator=(LinerBroker&& other) noexcept {
@@ -54,7 +53,6 @@ public:
           m_receiveCb = std::move(other.m_receiveCb);
           m_statusCb = std::move(other.m_statusCb);
           m_retiredReceiveCbs = std::move(other.m_retiredReceiveCbs);
-          m_retiredStatusCbs = std::move(other.m_retiredStatusCbs);
           other.m_hClient = nullptr;
       }
       return *this;
@@ -140,7 +138,6 @@ public:
       if (ok){
           std::lock_guard<std::mutex> lock(m_cbMutex);
           m_retiredReceiveCbs.clear();
-          m_retiredStatusCbs.clear();
       }
       return ok;
   }
@@ -205,44 +202,29 @@ public:
       return msg ? std::string(msg) : std::string();
   }
 
-  /// Status / background-error callback. Pass empty function to clear.
+  /// Status / background-error callback, installed once before the first `run` (init-only).
   /// Exceptions thrown by `cb` are caught at the FFI boundary.
-  /// One call, no wait: false at once when the client is null, when the library refuses the
-  /// call from inside a user callback (also one of another client, `LNR_ERR_INVALID_ARG`) or
-  /// while another call on the same handle is in flight (`LNR_ERR_BUSY`); the callback is
-  /// unchanged then and the new one is never called. Also false at once, without a library
-  /// call (the last error stays as it was), while another `run` or `setStatusCallback` of this
-  /// object is in flight on any thread, this one included.
+  /// Passing an empty function, calling again after success, calling during or after the first
+  /// `run` (including after `stop`), or calling from inside a user callback returns false with
+  /// `LNR_ERR_INVALID_ARG` and leaves the slot unchanged.
+  /// Also false at once, without a library call (the last error stays as it was), while another
+  /// `run` or `setStatusCallback` of this object is in flight on any thread, this one included.
   bool setStatusCallback(StatusCBack cb){
       if (!m_hClient){
           return false;
       }
-      // Taken without waiting and held through the library call and its bookkeeping, so that
-      // of two changes the bookkeeping keeps the order of the library calls: the callback
-      // left stored is the one the library holds, the other one is retired.
       std::unique_lock<std::mutex> lock(m_cbMutex, std::try_to_lock);
       if (!lock.owns_lock()){
           return false;
       }
       if (!cb){
-          const bool ok = lnr_set_status_cb(m_hClient, nullptr, nullptr) != FALSE;
-          if (ok){
-              // The cleared callback may still be running its last call on the status thread.
-              if (m_statusCb){
-                  m_retiredStatusCbs.push_back(std::move(m_statusCb));
-              }
-          }
-          return ok;
+          return lnr_set_status_cb(m_hClient, nullptr, nullptr) != FALSE;
       }
       // The library is given the address of the new callback before the call: it is kept only
-      // when the call succeeds.
+      // when the call succeeds (at most once before the first `run`).
       std::unique_ptr<StatusCBack> next(new StatusCBack(std::move(cb)));
       if (!lnr_set_status_cb(m_hClient, statusCb, next.get())){
           return false;
-      }
-      // The replaced callback may still be running its last call on the status thread.
-      if (m_statusCb){
-          m_retiredStatusCbs.push_back(std::move(m_statusCb));
       }
       m_statusCb = std::move(next);
       return true;
@@ -351,8 +333,7 @@ public:
     std::mutex m_cbMutex;
     std::unique_ptr<ReceiveCBack> m_receiveCb;
     std::unique_ptr<StatusCBack> m_statusCb;
-    /// Callbacks replaced or cleared by `run` / `setStatusCallback` while a thread of the
-    /// client could still be calling them; freed by a successful `stop` or with the client.
+    /// Callbacks replaced by `run` while a thread of the client could still be calling them;
+    /// freed by a successful `stop` or with the client.
     std::vector<std::unique_ptr<ReceiveCBack>> m_retiredReceiveCbs;
-    std::vector<std::unique_ptr<StatusCBack>> m_retiredStatusCbs;
 };

@@ -914,7 +914,7 @@ mod tests {
                 payload_len: payload.len() as u32,
             }
         );
-        let mess = crate::message::Message::from_header(&mp, mem_pos, mem_len, header);
+        let mess = crate::message::Message::from_header(mem_pos, mem_len, header);
         assert_eq!(mess.number_mess, 0x0102_0304_0506_0708);
         assert_eq!(mess.connection_key(&mp), -16777211);
         assert_eq!(mess.listener_topic_key, 7);
@@ -927,6 +927,7 @@ mod tests {
         assert_eq!((n, outcome), (overruns.len(), FeedOutcome::Shutdown));
         assert!(!st.has_in_progress_alloc());
         assert_eq!(mess.get_data(&mp, &mut Vec::new(), &mut Vec::new()), Some(payload.len()));
+        mess.free(&mp);
     }
 
     #[test]

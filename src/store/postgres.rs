@@ -1095,8 +1095,8 @@ mod tests {
         db.set_source_topic("st");
         let ck = 42i32;
         let pool = Arc::new(Mutex::new(Mempool::new()));
-        let m1 = Message::new(pool.clone(), ck, 10, 1, b"a", true).unwrap();
-        let m2 = Message::new(pool.clone(), ck, 10, 2, b"b", true).unwrap();
+        let m1 = Message::new(&pool, ck, 10, 1, b"a", true).unwrap();
+        let m2 = Message::new(&pool, ck, 10, 2, b"b", true).unwrap();
         db.save_messages_from_sender(&pool, ck, vec![m1, m2]).unwrap();
 
         let peek = db
@@ -1104,11 +1104,13 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(peek.number_mess, 2);
+        peek.free(&pool);
 
-        let loaded = db.load_messages_for_sender(&pool, ck).unwrap();
+        let mut loaded = db.load_messages_for_sender(&pool, ck).unwrap();
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].number_mess, 1);
         assert_eq!(loaded[1].number_mess, 2);
+        Message::free_all(&mut loaded, &pool);
 
         let empty = db.load_messages_for_sender(&pool, ck).unwrap();
         assert!(empty.is_empty());
@@ -1176,8 +1178,8 @@ mod tests {
 
         let ck1 = s1.get_connection_key_for_sender("peer").unwrap();
         let ck2 = s2.get_connection_key_for_sender("peer").unwrap();
-        let m1 = Message::new(pool.clone(), ck1, 1, 1, b"one", true).unwrap();
-        let m2 = Message::new(pool.clone(), ck2, 1, 1, b"two", true).unwrap();
+        let m1 = Message::new(&pool, ck1, 1, 1, b"one", true).unwrap();
+        let m2 = Message::new(&pool, ck2, 1, 1, b"two", true).unwrap();
         s1.save_messages_from_sender(&pool, ck1, vec![m1]).unwrap();
         s2.save_messages_from_sender(&pool, ck2, vec![m2]).unwrap();
 
@@ -1420,8 +1422,8 @@ mod tests {
 
         let ck = 77i32;
         let pool = Arc::new(Mutex::new(Mempool::new()));
-        let msg1 = Message::new(pool.clone(), ck, 10, 1, b"valid-1", true).unwrap();
-        let msg2 = Message::new(pool.clone(), ck, 10, 2, b"valid-2", true).unwrap();
+        let msg1 = Message::new(&pool, ck, 10, 1, b"valid-1", true).unwrap();
+        let msg2 = Message::new(&pool, ck, 10, 2, b"valid-2", true).unwrap();
         store
             .save_messages_from_sender(&pool, ck, vec![msg1, msg2])
             .unwrap();

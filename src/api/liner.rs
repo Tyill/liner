@@ -85,11 +85,12 @@ impl Liner {
         }
     }
 
-    /// Register a status / background-error callback. Pass `None` to clear.
+    /// Register a status / background-error callback once before the first `run` (init-only).
     /// Peer events are filtered to topics this client has sent to, subscribed to, or refreshed.
     ///
-    /// Returns `false` and keeps the current callback when called from inside a callback:
-    /// `lnr_set_status_cb` is refused there.
+    /// Passing `None`, calling again after a successful call, calling during or after the first
+    /// `run` (including after `stop`), or calling from inside a callback returns `false` with
+    /// `LNR_ERR_INVALID_ARG` and leaves the current callback unchanged.
     pub fn set_status_callback(&mut self, cb: Option<Box<dyn FnMut(i32, &str, &str, &str) + Send>>) -> bool {
         // FFI first: inside a callback it is refused there, and the callback trampoline
         // holds the slot lock, so the slot must not be touched beforehand.

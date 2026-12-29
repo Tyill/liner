@@ -1,13 +1,14 @@
 // Regression tests for cpp/liner_broker.h, run by test/sqlite/integration_cpp_wrapper_lifecycle.py
 // (the binary is built with ASan+UBSan):
-// 1. setStatusCallback refused inside a receive callback keeps the current callback.
-// 2. stop() and setStatusCallback answered LNR_ERR_BUSY (another call on the handle is in
-//    flight) return false at once, without waiting; the current callback is kept.
+// 1. setStatusCallback is init-only before the first run(): refused inside a receive callback
+//    and after run(), keeping the first callback.
+// 2. stop() answered LNR_ERR_BUSY and setStatusCallback answered LNR_ERR_INVALID_ARG (already ran)
+//    return false at once, without waiting; the first callback is kept.
 // 3. The broker deleted inside its receive callback: the delete is refused and reported on
 //    stderr, the callbacks are kept and the leaked client still delivers, the process goes on
 //    (child process).
-// 4. The status callback is replaced or cleared while statuses arrive: no callback is freed
-//    while called. An empty receive callback is refused.
+// 4. Attempting to replace or clear the status callback while statuses arrive is refused (init-only)
+//    and keeps the first callback. An empty receive callback is refused.
 // 5. One thread of the client died during its start: run() answers true, the client is not
 //    running and the thread still alive keeps calling the receive callback it was given: the
 //    second run() must not free it.
@@ -224,7 +225,7 @@ int main(int argc, char** argv) {
     const std::string addr = argv[1];
     const std::string db = argv[2];
 
-    // 1) setStatusCallback from inside the receive callback.
+    // 1) setStatusCallback is init-only before the first run() and refused inside receive callback.
     {
         LinerBroker lis = LinerBroker::createSqlite("wrap_lis1", "wrap_t1", addr, db);
         LinerBroker snd = LinerBroker::createSqlite("wrap_snd1", "wrap_s1", "127.0.0.1:0", db);
@@ -233,8 +234,8 @@ int main(int argc, char** argv) {
         g_oldHits = 0;
         g_newHits = 0;
         g_changer = &lis;
-        check(lis.isValid() && lis.run(&onRecvSetStatus), "1: listener started");
-        check(lis.setStatusCallback(&onStatusOld), "1: old status callback installed");
+        check(lis.isValid() && lis.setStatusCallback(&onStatusOld), "1: old status callback installed before run");
+        check(lis.run(&onRecvSetStatus), "1: listener started");
         check(lis.subscribe("wrap_s1"), "1: sender topic subscribed");
         check(snd.isValid() && snd.run(&onRecvNoop), "1: sender started");
         check(snd.sendTo("wrap_t1", "m1"), "1: message sent");
@@ -246,11 +247,12 @@ int main(int argc, char** argv) {
               "1: the next status still goes to the old callback");
         sleepMs(300);
         check(g_newHits.load() == 0, "1: the refused callback got nothing");
-        check(lis.setStatusCallback(&onStatusNew), "1: outside a callback the change is accepted");
+        check(!lis.setStatusCallback(&onStatusNew) && lis.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "1: repeat/late setStatusCallback is refused outside a callback too");
         check(snd.run(&onRecvNoop), "1: sender restarted");
         check(snd.sendTo("wrap_t1", "m2"), "1: second message sent");
-        check(waitUntil([] { return g_newHits.load() > 0; }, 5000),
-              "1: later statuses go to the new callback");
+        sleepMs(300);
+        check(g_newHits.load() == 0, "1: statuses still do not go to the refused callback");
         g_changer = nullptr;
         lis.stop();
         snd.stop();
@@ -273,8 +275,8 @@ int main(int argc, char** argv) {
         g_blockReleased = false;
         g_oldHits = 0;
         g_newHits = 0;
-        check(lis.isValid() && lis.run(&onRecvBlock), "2: listener started");
-        check(lis.setStatusCallback(&onStatusOld), "2: old status callback installed");
+        check(lis.isValid() && lis.setStatusCallback(&onStatusOld), "2: old status callback installed before run");
+        check(lis.run(&onRecvBlock), "2: listener started");
         check(lis.subscribe("wrap_s2"), "2: sender topic subscribed");
         check(snd.isValid() && snd.run(&onRecvNoop), "2: sender started");
         check(snd.sendTo("wrap_t2", "m"), "2: message sent");
@@ -298,8 +300,8 @@ int main(int argc, char** argv) {
         setThread.join();
         check(second.load() == 0 && stopError.load() == LNR_ERR_BUSY,
               "2: the second stop() is refused at once with LNR_ERR_BUSY");
-        check(setStatus.load() == 0 && setError.load() == LNR_ERR_BUSY,
-              "2: setStatusCallback is refused at once with LNR_ERR_BUSY");
+        check(setStatus.load() == 0 && setError.load() == LNR_ERR_INVALID_ARG,
+              "2: setStatusCallback is refused at once with LNR_ERR_INVALID_ARG (init-only)");
         check(stopMs.load() >= 0 && stopMs.load() < 1500 && setMs.load() >= 0 && setMs.load() < 1500,
               "2: neither call waited for the call in flight");
         check(first.load() == -1, "2: the first stop() is still in flight");
@@ -307,16 +309,18 @@ int main(int argc, char** argv) {
         stopThread.join();
         check(first.load() == 1 && !lis.isRunning(), "2: the first stop() succeeded once the call in flight returned");
 
-        // The refused change left the old callback in place.
+        // The refused change left the old callback in place, and remains refused after stop().
         check(lis.run(&onRecvNoop), "2: listener restarted");
         snd.stop();  // the peer goes away
         check(waitUntil([] { return g_oldHits.load() > 0; }, 5000), "2: the next status goes to the old callback");
         sleepMs(300);
         check(g_newHits.load() == 0, "2: the refused callback got nothing");
-        check(lis.setStatusCallback(&onStatusNew), "2: outside a call in flight the change is accepted");
+        check(!lis.setStatusCallback(&onStatusNew) && lis.lastErrorCode() == LNR_ERR_INVALID_ARG,
+              "2: setStatusCallback remains refused after stop()");
         check(snd.run(&onRecvNoop), "2: sender restarted");
         check(snd.sendTo("wrap_t2", "m2"), "2: second message sent");
-        check(waitUntil([] { return g_newHits.load() > 0; }, 5000), "2: later statuses go to the new callback");
+        sleepMs(300);
+        check(g_newHits.load() == 0, "2: refused callback still got nothing");
         lis.stop();
         snd.stop();
     }
@@ -334,9 +338,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 4) The status callback is replaced while statuses arrive. The library calls the status
-    //    callback on its own thread, so a replaced one is kept until `stop()`: a callback freed
-    //    while it is called is reported by the sanitizers.
+    // 4) Attempts to replace or clear the status callback while statuses arrive are refused
+    //    (init-only) and leave the first callback in place.
     {
         LinerBroker lis = LinerBroker::createSqlite("wrap_lis4", "wrap_t4", "127.0.0.1:0", db);
         LinerBroker peer = LinerBroker::createSqlite("wrap_peer4", "wrap_s4", "127.0.0.1:0", db);
@@ -348,25 +351,23 @@ int main(int argc, char** argv) {
         const LinerBroker::StatusCBack cbB = [hitsB](int, std::string_view, std::string_view, std::string_view) {
             ++*hitsB;
         };
-        check(lis.isValid() && lis.run(&onRecvNoop), "4: client started");
-        check(lis.setStatusCallback(cbA), "4: first status callback installed");
+        check(lis.isValid() && lis.setStatusCallback(cbA), "4: first status callback installed before run");
+        check(lis.run(&onRecvNoop), "4: client started");
         check(lis.subscribe("wrap_s4"), "4: peer topic subscribed");
         std::atomic<bool> done{false};
         std::atomic<int> changes{0};
         std::atomic<int> refused{0};
-        // cbB, then no callback, then cbA, again: a replaced or a cleared callback is kept
-        // until `stop()`.
         std::thread changer([&] {
             int step = 0;
             while (!done.load()) {
                 const bool ok = step == 1 ? lis.setStatusCallback(LinerBroker::StatusCBack{})
                                           : lis.setStatusCallback(step == 0 ? cbB : cbA);
                 if (ok) {
-                    step = (step + 1) % 3;
                     ++changes;
                 } else {
                     ++refused;
                 }
+                step = (step + 1) % 3;
                 sleepMs(1);
             }
         });
@@ -379,11 +380,10 @@ int main(int argc, char** argv) {
         }
         done = true;
         changer.join();
-        check(lis.stop(), "4: stopped after the changes");
-        check(hitsA->load() + hitsB->load() > 0, "4: statuses were delivered");
-        check(changes.load() > 10, "4: the status callback was replaced many times");
-        check(refused.load() == 0, "4: every change was accepted");
-        check(lis.run(&onRecvNoop) && lis.setStatusCallback(cbA), "4: usable again after stop()");
+        check(lis.stop(), "4: stopped after the refused attempts");
+        check(hitsA->load() > 0 && hitsB->load() == 0, "4: statuses went only to the first callback");
+        check(changes.load() == 0 && refused.load() > 10, "4: every replace/clear attempt was refused");
+        check(lis.run(&onRecvNoop) && !lis.setStatusCallback(cbA), "4: setStatusCallback stays refused after stop()");
         lis.stop();
         check(!lis.run(LinerBroker::ReceiveCBack{}) && !lis.isRunning(),
               "4: an empty receive callback is refused");

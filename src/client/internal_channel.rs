@@ -33,7 +33,7 @@ pub(super) fn emit_internal_event(
         // Always reload peers from the store — a fresh process may emit
         // subscribe/unsubscribe before its in-memory route cache is warm.
         if let Ok(Some(addr)) = get_address_topic(INTERNAL_CHANNEL_TOPIC, &mut *db, true) {
-            address_topic.insert(INTERNAL_CHANNEL_TOPIC.to_string(), TopicRoute{ addrs: addr, next: 0, related: false });
+            address_topic.insert(INTERNAL_CHANNEL_TOPIC.to_string(), TopicRoute::new(addr));
         }
         match resolve_send_addresses(
             INTERNAL_CHANNEL_TOPIC,

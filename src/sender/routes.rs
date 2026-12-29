@@ -17,6 +17,9 @@ impl Sender {
                 self.ctx.has_rebound_addrs.store(false, Ordering::Release);
             }
         }
+        if !entries.is_empty() {
+            self.route_gen = self.route_gen.wrapping_add(1);
+        }
         for (ix, old_addr, new_addr) in entries {
             if self.addrs_for.get(&old_addr) == Some(&ix) {
                 self.addrs_for.remove(&old_addr);
@@ -76,6 +79,7 @@ impl Sender {
             self.addrs_for.remove(&old_addr);
         }
         self.addrs_for.insert(new_addr.to_string(), ix);
+        self.route_gen = self.route_gen.wrapping_add(1);
         if let Some(slot) = self.slot_addrs.get_mut(ix) {
             *slot = new_addr.to_string();
         }
@@ -201,6 +205,13 @@ impl Sender {
         self.addrs_for.contains_key(addr_to)
     }
 
+    /// Current route and hello-ack listed generations for [`TopicRoute`] caching.
+    /// Calls [`Self::sync_listed`] first so the returned `listed_gen` matches the cache.
+    pub(crate) fn route_and_listed_gens(&mut self) -> (u64, u64) {
+        self.sync_listed();
+        (self.route_gen, self.listed_gen)
+    }
+
     /// The route of `(addr_to, listener_topic)` when enqueue needs no store: the address and
     /// the topic key are known and the sender thread is up. `PreparedRoute::listed` tells
     /// whether the peer listed the topic in its hello-ack: only then is the route verified,
@@ -210,16 +221,28 @@ impl Sender {
         if !self.ctx.is_alive.load(Ordering::Acquire) {
             return None;
         }
+        self.sync_listed();
+        self.prepare_route_synced(addr_to, listener_topic)
+    }
+
+    /// [`Self::prepare_route`] assuming the caller already ran `apply_rebound_addrs` (e.g. via
+    /// `drain_failed_addrs`), checked `state.is_running()` under the client state lock, and
+    /// called [`Self::route_and_listed_gens`] (which calls [`Self::sync_listed`]).
+    pub(crate) fn prepare_route_synced(
+        &mut self,
+        addr_to: &str,
+        listener_topic: &str,
+    ) -> Option<PreparedRoute> {
         let ix = *self.addrs_for.get(addr_to)?;
         let listener_topic_key = *self.topic_keys.get(listener_topic)?;
-        self.sync_listed();
         let listed = self.listed_cached(ix, listener_topic, listener_topic_key);
-        Some(PreparedRoute{ ix, listener_topic_key, listed })
+        Some(PreparedRoute { ix, listener_topic_key, listed })
     }
 
     /// [`Self::prepare_route`] for every address of a `send_all`, the topic key looked up
     /// once. `false` when any address has no route ready for enqueue (`routes` is not to be
     /// used then); else `routes` holds them in the order of `addrs`.
+    #[cfg(test)]
     pub fn prepare_routes(
         &mut self,
         addrs: &[String],
@@ -228,18 +251,29 @@ impl Sender {
     ) -> bool {
         self.apply_rebound_addrs();
         routes.clear();
-        let (Some(&listener_topic_key), true) = (
-            self.topic_keys.get(listener_topic),
-            self.ctx.is_alive.load(Ordering::Acquire),
-        ) else {
+        if !self.ctx.is_alive.load(Ordering::Acquire) {
+            return false;
+        }
+        self.sync_listed();
+        self.prepare_routes_synced(addrs, listener_topic, routes)
+    }
+
+    /// [`Self::prepare_routes`] with the same preconditions as [`Self::prepare_route_synced`].
+    pub(crate) fn prepare_routes_synced(
+        &mut self,
+        addrs: &[String],
+        listener_topic: &str,
+        routes: &mut Vec<PreparedRoute>,
+    ) -> bool {
+        routes.clear();
+        let Some(&listener_topic_key) = self.topic_keys.get(listener_topic) else {
             return false;
         };
-        self.sync_listed();
         for addr in addrs {
             let Some(&ix) = self.addrs_for.get(addr) else {
                 return false;
             };
-            routes.push(PreparedRoute{
+            routes.push(PreparedRoute {
                 ix,
                 listener_topic_key,
                 listed: self.listed_cached(ix, listener_topic, listener_topic_key),
@@ -269,10 +303,12 @@ impl Sender {
 
     /// [`Self::listed_cached`] without the read of the generation: one read serves every
     /// address of a `send_all`. It comes first, so no cached answer is older than this read.
-    fn sync_listed(&mut self) {
+    pub(super) fn sync_listed(&mut self) {
         let gen = self.ctx.peers.gen.load(Ordering::Acquire);
         if self.listed_gen != gen {
-            self.listed.clear();
+            for slot in &mut self.listed {
+                slot.clear();
+            }
             self.listed_gen = gen;
         }
     }
@@ -333,6 +369,7 @@ impl Sender {
                     }
                 };
                 self.addrs_for.insert(addr_to.to_string(), ix);
+                self.route_gen = self.route_gen.wrapping_add(1);
                 self.ctx.addrs_new.lock().unwrap_or_else(|e| e.into_inner()).push(Address {
                     ix,
                     connection_key,
@@ -464,6 +501,7 @@ impl Sender {
                                                                     unacked_count: self.unacked_counts[ix].clone(),
                                                                     backoff: ReconnectBackoff::default()});
                         self.addrs_for.insert(t.0, ix);
+                        self.route_gen = self.route_gen.wrapping_add(1);
                     }
                 }
             },

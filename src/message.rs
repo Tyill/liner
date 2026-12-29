@@ -90,10 +90,10 @@ pub fn framed_body_size_raw(payload_len: usize) -> usize {
         .saturating_add(payload_len)
 }
 
-/// `true` if an uncompressed encoding of `payload_len` would exceed [`settings::max_message_size`].
-pub fn payload_exceeds_max_message_size(payload_len: usize) -> bool {
+/// `true` if an uncompressed encoding of `payload_len` would exceed `max_msg_size`.
+pub(crate) fn payload_exceeds_max_message_size_with(payload_len: usize, max_msg_size: usize) -> bool {
     let body = framed_body_size_raw(payload_len);
-    body == 0 || body > settings::max_message_size()
+    body == 0 || body > max_msg_size
 }
 
 /// Location and header metadata needed to decode a frame from a `Mempool`.
@@ -115,20 +115,24 @@ pub struct Message{
     payload_len: u32,
     mem_alloc_pos: usize,
     mem_alloc_length: usize,
-    mempool: Arc<Mutex<Mempool>>,
     freed: Cell<bool>,
 }
 
 impl Drop for Message {
     fn drop(&mut self) {
-        self.free_inner();
+        debug_assert!(
+            self.freed.get() || self.mem_alloc_length == 0 || std::thread::panicking(),
+            "Message dropped without calling free(&mempool) (alloc pos={}, len={})",
+            self.mem_alloc_pos,
+            self.mem_alloc_length,
+        );
     }
 }
 
 impl Message{ 
     /// Encode `data` into the mempool. Returns `None` if the mempool lock fails (no number
     /// should be committed by the caller in that case).
-    pub fn new(mempool: Arc<Mutex<Mempool>>, connection_key: i32, listener_topic_key: i32,
+    pub fn new(mempool: &Arc<Mutex<Mempool>>, connection_key: i32, listener_topic_key: i32,
                number_mess: u64, data: &[u8], at_least_once_delivery: bool) -> Option<Message> {
         Self::new_prepared(mempool, connection_key, listener_topic_key, number_mess, data,
                            Self::compress_if_worth(data).as_deref(), at_least_once_delivery)
@@ -144,7 +148,7 @@ impl Message{
     }
 
     /// [`Self::new`] with the payload already compressed by [`Self::compress_if_worth`].
-    pub fn new_prepared(mempool: Arc<Mutex<Mempool>>, connection_key: i32, listener_topic_key: i32,
+    pub fn new_prepared(mempool: &Arc<Mutex<Mempool>>, connection_key: i32, listener_topic_key: i32,
                number_mess: u64, data: &[u8], cdata: Option<&[u8]>,
                at_least_once_delivery: bool) -> Option<Message> {
         let mut flags = 0;
@@ -182,24 +186,21 @@ impl Message{
             payload_len,
             mem_alloc_pos,
             mem_alloc_length,
-            mempool,
             freed: Cell::new(false),
         })
     }   
 
-    pub fn free(&self, _mempool: &Arc<Mutex<Mempool>>){
-        self.free_inner();
+    pub fn free(&self, mempool: &Arc<Mutex<Mempool>>){
+        self.free_inner(mempool);
     }
 
-    fn free_inner(&self) {
-        // Before the lock: a freed message is often dropped while its `free` still holds
-        // the pool (the batch of [`Self::free_all`]).
+    fn free_inner(&self, mempool: &Arc<Mutex<Mempool>>) {
         if self.freed.get() || self.mem_alloc_length == 0 {
             self.freed.set(true);
             return;
         }
-        // If the lock is poisoned, `freed` stays `false`: Drop/retry can try again.
-        if let Ok(mut mp) = self.mempool.lock() {
+        // If the lock is poisoned, `freed` stays `false`: caller/retry can try again.
+        if let Ok(mut mp) = mempool.lock() {
             self.free_locked(&mut mp);
         }
     }
@@ -215,14 +216,14 @@ impl Message{
         self.freed.set(true);
     }
 
-    /// [`Self::free`] for a batch, under one take of `mempool`. The batch is empty afterwards;
-    /// a message of another pool is left to its own drop.
+    /// [`Self::free`] for a batch, under one take of `mempool`. The batch is empty afterwards.
+    /// Every message in `msgs` must belong to `mempool`.
     pub fn free_all(msgs: &mut Vec<Message>, mempool: &Arc<Mutex<Mempool>>) {
         if msgs.is_empty() {
             return;
         }
         if let Ok(mut mp) = mempool.lock() {
-            for mess in msgs.iter().filter(|m| Arc::ptr_eq(&m.mempool, mempool)) {
+            for mess in msgs.iter() {
                 mess.free_locked(&mut mp);
             }
         }
@@ -258,14 +259,13 @@ impl Message{
                 return None;
             }
         };
-        Some(Self::from_header(mempool, mem_alloc_pos, mem_alloc_length, header))
+        Some(Self::from_header(mem_alloc_pos, mem_alloc_length, header))
     }
 
     /// A message from a frame whose header was read together with the frame
     /// ([`FrameHeader::read`], by the reader, under its own take of the pool): the pool is
     /// not taken for it again.
     pub fn from_header(
-        mempool: &Arc<Mutex<Mempool>>,
         mem_alloc_pos: usize,
         mem_alloc_length: usize,
         header: FrameHeader,
@@ -278,7 +278,6 @@ impl Message{
             payload_len: header.payload_len,
             mem_alloc_pos,
             mem_alloc_length,
-            mempool: mempool.clone(),
             freed: Cell::new(false),
         }
     }
@@ -563,10 +562,10 @@ mod tests {
         number_mess: u64,
         payload: &[u8],
         at_least_once: bool,
-    ) -> (Message, Vec<u8>) {
+    ) -> (Message, Arc<Mutex<Mempool>>, Vec<u8>) {
         let mempool = Arc::new(Mutex::new(Mempool::new()));
         let msg = Message::new(
-            mempool.clone(),
+            &mempool,
             connection_key,
             listener_topic_key,
             number_mess,
@@ -581,20 +580,22 @@ mod tests {
         let decoded = Message::from_stream(&mempool, &mut &wire[..], &mut shutdown)
             .expect("expected message");
         assert!(!shutdown);
-        (decoded, wire)
+        msg.free(&mempool);
+        (decoded, mempool, wire)
     }
 
     #[test]
     fn new_to_stream_from_stream_roundtrip_small_uncompressed() {
         let payload = b"hello world";
-        let (msg, _wire) = roundtrip(123, 7, 42, payload, false);
+        let (msg, msg_pool, _wire) = roundtrip(123, 7, 42, payload, false);
         assert_eq!(msg.number_mess, 42);
         assert_eq!(msg.listener_topic_key, 7);
         assert!(!msg.at_least_once_delivery());
+        msg.free(&msg_pool);
 
         let mempool = Arc::new(Mutex::new(Mempool::new()));
         // Rebuild the same wire but decode with a fresh mempool.
-        let original = Message::new(mempool.clone(), 123, 7, 42, payload, false).unwrap();
+        let original = Message::new(&mempool, 123, 7, 42, payload, false).unwrap();
         let mut wire = Vec::new();
         assert!(original.to_stream(&mempool, &mut wire));
 
@@ -607,13 +608,15 @@ mod tests {
         let mut scratch = Vec::new();
         let len = decoded.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(&out[..len], payload);
+        original.free(&mempool);
+        decoded.free(&mempool);
     }
 
     #[test]
     fn at_least_once_flag_roundtrips() {
         let payload = b"x";
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let msg = Message::new(mempool.clone(), 1, 1, 1, payload, true).unwrap();
+        let msg = Message::new(&mempool, 1, 1, 1, payload, true).unwrap();
         assert!(msg.at_least_once_delivery());
 
         let mut wire = Vec::new();
@@ -621,29 +624,34 @@ mod tests {
         let mut shutdown = false;
         let decoded = Message::from_stream(&mempool, &mut &wire[..], &mut shutdown).unwrap();
         assert!(decoded.at_least_once_delivery());
+        msg.free(&mempool);
+        decoded.free(&mempool);
     }
 
     #[test]
     fn connection_key_supports_negative_values() {
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let msg = Message::new(mempool.clone(), -123, 1, 1, b"abc", false).unwrap();
+        let msg = Message::new(&mempool, -123, 1, 1, b"abc", false).unwrap();
         let mut wire = Vec::new();
         assert!(msg.to_stream(&mempool, &mut wire));
         let mut shutdown = false;
         let decoded = Message::from_stream(&mempool, &mut &wire[..], &mut shutdown).unwrap();
         assert_eq!(decoded.connection_key(&mempool), -123);
+        msg.free(&mempool);
+        decoded.free(&mempool);
     }
 
     #[test]
     fn get_data_resizes_output_buffer() {
         let payload = b"this is a longer payload";
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let msg = Message::new(mempool.clone(), 1, 1, 1, payload, false).unwrap();
+        let msg = Message::new(&mempool, 1, 1, 1, payload, false).unwrap();
         let mut out = vec![0u8; 1];
         let mut scratch = Vec::new();
         let len = msg.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(len, payload.len());
         assert_eq!(&out[..len], payload);
+        msg.free(&mempool);
     }
 
     #[test]
@@ -652,7 +660,7 @@ mod tests {
         // compress_threshold default is 1MB; use slightly above.
         let payload = vec![0u8; settings::compress_threshold() + 123];
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let msg = Message::new(mempool.clone(), 55, 9, 77, &payload, true).unwrap();
+        let msg = Message::new(&mempool, 55, 9, 77, &payload, true).unwrap();
         let mut wire = Vec::new();
         assert!(msg.to_stream(&mempool, &mut wire));
 
@@ -668,6 +676,8 @@ mod tests {
         let len = decoded.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(len, payload.len());
         assert_eq!(&out[..len], payload.as_slice());
+        msg.free(&mempool);
+        decoded.free(&mempool);
     }
 
     #[test]
@@ -677,12 +687,13 @@ mod tests {
         assert!(settings::set_compress_threshold(32));
         let payload = vec![7u8; 2000];
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let msg = Message::new(mempool.clone(), 1, 1, 1, &payload, false).unwrap();
+        let msg = Message::new(&mempool, 1, 1, 1, &payload, false).unwrap();
         let mut out = vec![0xAAu8; 64];
         let mut scratch = Vec::new();
         let len = msg.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(len, payload.len());
         assert_eq!(&out[..len], payload.as_slice());
+        msg.free(&mempool);
     }
 
     /// Gives the compress threshold back when the test ends, by an assertion or a panic.
@@ -701,13 +712,13 @@ mod tests {
 
         assert!(settings::set_compress_threshold(usize::MAX));
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let raw = Message::new(mempool.clone(), 1, 1, 1, &payload, false).unwrap();
+        let raw = Message::new(&mempool, 1, 1, 1, &payload, false).unwrap();
         let mut wire_raw = Vec::new();
         assert!(raw.to_stream(&mempool, &mut wire_raw));
 
         assert!(settings::set_compress_threshold(100));
         let mempool2 = Arc::new(Mutex::new(Mempool::new()));
-        let compressed = Message::new(mempool2.clone(), 1, 1, 1, &payload, false).unwrap();
+        let compressed = Message::new(&mempool2, 1, 1, 1, &payload, false).unwrap();
         let mut wire_c = Vec::new();
         assert!(compressed.to_stream(&mempool2, &mut wire_c));
 
@@ -717,6 +728,8 @@ mod tests {
             wire_c.len(),
             wire_raw.len()
         );
+        raw.free(&mempool);
+        compressed.free(&mempool2);
     }
 
     /// A frame whose payload length overruns it: `from_alloc` frees the frame and reports
@@ -777,7 +790,7 @@ mod tests {
     #[test]
     fn free_is_idempotent_via_drop() {
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let msg = Message::new(mempool.clone(), 1, 1, 1, b"abc", false).unwrap();
+        let msg = Message::new(&mempool, 1, 1, 1, b"abc", false).unwrap();
         msg.free(&mempool);
         // Drop must not double-free.
     }
@@ -790,9 +803,9 @@ mod tests {
         let freed = || mempool.lock().unwrap().debug_free_count();
         let before = freed();
         let mut msgs: Vec<Message> = (0..4)
-            .map(|n| Message::new(mempool.clone(), 1, 1, n, b"abc", false).unwrap())
+            .map(|n| Message::new(&mempool, 1, 1, n, b"abc", false).unwrap())
             .collect();
-        let one: Vec<Message> = vec![Message::new(mempool.clone(), 1, 1, 4, b"abc", false).unwrap()];
+        let one: Vec<Message> = vec![Message::new(&mempool, 1, 1, 4, b"abc", false).unwrap()];
         msgs[0].free(&mempool);
         Message::free_all(&mut msgs, &mempool);
         one[0].free(&mempool);
@@ -836,7 +849,7 @@ mod tests {
             .collect();
 
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let msg = Message::new(mempool.clone(), 1, 2, 3, &payload, true).unwrap();
+        let msg = Message::new(&mempool, 1, 2, 3, &payload, true).unwrap();
         assert!(!msg.is_compressed(), "incompressible payload must not be stored compressed");
         assert!(msg.wire_body_len() <= 65_536);
 
@@ -849,6 +862,8 @@ mod tests {
         let mut scratch = Vec::new();
         let len = decoded.get_data(&mempool, &mut out, &mut scratch).unwrap();
         assert_eq!(&out[..len], payload.as_slice());
+        msg.free(&mempool);
+        decoded.free(&mempool);
 
         assert!(settings::set_max_message_size(prev_max));
     }
@@ -892,6 +907,8 @@ mod tests {
         assert!(bomb.get_data(&mempool, &mut out2, &mut scratch).is_none());
         assert!(out2.is_empty());
         assert!(out2.capacity() <= 65_536);
+        corrupt.free(&mempool);
+        bomb.free(&mempool);
 
         assert!(settings::set_max_message_size(prev_max));
     }
@@ -904,11 +921,11 @@ mod tests {
         let _restore_threshold = RestoreThreshold(settings::compress_threshold());
         assert!(settings::set_compress_threshold(32));
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let raw = Message::new(mempool.clone(), 3, 7, 1, b"raw payload", false).unwrap();
-        let packed = Message::new(mempool.clone(), 3, 7, 2, &[0x5Au8; 2048], false).unwrap();
+        let raw = Message::new(&mempool, 3, 7, 1, b"raw payload", false).unwrap();
+        let packed = Message::new(&mempool, 3, 7, 2, &[0x5Au8; 2048], false).unwrap();
         assert!(!raw.is_compressed());
         assert!(packed.is_compressed());
-        let mut damaged = Message::new(mempool.clone(), 3, 7, 3, b"damaged", false).unwrap();
+        let mut damaged = Message::new(&mempool, 3, 7, 3, b"damaged", false).unwrap();
         damaged.payload_len = u32::MAX;
 
         let before = mempool.lock().unwrap().debug_free_count();
@@ -927,7 +944,8 @@ mod tests {
         assert_eq!(TAKES_LEFT_TO_DROP.load(std::sync::atomic::Ordering::Relaxed), left_before,
             "every message freed by its read, not by the drop after it");
 
-        drop(Message::new(mempool.clone(), 3, 7, 4, b"dropped", false).unwrap());
+        let msg = Message::new(&mempool, 3, 7, 4, b"dropped", false).unwrap();
+        msg.free(&mempool);
         assert_eq!(mempool.lock().unwrap().debug_free_count(), before + 4);
     }
 
@@ -975,12 +993,12 @@ mod tests {
 
         // Three damaged messages: a payload length past its frame, a compressed one whose
         // bytes are not a zstd stream, and a frame shorter than its own header and length.
-        let mut overrun = Message::new(mempool.clone(), 3, 7, 1, b"overrun", false).unwrap();
+        let mut overrun = Message::new(&mempool, 3, 7, 1, b"overrun", false).unwrap();
         overrun.payload_len = u32::MAX;
-        let not_zstd = Message::new(mempool.clone(), 3, 7, 2, &[0x5Au8; 2048], false).unwrap();
+        let not_zstd = Message::new(&mempool, 3, 7, 2, &[0x5Au8; 2048], false).unwrap();
         assert!(not_zstd.is_compressed());
         mempool.lock().unwrap().write_data(not_zstd.mem_alloc_pos + data_pos() + std::mem::size_of::<u32>(), &[0u8; 16]);
-        let mut shorter = Message::new(mempool.clone(), 3, 7, 3, b"shorter than told", false).unwrap();
+        let mut shorter = Message::new(&mempool, 3, 7, 3, b"shorter than told", false).unwrap();
         shorter.mem_alloc_length = 8;
 
         let (mut out, mut scratch) = (Vec::new(), Vec::new());
@@ -1009,7 +1027,7 @@ mod tests {
             (a_pos, a_len, tail_pos, tail_len)
         };
         let payload = b"cross-chunk-payload";
-        let msg = Message::new(mempool.clone(), -42, 7, 123456789, payload, true).unwrap();
+        let msg = Message::new(&mempool, -42, 7, 123456789, payload, true).unwrap();
         assert!(
             msg.mem_alloc_pos < chunk && msg.mem_alloc_pos + FRAME_PREFIX_LEN > chunk,
             "prefix [{}, {}) should span chunk boundary {}",
@@ -1036,7 +1054,7 @@ mod tests {
     fn take_data_result_uses_stored_payload_len_not_mempool_bytes() {
         let mempool = Arc::new(Mutex::new(Mempool::new()));
         let payload = b"payload-length-cached";
-        let msg = Message::new(mempool.clone(), 5, 9, 42, payload, false).unwrap();
+        let msg = Message::new(&mempool, 5, 9, 42, payload, false).unwrap();
         mempool
             .lock()
             .unwrap()

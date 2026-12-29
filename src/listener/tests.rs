@@ -611,9 +611,10 @@ fn tcp_split_frame_does_not_spin_on_wouldblock() {
     let _ = server.set_nodelay(true);
 
     let mempool = Arc::new(Mutex::new(Mempool::new()));
-    let msg = Message::new(mempool.clone(), 1, 7, 1, b"split-tcp", false).unwrap();
+    let msg = Message::new(&mempool, 1, 7, 1, b"split-tcp", false).unwrap();
     let mut wire = Vec::new();
     assert!(msg.to_stream(&mempool, &mut wire));
+    msg.free(&mempool);
     assert!(wire.len() > 4);
 
     client.write_all(&wire[..2]).unwrap();
@@ -669,7 +670,7 @@ fn tcp_split_frame_does_not_spin_on_wouldblock() {
             Ok(n) => {
                 match frame.feed(&scratch[..n], &mempool).1 {
                     FeedOutcome::Frame { mem_pos, mem_len, header } => {
-                        decoded = Some(Message::from_header(&mempool, mem_pos, mem_len, header));
+                        decoded = Some(Message::from_header(mem_pos, mem_len, header));
                     }
                     FeedOutcome::NeedMore => {}
                     FeedOutcome::Shutdown => panic!("shutdown finishing split frame"),
@@ -693,6 +694,7 @@ fn tcp_split_frame_does_not_spin_on_wouldblock() {
     let mut decomp = Vec::new();
     let n = decoded.get_data(&mempool, &mut out, &mut decomp).unwrap();
     assert_eq!(&out[..n], b"split-tcp");
+    decoded.free(&mempool);
 }
 
 /// Name of the sender that [`register_sender`] binds to `connection_key` (and whose hello
@@ -736,9 +738,10 @@ fn test_ctx() -> ReadCtx {
 #[cfg(feature = "sqlite")]
 fn wire_frame(connection_key: i32, number: u64) -> Vec<u8> {
     let mempool = Arc::new(Mutex::new(Mempool::new()));
-    let msg = Message::new(mempool.clone(), connection_key, 7, number, b"slot", false).unwrap();
+    let msg = Message::new(&mempool, connection_key, 7, number, b"slot", false).unwrap();
     let mut wire = Vec::new();
     assert!(msg.to_stream(&mempool, &mut wire));
+    msg.free(&mempool);
     wire
 }
 
@@ -2295,9 +2298,10 @@ fn internal_channel_messages_do_not_advance_last_mess_num() {
 
     let make_frame = |ck: i32, topic_key: i32, number: u64, at_least_once: bool| {
         let mempool = Arc::new(Mutex::new(Mempool::new()));
-        let msg = Message::new(mempool.clone(), ck, topic_key, number, b"p", at_least_once).unwrap();
+        let msg = Message::new(&mempool, ck, topic_key, number, b"p", at_least_once).unwrap();
         let mut wire = Vec::new();
         assert!(msg.to_stream(&mempool, &mut wire));
+        msg.free(&mempool);
         wire
     };
 
@@ -2747,8 +2751,9 @@ fn listener_drop_from_receive_cb_does_not_panic_self_join() {
     let mempool = Arc::new(Mutex::new(Mempool::new()));
     let mut wire = hello_frame(77);
     for num in 1..=3 {
-        let msg = Message::new(mempool.clone(), 77, topic_key, num, b"hi", false).unwrap();
+        let msg = Message::new(&mempool, 77, topic_key, num, b"hi", false).unwrap();
         assert!(msg.to_stream(&mempool, &mut wire));
+        msg.free(&mempool);
     }
     let mut peer = std::net::TcpStream::connect(addr).unwrap();
     peer.write_all(&wire).unwrap();
@@ -2864,9 +2869,10 @@ fn listener_drop_from_callback_skips_status_callback_on_final_flush_error() {
     *ctx.listener.lock().unwrap() = Some(listener);
 
     let mempool = Arc::new(Mutex::new(Mempool::new()));
-    let msg = Message::new(mempool.clone(), 77, topic_key, 1, b"hi", true).unwrap();
+    let msg = Message::new(&mempool, 77, topic_key, 1, b"hi", true).unwrap();
     let mut wire = hello_frame(77);
     assert!(msg.to_stream(&mempool, &mut wire));
+    msg.free(&mempool);
     let mut peer = std::net::TcpStream::connect(addr).unwrap();
     peer.write_all(&wire).unwrap();
 
@@ -3689,7 +3695,6 @@ fn status_raised_by_log_cb_in_listener_store_errors_is_delivered_at_once() {
     check_step("attach", pl, pt, pd);
 
     crate::log::clear_log_cb();
-    emitter.set_callback(None, UData::null());
     drop(h);
     drop(state);
     let _ = std::fs::remove_dir_all(&dir);

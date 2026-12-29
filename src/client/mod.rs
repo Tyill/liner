@@ -93,8 +93,8 @@ fn tls_remove_last_error(client_id: u64) {
 }
 
 /// Listener addresses of a topic as last taken from the store, with the turn of `send_to`:
-/// the index of the address its next call takes. One record, so that a send looks the topic
-/// up once for both.
+/// the index of the address its next call takes, and the cached `Sender` route for each
+/// address (validated by `Sender::route_gen` and `Sender::listed_gen`).
 #[derive(Debug, Default, Clone)]
 struct TopicRoute {
     addrs: Vec<String>,
@@ -102,15 +102,159 @@ struct TopicRoute {
     /// The topic is in `ClientState.related_topics` already (a send through this entry put
     /// it there): that lookup is skipped. A new entry starts with `false`.
     related: bool,
+    topic_key: Option<i32>,
+    route_gen: u64,
+    listed_gen: u64,
+    cached_ix: Vec<Option<usize>>,
+    cached_listed: Vec<Option<bool>>,
 }
 
 impl TopicRoute {
-    /// The address of this `send_to`; the next call takes the following one, round robin.
-    /// The index is taken modulo the current length: a listener may have left the list.
-    fn take_turn(&mut self) -> &str {
+    fn new(addrs: Vec<String>) -> Self {
+        let len = addrs.len();
+        Self {
+            addrs,
+            next: 0,
+            related: false,
+            topic_key: None,
+            route_gen: 0,
+            listed_gen: 0,
+            cached_ix: vec![None; len],
+            cached_listed: vec![None; len],
+        }
+    }
+
+    /// Index of the address for this `send_to`; the next call takes the following one,
+    /// round robin. Taken modulo the current length: a listener may have left the list.
+    fn take_turn(&mut self) -> usize {
         let index = self.next % self.addrs.len();
         self.next = (index + 1) % self.addrs.len();
-        &self.addrs[index]
+        index
+    }
+
+    /// Compact `addrs`, `cached_ix`, and `cached_listed` in place, preserving order.
+    /// Returns `true` when at least one address was removed.
+    fn retain_addrs(&mut self, mut keep: impl FnMut(&str) -> bool) -> bool {
+        let before = self.addrs.len();
+        let mut write = 0;
+        for read in 0..before {
+            if keep(&self.addrs[read]) {
+                if write != read {
+                    self.addrs.swap(write, read);
+                    self.cached_ix.swap(write, read);
+                    self.cached_listed.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        if write != before {
+            self.addrs.truncate(write);
+            self.cached_ix.truncate(write);
+            self.cached_listed.truncate(write);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn sync_cache_gens(&mut self, route_gen: u64, listed_gen: u64) {
+        if self.route_gen != route_gen {
+            self.cached_ix.fill(None);
+            self.cached_listed.fill(None);
+            self.route_gen = route_gen;
+            self.listed_gen = listed_gen;
+        } else if self.listed_gen != listed_gen {
+            self.cached_listed.fill(None);
+            self.listed_gen = listed_gen;
+        }
+    }
+
+    fn cached_route_at(
+        &mut self,
+        idx: usize,
+        route_gen: u64,
+        listed_gen: u64,
+    ) -> Option<crate::sender::PreparedRoute> {
+        self.sync_cache_gens(route_gen, listed_gen);
+        let topic_key = self.topic_key?;
+        let ix = (*self.cached_ix.get(idx)?)?;
+        let listed = (*self.cached_listed.get(idx)?)?;
+        Some(crate::sender::PreparedRoute::new(ix, topic_key, listed))
+    }
+
+    fn store_route_at(
+        &mut self,
+        idx: usize,
+        route: crate::sender::PreparedRoute,
+        route_gen: u64,
+        listed_gen: u64,
+    ) {
+        self.sync_cache_gens(route_gen, listed_gen);
+        if self.topic_key != Some(route.listener_topic_key()) {
+            self.cached_ix.fill(None);
+            self.cached_listed.fill(None);
+            self.topic_key = Some(route.listener_topic_key());
+        }
+        if let (Some(ix_slot), Some(listed_slot)) =
+            (self.cached_ix.get_mut(idx), self.cached_listed.get_mut(idx))
+        {
+            *ix_slot = Some(route.ix());
+            *listed_slot = Some(route.listed);
+        }
+    }
+
+    fn fill_cached_routes(
+        &mut self,
+        route_gen: u64,
+        listed_gen: u64,
+        out: &mut Vec<crate::sender::PreparedRoute>,
+    ) -> bool {
+        self.sync_cache_gens(route_gen, listed_gen);
+        out.clear();
+        let Some(topic_key) = self.topic_key else {
+            return false;
+        };
+        let len = self.addrs.len();
+        if self.cached_ix.len() != len || self.cached_listed.len() != len {
+            return false;
+        }
+        out.reserve(len);
+        for (&ix, &listed) in self.cached_ix.iter().zip(self.cached_listed.iter()) {
+            match (ix, listed) {
+                (Some(ix), Some(true)) => {
+                    out.push(crate::sender::PreparedRoute::new(ix, topic_key, true));
+                }
+                _ => {
+                    out.clear();
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn store_routes(
+        &mut self,
+        routes: &[crate::sender::PreparedRoute],
+        route_gen: u64,
+        listed_gen: u64,
+    ) {
+        if routes.len() != self.addrs.len() {
+            return;
+        }
+        self.sync_cache_gens(route_gen, listed_gen);
+        if let Some(first) = routes.first() {
+            self.topic_key = Some(first.listener_topic_key());
+        }
+        for ((ix_slot, listed_slot), route) in self
+            .cached_ix
+            .iter_mut()
+            .zip(self.cached_listed.iter_mut())
+            .zip(routes.iter())
+        {
+            *ix_slot = Some(route.ix());
+            *listed_slot = Some(route.listed);
+        }
     }
 }
 
@@ -121,6 +265,9 @@ struct ClientState {
     listener: Option<Listener>,
     sender: Option<Sender>,
     is_run: bool,
+    /// Latches `true` on the first `run()` and stays `true` after `stop()`.
+    /// `set_status_cb` is allowed only while both `is_run` and `has_run` are `false`.
+    has_run: bool,
     /// True while `stop()` or `run()`-rollback is joining background workers outside `state`.
     stopping: bool,
     /// ThreadIds of active background workers (`stream_thread`, `receive_thread`, the sender thread).
@@ -296,6 +443,7 @@ fn client_fields(
                 listener: None,
                 sender: None,
                 is_run: false,
+                has_run: false,
                 stopping: false,
                 worker_threads: Vec::new(),
                 address_topic: HashMap::new(),
@@ -526,10 +674,11 @@ impl ClientRepr {
         })
     }
 
-    /// Set or clear the status / background-error callback. Pass `None` to clear.
-    /// Not allowed inside a user callback (receive, status or log): `false`, nothing changes.
-    /// While the callback of this client runs on another thread: `false`, `Busy`, nothing
-    /// changes — the memory `udata` points to is freed only after `true` came back.
+    /// Set the status / background-error callback once before the first `run` (init-only).
+    ///
+    /// Passing `None`, calling again after a successful call, calling during or after the first
+    /// `run` (including after `stop`), or calling inside a user callback returns `false` with
+    /// `InvalidArg` and leaves the slot unchanged.
     pub fn set_status_cb(&self, cb: Option<StatusCbackIntern>, udata: UData) -> bool {
         if crate::status::in_user_callback() {
             return set_fail(
@@ -538,15 +687,33 @@ impl ClientRepr {
                 "set_status_cb is not allowed inside a user callback",
             );
         }
-        // `Busy` is the signal to retry: not logged, like `set_ffi_busy`.
-        if !self.status_emitter.set_callback(cb, udata) {
-            tls_set_last_error(
+        if cb.is_none() {
+            return set_fail(
                 self.client_id,
-                ErrorCode::Busy,
-                "set_status_cb: the status callback of this client is still running on another thread; retry after it returned",
+                ErrorCode::InvalidArg,
+                "set_status_cb: callback must not be null",
             );
-            return false;
         }
+        let installed = {
+            let state = self.lock_state();
+            if state.is_run || state.has_run {
+                drop(state);
+                return set_fail(
+                    self.client_id,
+                    ErrorCode::InvalidArg,
+                    "set_status_cb is allowed only before the first run",
+                );
+            }
+            self.status_emitter.set_callback(cb, udata)
+        };
+        if !installed {
+            return set_fail(
+                self.client_id,
+                ErrorCode::InvalidArg,
+                "set_status_cb: status callback is already set",
+            );
+        }
+        tls_set_last_error(self.client_id, ErrorCode::Ok, "");
         true
     }
 

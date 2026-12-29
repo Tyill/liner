@@ -351,7 +351,6 @@ class Client:
         self.recvCBack_ = None
         self._retiredRecvCBacks = []
         self.statusCBack_ = None
-        self._retiredStatusCBacks = []
         with _live_lock:
             _live_clients.add(self)
         _drain_deferred_handles()
@@ -510,15 +509,14 @@ class Client:
             return res
 
     def set_status_callback(self, status_cback)->bool:
-        """Register status/background-error callback: ``fn(kind: int, topic: str, peer: str, message: str)``.
+        """Register status/background-error callback once before the first ``run`` (init-only):
+        ``fn(kind: int, topic: str, peer: str, message: str)``.
 
-        Pass ``None`` to clear. Peer events are filtered to related topics (sent/subscribed/refreshed).
+        Peer events are filtered to related topics (sent/subscribed/refreshed).
         Kind constants: module-level ``PEER_CONNECTED`` .. ``SENDER_BUSY``.
-        Not allowed from inside a user callback (receive, status or log callback): returns
-        ``False`` and keeps the current callback.
-        One call, no wait: while another call on this client is in flight on another thread
-        the library refuses the change at once (``ERR_BUSY``) and the call returns ``False``,
-        like for ``ERR_INVALID_ARG``; the current callback is kept and the new one never called.
+        Passing ``None``, calling again after success, calling during or after the first ``run``
+        (including after ``stop``), or calling from inside a user callback returns ``False``
+        with ``ERR_INVALID_ARG`` and leaves the slot unchanged.
         A status raised while this callback is running on the same thread (for example a
         ``send_to`` from it that hits a full queue) goes to the error log, not to this callback.
         """
@@ -527,17 +525,10 @@ class Client:
             if not h:
                 return False
             if status_cback is None:
-                old_cb = self.statusCBack_
-                res = bool(lib_.lnr_set_status_cb(h, ctypes.c_void_p(0), ctypes.c_void_p(0)))
-                # A log callback raised by the library may have closed this client on this thread.
-                if res and getattr(self, "hClient_", None) is h:
-                    if old_cb is not None:
-                        self._retiredStatusCBacks.append(old_cb)
-                    self.statusCBack_ = None
-                return res
+                return bool(lib_.lnr_set_status_cb(h, ctypes.c_void_p(0), ctypes.c_void_p(0)))
 
             h_val = h.value
-            # See run(): cleared by close() and by a later set_status_callback().
+            # See run(): cleared by close().
             alive = [True]
 
             def c_scb(kind: ctypes.c_int, topic: ctypes.c_char_p, peer: ctypes.c_char_p,
@@ -553,17 +544,10 @@ class Client:
                 finally:
                     _cb_leave(h_val)
 
-            old_cb = self.statusCBack_
             new_cb = _STATUS_CB_TYPE(c_scb)
-            # Refused (``ERR_INVALID_ARG`` / ``ERR_BUSY``): ``new_cb`` is dropped here, unused.
             res = bool(lib_.lnr_set_status_cb(h, ctypes.cast(new_cb, ctypes.c_void_p), ctypes.c_void_p(0)))
             # A log callback raised by the library may have closed this client on this thread.
             if res and getattr(self, "hClient_", None) is h:
-                if old_cb is not None:
-                    self._retiredStatusCBacks.append(old_cb)
-                old_alive = getattr(self, "_statusAlive_", None)
-                if old_alive is not None:
-                    old_alive[0] = False
                 self._statusAlive_ = alive
                 self.statusCBack_ = new_cb
             return res
@@ -684,7 +668,6 @@ class Client:
         if res and not _cb_is_active(h_val):
             with self._cb_lock:
                 self._retiredRecvCBacks.clear()
-                self._retiredStatusCBacks.clear()
         return res
 
     def is_running(self)->bool:
@@ -780,26 +763,20 @@ class Client:
                 recv_cb = getattr(self, "recvCBack_", None)
                 status_cb = getattr(self, "statusCBack_", None)
                 retired_recv = list(getattr(self, "_retiredRecvCBacks", ()))
-                retired_status = list(getattr(self, "_retiredStatusCBacks", ()))
                 self.recvCBack_ = None
                 self.statusCBack_ = None
                 if hasattr(self, "_retiredRecvCBacks"):
                     self._retiredRecvCBacks.clear()
-                if hasattr(self, "_retiredStatusCBacks"):
-                    self._retiredStatusCBacks.clear()
         else:
             h = getattr(self, "hClient_", None)
             self.hClient_ = None
             recv_cb = getattr(self, "recvCBack_", None)
             status_cb = getattr(self, "statusCBack_", None)
             retired_recv = list(getattr(self, "_retiredRecvCBacks", ()))
-            retired_status = list(getattr(self, "_retiredStatusCBacks", ()))
             self.recvCBack_ = None
             self.statusCBack_ = None
             if hasattr(self, "_retiredRecvCBacks"):
                 self._retiredRecvCBacks.clear()
-            if hasattr(self, "_retiredStatusCBacks"):
-                self._retiredStatusCBacks.clear()
         # Until the deferred delete the library may keep calling the trampolines of a closed
         # client: from here on they must not reach the user's callbacks.
         for alive in (getattr(self, "_recvAlive_", None), getattr(self, "_statusAlive_", None)):
@@ -816,6 +793,6 @@ class Client:
             deleted = deletable and bool(lib_.lnr_delete_client(h))
             if not deleted:
                 with _live_lock:
-                    _deferred_handles.append((h, recv_cb, status_cb, retired_recv, retired_status))
+                    _deferred_handles.append((h, recv_cb, status_cb, retired_recv))
                 return
         _drain_deferred_handles()

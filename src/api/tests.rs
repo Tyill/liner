@@ -389,11 +389,12 @@ fn r6_null_receive_cb_and_empty_native_args_rejected() {
     }
 }
 
-/// While the status callback runs on another thread, `lnr_set_status_cb` answers `FALSE` and
-/// `LNR_ERR_BUSY` and leaves the callback in place: the caller keeps `udata` until `TRUE`.
+/// `lnr_set_status_cb` is init-only (set once with a non-null callback before the first `run`):
+/// `NULL` and repeat calls are refused with `LNR_ERR_INVALID_ARG` both while the callback runs
+/// and after it returns, and the first callback stays in place.
 #[cfg(feature = "sqlite")]
 #[test]
-fn ffi_set_status_cb_is_refused_while_the_status_cb_runs_on_another_thread() {
+fn ffi_set_status_cb_is_init_only() {
     use crate::error::ErrorCode;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
     use std::time::{Duration, Instant};
@@ -438,13 +439,12 @@ fn ffi_set_status_cb_is_refused_while_the_status_cb_runs_on_another_thread() {
         }
     }
 
-    /// Clears the callback, then deletes the client: on unwind too.
+    /// Deletes the client on unwind too (init-only status callback cannot be cleared).
     struct Delete(*mut Client);
     unsafe impl Send for Delete {}
     impl Drop for Delete {
         fn drop(&mut self) {
             unsafe {
-                lnr_set_status_cb(self.0, None, std::ptr::null_mut());
                 lnr_delete_client(self.0);
             }
         }
@@ -474,6 +474,11 @@ fn ffi_set_status_cb_is_refused_while_the_status_cb_runs_on_another_thread() {
             go: AtomicBool::new(false),
             calls: AtomicUsize::new(0),
         });
+        assert!(
+            !lnr_set_status_cb(c, None, std::ptr::null_mut()),
+            "null status callback must be refused before first set"
+        );
+        assert_eq!(lnr_last_error_code(c), ErrorCode::InvalidArg as i32);
         assert!(lnr_set_status_cb(
             c,
             Some(gated_cb),
@@ -503,19 +508,27 @@ fn ffi_set_status_cb_is_refused_while_the_status_cb_runs_on_another_thread() {
             !lnr_set_status_cb(c, None, std::ptr::null_mut()),
             "the clear must be refused while the status callback runs on another thread"
         );
-        assert_eq!(lnr_last_error_code(c), ErrorCode::Busy as i32);
+        assert_eq!(lnr_last_error_code(c), ErrorCode::InvalidArg as i32);
+        assert!(
+            !lnr_set_status_cb(c, Some(gated_cb), std::ptr::null_mut()),
+            "replace must be refused while the status callback runs on another thread"
+        );
+        assert_eq!(lnr_last_error_code(c), ErrorCode::InvalidArg as i32);
 
         drop(release);
         drop(worker);
 
-        // The refused clear left the callback in place.
+        // The refused calls left the callback in place.
         drop(raise(c_addr));
-        assert_eq!(gate.calls.load(SeqCst), 2, "the refused clear removed the callback");
+        assert_eq!(gate.calls.load(SeqCst), 2, "a refused call removed the callback");
 
-        // The callback returned: now the clear goes through.
-        assert!(lnr_set_status_cb(c, None, std::ptr::null_mut()));
+        // Init-only: still refused after the callback returned.
+        assert!(!lnr_set_status_cb(c, None, std::ptr::null_mut()));
+        assert_eq!(lnr_last_error_code(c), ErrorCode::InvalidArg as i32);
+        assert!(!lnr_set_status_cb(c, Some(gated_cb), std::ptr::null_mut()));
+        assert_eq!(lnr_last_error_code(c), ErrorCode::InvalidArg as i32);
         drop(raise(c_addr));
-        assert_eq!(gate.calls.load(SeqCst), 2, "the callback runs after it was cleared");
+        assert_eq!(gate.calls.load(SeqCst), 3, "the first callback stays installed");
         drop(delete);
     }
 
@@ -524,7 +537,7 @@ fn ffi_set_status_cb_is_refused_while_the_status_cb_runs_on_another_thread() {
 
 #[cfg(feature = "sqlite")]
 #[test]
-fn ffi_delete_client_and_set_status_cb_are_refused_while_a_call_is_in_flight() {
+fn ffi_delete_client_busy_and_set_status_cb_refused_after_run() {
     use crate::error::ErrorCode;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     use std::time::{Duration, Instant};
@@ -613,13 +626,17 @@ fn ffi_delete_client_and_set_status_cb_are_refused_while_a_call_is_in_flight() {
 
         assert!(
             !lnr_set_status_cb(c, Some(noop_status), std::ptr::null_mut()),
-            "set_status_cb must be refused while a call is in flight"
+            "set_status_cb must be refused after the first run"
         );
-        assert_eq!(lnr_last_error_code(c), ErrorCode::Busy as i32);
+        assert_eq!(lnr_last_error_code(c), ErrorCode::InvalidArg as i32);
 
         hold.release.store(true, SeqCst);
         assert!(list_thread.join().unwrap(), "the enumeration call itself completes");
-        assert!(lnr_set_status_cb(c, Some(noop_status), std::ptr::null_mut()));
+        assert!(
+            !lnr_set_status_cb(c, Some(noop_status), std::ptr::null_mut()),
+            "set_status_cb stays refused after the call returns (already run)"
+        );
+        assert_eq!(lnr_last_error_code(c), ErrorCode::InvalidArg as i32);
         assert!(lnr_delete_client(c), "delete succeeds once the call has returned");
     }
 }
@@ -1182,6 +1199,7 @@ fn ffi_delete_client_and_set_status_cb_are_refused_inside_callbacks() {
         while Instant::now() < deadline && probe.calls.load(SeqCst) == 0 {
             std::thread::sleep(Duration::from_millis(10));
         }
+        probe.wait_done();
         probe.assert_refused();
     }
 

@@ -52,7 +52,7 @@ Error <file>:<line>: <message>
 | 8 | `LNR_ERR_INVALID_ARG` | Некорректный advertise-адрес; пустой send payload; или send с payload, у которого несжатое кадрированное тело превысило бы `max_message_size` |
 | 9 | `LNR_ERR_CLEAR_WHILE_RUNNING` | `clear_stored_messages` / `clear_addresses_of_topic` во время running. |
 | 10 | `LNR_ERR_STARTUP` | Сбой старта listener после TCP bind и регистрации в каталоге (mio poll/register/waker или `get_topic_key`). |
-| 11 | `LNR_ERR_BUSY` | In-memory очередь sender на пира заполнена (`max_send_queue`). Также `lnr_stop`, `lnr_delete_client` и `lnr_set_status_cb`, вызванные, пока на том же хэндле идёт другой вызов, и `lnr_set_status_cb`, вызванный, пока его колбэк выполняется на другом потоке: повторите после возврата того вызова. |
+| 11 | `LNR_ERR_BUSY` | In-memory очередь sender на пира заполнена (`max_send_queue`). Также `lnr_stop` и `lnr_delete_client`, вызванные, пока на том же хэндле идёт другой вызов: повторите после возврата того вызова. |
 | 12 | `LNR_ERR_INTERNAL` | Внутренняя ошибка (например, паника Rust, перехваченная на границе C FFI). |
 
 **Доступ**
@@ -83,7 +83,7 @@ Error <file>:<line>: <message>
 | `lnr_pending_by_peer` | `TRUE` + ноль или более вызовов `lnr_pending_cb`; `FALSE` + `LNR_ERR_STORE` при ошибке БД. |
 | `lnr_set_max_message_size` / `lnr_set_compress_threshold` | Процессно-глобально. `FALSE` при `bytes == 0`. Лучше задавать до `run`. |
 | `lnr_set_max_send_queue` | Процессно-глобальный лимит in-memory очереди на пира; **`0` = без лимита** (по умолчанию). |
-| `lnr_set_status_cb` | `TRUE` при валидном handle: регистрирует или снимает (`cb == NULL`) status callback. `FALSE` при null/неизвестном handle, внутри пользовательского колбэка (`LNR_ERR_INVALID_ARG`) или при отказе `LNR_ERR_BUSY` (ниже): тогда ничего не меняется. |
+| `lnr_set_status_cb` | `TRUE` при первом не-null вызове до первого `run` на валидном handle вне пользовательского колбэка (init-only; заменить или снять нельзя). `FALSE` (`LNR_ERR_INVALID_ARG`) при null/неизвестном handle, `cb == NULL`, повторном вызове, во время/после первого `run` (даже после `stop`) или внутри пользовательского колбэка: ничего не меняется. |
 | `lnr_send_to`, `lnr_send_all`, subscribe, refresh, clear, … | `FALSE` при логических или I/O ошибках (включая **`LNR_ERR_BUSY`**); смотрите **`lnr_last_error_code`** / `lnr_last_error_message` и stderr/log hook. |
 
 ### Синхронный возврат vs status callback
@@ -96,7 +96,7 @@ Error <file>:<line>: <message>
 | Peer connect / disconnect / subscribe / unsubscribe (только связанные топики) | Status callback `LNR_PEER_*` |
 | Сбой TCP connect / закрытие потока / flush / паника рабочего потока (**sender**) | Status callback `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR` (в том числе сообщение из очереди, топика которого нет в hello-ack пира: `message #N dropped: its topic is not in the peer's hello-ack`), плюс stderr / log hook |
 | Синхронная постановка в очередь отклонена из-за переполнения очереди пира | Синхронный **`LNR_ERR_BUSY`** и статус **`LNR_SENDER_BUSY`** (если установлен status callback) |
-| `lnr_stop` / `lnr_delete_client` / `lnr_set_status_cb` вызваны из пользовательского колбэка; те же три — пока на том же хэндле идёт другой вызов; `lnr_set_status_cb` — пока его колбэк выполняется на другом потоке | Синхронный **`LNR_ERR_INVALID_ARG`** (из колбэка) или **`LNR_ERR_BUSY`** (вызов в полёте), без статуса; ничего не меняется. `lnr_set_log_cb` из колбэка, с `NULL` или после первой установки возвращает **`FALSE`** и пишет строку отказа в журнал (у него нет хэндла для кода). Отказ с `LNR_ERR_BUSY` у этих трёх в журнал не пишется — это сигнал вызывающему повторить |
+| `lnr_stop` / `lnr_delete_client` / `lnr_set_status_cb` вызваны из пользовательского колбэка; `lnr_stop` / `lnr_delete_client` — пока на том же хэндле идёт другой вызов; `lnr_set_status_cb` — с `NULL`, повторно или во время/после первого `run` | Синхронный **`LNR_ERR_INVALID_ARG`** (из колбэка либо недопустимый/поздний/повторный `lnr_set_status_cb`) или **`LNR_ERR_BUSY`** (вызов в полёте у `lnr_stop`/`lnr_delete_client`), без статуса; ничего не меняется. `lnr_set_log_cb` из колбэка, с `NULL` или после первой установки возвращает **`FALSE`** и пишет строку отказа в журнал (у него нет хэндла для кода). Отказ с `LNR_ERR_BUSY` у `lnr_stop` и `lnr_delete_client` в журнал не пишется — это сигнал вызывающему повторить |
 | Фоновые ошибки хранилища на reconnect/persist (**sender**) | Status callback `LNR_SENDER_STORE_ERROR`, плюс stderr / log hook |
 | Фоновые ошибки хранилища на ack/lookup, сбой `poll.poll`, отброшенный кадр (превышен лимит / ошибка декодирования) или паника рабочего потока (**listener**) | Status callback `LNR_LISTENER_STORE_ERROR`, плюс stderr / log hook |
 
@@ -114,7 +114,7 @@ Status callback **не** заменяет sync-коды возврата. Вид
 | `run` | `true`, если цикл событий стартовал, или уже running (`ErrorCode::Ok`) | `false` + `Bind` / `Store` / **`Startup`** / … |
 | `stop` | `true` (идемпотентно) | N/A для живого клиента |
 | `set_advertise_addr` | `true` вне running | `false` + `AlreadyRunning` / `InvalidArg` |
-| `set_status_cb` | `true` для живого клиента вне пользовательского колбэка, когда его колбэк вернулся (регистрация или сброс). `false`, ничего не меняется: внутри пользовательского колбэка (`InvalidArg`) или пока колбэк выполняется на другом потоке (`Busy`) — повторите после его возврата | N/A (невалидный handle только через C `lnr_set_status_cb`) |
+| `set_status_cb` | `true` при первом `Some(cb)` до первого `run` вне пользовательского колбэка (init-only; заменить или снять нельзя). `false` (`InvalidArg`), ничего не меняется: `None`, повторный вызов, во время/после первого `run` (даже после `stop`) или внутри пользовательского колбэка | N/A (невалидный handle только через C `lnr_set_status_cb`) |
 | `list_addresses` | `Some(rows)`, в том числе пустой | `None` + `Store` |
 | `pending_count` | `Some(n)` (`0`, если пусто) | `None` + `Store` |
 | `pending_by_peer` | `Some(rows)`, в том числе пустой | `None` + `Store` |

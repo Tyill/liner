@@ -231,15 +231,10 @@ enum {
 /// to the error log.
 typedef void(*lnr_status_cb)(int kind, const char* topic, const char* peer, const char* message, lnr_uData);
 
-/// Set or clear the status / background-error callback (additive; does not change `lnr_run`).
-/// Pass `cb == NULL` to clear. Safe before or after `lnr_run`.
-/// Not allowed inside a user callback: returns FALSE, sets `LNR_ERR_INVALID_ARG` and keeps the
-/// current callback.
-/// While another call on the same handle is in flight, returns FALSE, sets `LNR_ERR_BUSY` and
-/// keeps the current callback: retry after that call returns.
-/// While the status callback is still running on another thread, returns FALSE, sets
-/// `LNR_ERR_BUSY` and keeps the current callback: retry once it returned — only then may the
-/// memory the previous `udata` points to be freed.
+/// Set the status / background-error callback once before the first `lnr_run` (init-only).
+/// `cb == NULL`, repeat calls, calls during or after the first `lnr_run` (including after
+/// `lnr_stop`), and calls inside a user callback return FALSE, set `LNR_ERR_INVALID_ARG`, and
+/// leave the slot unchanged.
 /// @return true - ok
 LINER_API BOOL lnr_set_status_cb(lnr_hClient client, lnr_status_cb cb, lnr_uData);
 

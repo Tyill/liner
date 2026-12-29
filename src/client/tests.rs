@@ -2148,7 +2148,7 @@ fn status_cb_route_lost_on_unreachable_peer() {
         let mut state = sender.lock_state();
         state
             .address_topic
-            .insert(listener_topic.clone(), TopicRoute{ addrs: vec![peer_addr.clone()], next: 0, related: false });
+            .insert(listener_topic.clone(), TopicRoute::new(vec![peer_addr.clone()]));
         mark_related_topic(&mut state.related_topics, &listener_topic);
     }
 
@@ -2267,7 +2267,7 @@ fn shared_sqlite_pending_count_after_offline_enqueue() {
     sender
         .lock_state()
         .address_topic
-        .insert(listener_topic.clone(), TopicRoute{ addrs: vec![peer_addr], next: 0, related: false });
+        .insert(listener_topic.clone(), TopicRoute::new(vec![peer_addr]));
     assert!(sender.send_to(&listener_topic, b"offline-1", true));
     assert!(sender.send_to(&listener_topic, b"offline-2", true));
     // Flush in-memory at-least-once queues into the store (Sender Drop → save_mess_to_db).
@@ -3676,7 +3676,6 @@ fn status_callback_can_call_client_getters_without_deadlock() {
 
     assert!(tx.stop());
     assert!(rx.stop());
-    tx.set_status_cb(None, UData::null());
     drop(tx);
     drop(rx);
     drop(ctx);
@@ -3835,7 +3834,6 @@ fn assert_busy_status_cb_getters_without_deadlock(via_send_all: bool) {
     );
 
     drop(_pause_write);
-    s.set_status_cb(None, UData::null());
     drop(s);
     drop(a);
     drop(ctx);
@@ -4228,7 +4226,6 @@ fn store_error_of_connect_reaches_callbacks_without_the_store_lock() {
     );
 
     crate::log::clear_log_cb();
-    assert!(send.set_status_cb(None, UData::null()));
     assert!(send.stop());
     assert!(recv.stop());
     drop(send);
@@ -4344,7 +4341,6 @@ fn store_error_of_a_new_route_reaches_status_cb_after_the_state_lock() {
         "status_cb ran under the state lock of the client"
     );
 
-    assert!(send.set_status_cb(None, UData::null()));
     assert!(send.stop());
     assert!(recv.stop());
     drop(send);
@@ -5157,22 +5153,72 @@ fn subscribe_before_run_publishes_bound_and_advertised_addrs_and_survives_restar
 
 #[test]
 fn topic_route_takes_turns_over_its_addresses() {
-    let mut route = TopicRoute {
-        addrs: vec!["a".to_string(), "b".to_string(), "c".to_string()],
-        next: 0,
-        related: false,
-    };
-    let turns: Vec<String> = (0..4).map(|_| route.take_turn().to_owned()).collect();
+    let mut route = TopicRoute::new(
+        vec!["a".to_string(), "b".to_string(), "c".to_string()],
+    );
+    let turns: Vec<String> = (0..4)
+        .map(|_| {
+            let i = route.take_turn();
+            route.addrs[i].clone()
+        })
+        .collect();
     assert_eq!(turns, ["a", "b", "c", "a"]);
 
     // A listener left the list: the index of the next turn wraps over the shorter list.
-    route.addrs.retain(|addr| addr != "b");
-    assert_eq!(route.take_turn(), "c");
-    assert_eq!(route.take_turn(), "a");
+    route.retain_addrs(|addr| addr != "b");
+    let i = route.take_turn();
+    assert_eq!(route.addrs[i], "c");
+    let i = route.take_turn();
+    assert_eq!(route.addrs[i], "a");
 
     route.addrs.truncate(1);
-    assert_eq!(route.take_turn(), "a");
-    assert_eq!(route.take_turn(), "a");
+    let i = route.take_turn();
+    assert_eq!(route.addrs[i], "a");
+    let i = route.take_turn();
+    assert_eq!(route.addrs[i], "a");
+}
+
+#[test]
+fn topic_route_cache_follows_gens_and_retain_addrs() {
+    let mut route = TopicRoute::new(vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+    let r0 = crate::sender::PreparedRoute::new(10, 7, true);
+    let r1 = crate::sender::PreparedRoute::new(20, 7, false);
+    let r2 = crate::sender::PreparedRoute::new(30, 7, true);
+
+    assert!(route.cached_route_at(0, 1, 2).is_none());
+    route.store_route_at(0, r0, 1, 2);
+    route.store_route_at(1, r1, 1, 2);
+    route.store_route_at(2, r2, 1, 2);
+
+    // Same generations: cache hit for every slot.
+    let hit1 = route.cached_route_at(1, 1, 2).expect("cache hit");
+    assert_eq!((hit1.ix(), hit1.listener_topic_key(), hit1.listed), (20, 7, false));
+
+    // retain_addrs drops index 0: b->0, c->1, keeping cached slot metadata aligned.
+    assert!(route.retain_addrs(|addr| addr != "a"));
+    assert_eq!(route.addrs, ["b", "c"]);
+    let hit_b = route.cached_route_at(0, 1, 2).expect("b aligned");
+    let hit_c = route.cached_route_at(1, 1, 2).expect("c aligned");
+    assert_eq!((hit_b.ix(), hit_b.listed), (20, false));
+    assert_eq!((hit_c.ix(), hit_c.listed), (30, true));
+
+    // listed_gen bump invalidates cached listed flags (and forces re-prepare), preserving topic_key.
+    assert!(route.cached_route_at(0, 1, 3).is_none());
+    assert_eq!(route.topic_key, Some(7));
+    assert_eq!(route.cached_ix, vec![Some(20), Some(30)]);
+    assert_eq!(route.cached_listed, vec![None, None]);
+
+    // route_gen bump invalidates both cached_ix and cached_listed.
+    assert!(route.cached_route_at(1, 2, 3).is_none());
+    assert_eq!(route.cached_ix, vec![None, None]);
+    assert_eq!(route.cached_listed, vec![None, None]);
+
+    // Storing a different topic_key wipes previously cached entries.
+    route.store_route_at(0, crate::sender::PreparedRoute::new(20, 7, true), 2, 3);
+    route.store_route_at(1, crate::sender::PreparedRoute::new(30, 9, false), 2, 3);
+    assert_eq!(route.topic_key, Some(9));
+    assert!(route.cached_route_at(0, 2, 3).is_none());
+    assert_eq!(route.cached_route_at(1, 2, 3).unwrap().ix(), 30);
 }
 
 #[cfg(feature = "sqlite")]
@@ -5594,5 +5640,43 @@ fn status_cb_of_another_client_nested_in_this_one_does_not_end_it() {
     drop(client_b);
     drop(client_a);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn set_status_cb_refused_after_run_and_stop_without_prior_install() {
+    extern "C" fn noop_recv(
+        _: *const i8,
+        _: *const i8,
+        _: *const u8,
+        _: usize,
+        _: *mut libc::c_void,
+    ) {
+    }
+    extern "C" fn noop_status(
+        _: i32,
+        _: *const i8,
+        _: *const i8,
+        _: *const i8,
+        _: *mut libc::c_void,
+    ) {
+    }
+
+    let _run_lock = client_run_test_lock();
+    let pid = std::process::id();
+    let client = Client::new_sqlite(
+        &format!("st_has_run_{pid}"),
+        &format!("st_has_run_{pid}"),
+        "127.0.0.1:0",
+        ":memory:",
+    )
+    .expect("client");
+    assert!(client.run(noop_recv, UData::null()));
+    assert!(client.stop());
+    assert!(
+        !client.set_status_cb(Some(noop_status), UData::null()),
+        "set_status_cb must be refused after the first run even once stopped"
+    );
+    assert_eq!(client.last_error(), crate::error::ErrorCode::InvalidArg);
 }
 

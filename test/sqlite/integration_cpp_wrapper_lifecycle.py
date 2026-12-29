@@ -1,12 +1,12 @@
 #!/usr/bin/python3
 # -*- coding: utf-8 -*-
 """Regression tests for ``cpp/liner_broker.h`` (test/cpp/wrapper_lifecycle.cpp, compiled here):
-1. setStatusCallback refused inside a receive callback keeps the current callback.
-2. stop() and setStatusCallback answered LNR_ERR_BUSY (another call on the handle is in
-   flight) return false at once, without waiting.
+1. setStatusCallback is init-only before the first run() and refused inside a receive callback.
+2. stop() answered LNR_ERR_BUSY and setStatusCallback answered LNR_ERR_INVALID_ARG return false at
+   once, without waiting.
 3. The broker deleted inside its receive callback ends the process (child process).
-4. The status callback is replaced or cleared while statuses arrive; an empty receive callback
-   is refused.
+4. Attempting to replace or clear the status callback while statuses arrive is refused (init-only);
+   an empty receive callback is refused.
 5. One thread of the client died during its start: the second run() keeps the first callback.
 6. run() from several threads at once on a stopped client frees no callback in use.
 7. The receive callback gets the topics and the whole message as string views; a callable of

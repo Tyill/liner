@@ -655,6 +655,8 @@ pub struct Sender{
     /// answered ([`Sender::listed_cached`]). Good while `listed_gen` is the tables' generation.
     listed: Vec<Vec<(i32, bool)>>,
     listed_gen: u64,
+    /// Bumped whenever `addrs_for` changes so cached `TopicRoute` slots are invalidated.
+    route_gen: u64,
     /// Messages of the `send_all` in progress before they go on the queue, and its results
     /// by address ([`Sender::send_prepared_each`]): no allocation per call.
     unqueued: Vec<(usize, usize, u64, Message)>,
@@ -671,6 +673,20 @@ pub struct PreparedRoute{
     ix: usize,
     listener_topic_key: i32,
     pub listed: bool,
+}
+
+impl PreparedRoute {
+    pub(crate) fn new(ix: usize, listener_topic_key: i32, listed: bool) -> Self {
+        Self { ix, listener_topic_key, listed }
+    }
+
+    pub(crate) fn ix(self) -> usize {
+        self.ix
+    }
+
+    pub(crate) fn listener_topic_key(self) -> i32 {
+        self.listener_topic_key
+    }
 }
 
 /// Outcome of [`Sender::ensure_send_route`] for one (address, topic) route.
@@ -764,6 +780,7 @@ impl Sender {
             topic_keys: HashMap::new(),
             listed: Vec::new(),
             listed_gen: 0,
+            route_gen: 0,
             unqueued: Vec::new(),
             unqueued_results: Vec::new(),
             ctx: thread,

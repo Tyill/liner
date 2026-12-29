@@ -66,16 +66,16 @@ impl UData {
     }
 }
 
-/// Set or clear the status / background-error callback.
+/// Set the status / background-error callback once before the first `lnr_run` (init-only).
 ///
 /// Peer events (`LNR_PEER_*`) are delivered only for topics this client has previously
 /// sent to, subscribed to, or refreshed via `lnr_refresh_address_topic`.
 /// Local `LNR_SENDER_ROUTE_LOST` / `LNR_SENDER_SEND_ERROR` / `LNR_SENDER_STORE_ERROR` and
 /// `LNR_LISTENER_STORE_ERROR` are not filtered that way.
 ///
-/// Pass `cb == NULL` to clear. Safe before or after `lnr_run`. While the status callback of
-/// this client is still running on another thread: `FALSE`, `LNR_ERR_BUSY`, nothing changes —
-/// retry once it returned: only then may the memory `udata` points to be freed.
+/// `cb == NULL`, repeat calls, calls during or after the first `lnr_run` (including after
+/// `lnr_stop`), and calls inside a user callback return `FALSE` with `LNR_ERR_INVALID_ARG`
+/// and leave the slot unchanged.
 ///
 /// # Safety
 #[no_mangle]
@@ -92,14 +92,6 @@ pub unsafe extern "C" fn lnr_set_status_cb(
             client.set_ffi_invalid_arg("lnr_set_status_cb is not allowed inside a user callback");
             return false;
         }
-        // `client` is this call's own guard: more than one means another call is in flight.
-        if client.in_flight_calls() > 1 {
-            client.set_ffi_busy(
-                "lnr_set_status_cb: another call on this client is still in flight; retry after it returns",
-            );
-            return false;
-        }
-        // `false` is the answer of the client: its callback may run on another thread.
         client.set_status_cb(cb, UData(udata))
     })
 }

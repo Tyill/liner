@@ -767,9 +767,9 @@ fn connect_ok(addr: Address, mut stream: TcpStream, ack: HelloAck, io: &mut Io, 
                 slot_prepend(slot, mess_from_db);
                 slot_count_set_queued(&addr.unacked_count, slot.len());
             } else {
-                for m in prev_unacked {
-                    m.free(&mempool);
-                }
+                drop(mess_lock);
+                Message::free_all(&mut mess_from_db, &mempool);
+                Message::free_all(&mut prev_unacked, &mempool);
                 print_error!(&format!("connect: messages index out of bounds {}", ix));
             }
         },

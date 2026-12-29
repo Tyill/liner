@@ -1035,8 +1035,8 @@ mod tests {
         let free_before = mempool.lock().unwrap().debug_free_len();
         let count_before = mempool.lock().unwrap().debug_free_count();
 
-        let m1 = Message::new(mempool.clone(), connection_key, 10, 1, b"hello", true).unwrap();
-        let m2 = Message::new(mempool.clone(), connection_key, 10, 2, b"world", true).unwrap();
+        let m1 = Message::new(&mempool, connection_key, 10, 1, b"hello", true).unwrap();
+        let m2 = Message::new(&mempool, connection_key, 10, 2, b"world", true).unwrap();
 
         c.save_messages_from_sender(&mempool, connection_key, vec![m1, m2])
             .expect("save_messages_from_sender");
@@ -1052,12 +1052,13 @@ mod tests {
             assert_eq!(llen, 2);
         }
 
-        let loaded = c
+        let mut loaded = c
             .load_messages_for_sender(&mempool, connection_key)
             .expect("load_messages_for_sender");
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].number_mess, 1);
         assert_eq!(loaded[1].number_mess, 2);
+        Message::free_all(&mut loaded, &mempool);
 
         {
             let db = c.get_dbconn().expect("get_dbconn");
@@ -1080,8 +1081,8 @@ mod tests {
         let free_before = mempool.lock().unwrap().debug_free_len();
         let count_before = mempool.lock().unwrap().debug_free_count();
 
-        let m1 = Message::new(mempool.clone(), 1, 10, 1, b"hello", true).unwrap();
-        let m2 = Message::new(mempool.clone(), 1, 10, 2, b"world", true).unwrap();
+        let m1 = Message::new(&mempool, 1, 10, 1, b"hello", true).unwrap();
+        let m2 = Message::new(&mempool, 1, 10, 2, b"world", true).unwrap();
 
         let encoded = encode_and_free_messages(&mempool, vec![m1, m2]);
         assert_eq!(encoded.len(), 2);
@@ -1105,6 +1106,7 @@ mod tests {
         assert!(!shutdown);
         assert_eq!(decoded.number_mess, 1);
         assert_eq!(decoded.listener_topic_key, 10);
+        decoded.free(&recv_pool);
     }
 
     #[test]
@@ -1161,8 +1163,8 @@ mod tests {
         let pool = Arc::new(Mutex::new(Mempool::new()));
         let ck1 = s1.get_connection_key_for_sender("peer_a").unwrap();
         let ck2 = s2.get_connection_key_for_sender("peer_a").unwrap();
-        let m1 = Message::new(pool.clone(), ck1, 1, 1, b"one", true).unwrap();
-        let m2 = Message::new(pool.clone(), ck2, 1, 1, b"two", true).unwrap();
+        let m1 = Message::new(&pool, ck1, 1, 1, b"one", true).unwrap();
+        let m2 = Message::new(&pool, ck2, 1, 1, b"two", true).unwrap();
         s1.save_messages_from_sender(&pool, ck1, vec![m1]).unwrap();
         s2.save_messages_from_sender(&pool, ck2, vec![m2]).unwrap();
 
@@ -1259,8 +1261,8 @@ mod tests {
         }
 
         let pool = Arc::new(Mutex::new(Mempool::new()));
-        let msg1 = Message::new(pool.clone(), ck, 10, 1, b"valid-1", true).unwrap();
-        let msg2 = Message::new(pool.clone(), ck, 10, 2, b"valid-2", true).unwrap();
+        let msg1 = Message::new(&pool, ck, 10, 1, b"valid-1", true).unwrap();
+        let msg2 = Message::new(&pool, ck, 10, 2, b"valid-2", true).unwrap();
         store
             .save_messages_from_sender(&pool, ck, vec![msg1, msg2])
             .unwrap();
