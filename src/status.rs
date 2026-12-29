@@ -2,6 +2,7 @@
 
 use crate::UData;
 use std::ffi::{CStr, CString};
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -183,8 +184,12 @@ impl StatusEmitter {
         if !self.is_enabled() {
             return;
         }
-        let message = render_status_msg(msg, args);
-        self.emit_locked(kind, topic, peer, &message);
+        if args.is_empty() {
+            self.emit_locked(kind, topic, peer, status_msg_template(msg));
+        } else {
+            let message = render_status_msg(msg, args);
+            self.emit_locked(kind, topic, peer, &message);
+        }
     }
 
     fn emit_locked(&self, kind: i32, topic: &str, peer: &str, message: &str) {
@@ -220,28 +225,17 @@ impl StatusEmitter {
             return;
         };
         let (cb, udata) = (entry.cb, entry.udata.0);
-        // Empty strings: borrow static NUL, avoid three heap CString allocs on sparse fields.
-        let topic_owned;
-        let peer_owned;
-        let message_owned;
-        let topic_p = if topic.is_empty() {
-            empty_cstr().as_ptr()
-        } else {
-            topic_owned = CString::new(topic).unwrap_or_default();
-            topic_owned.as_ptr()
-        };
-        let peer_p = if peer.is_empty() {
-            empty_cstr().as_ptr()
-        } else {
-            peer_owned = CString::new(peer).unwrap_or_default();
-            peer_owned.as_ptr()
-        };
-        let message_p = if message.is_empty() {
-            empty_cstr().as_ptr()
-        } else {
-            message_owned = CString::new(message).unwrap_or_default();
-            message_owned.as_ptr()
-        };
+        // Short fields (including typical topics, `host:port`, and `"send queue full"`) go into
+        // uninitialized stack buffers with no heap allocation; longer fields fall back to CString.
+        let mut topic_buf = MaybeUninit::<[u8; STATUS_CSTR_STACK_CAP]>::uninit();
+        let mut peer_buf = MaybeUninit::<[u8; STATUS_CSTR_STACK_CAP]>::uninit();
+        let mut message_buf = MaybeUninit::<[u8; STATUS_CSTR_STACK_CAP]>::uninit();
+        let mut topic_heap = None;
+        let mut peer_heap = None;
+        let mut message_heap = None;
+        let topic_p = cstr_ptr(topic, &mut topic_buf, &mut topic_heap);
+        let peer_p = cstr_ptr(peer, &mut peer_buf, &mut peer_heap);
+        let message_p = cstr_ptr(message, &mut message_buf, &mut message_heap);
         let _in_user_cb = enter_user_callback();
         let _in_status_cb = StatusCbGuard::enter();
         if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -383,12 +377,13 @@ impl StatusEmitter {
         DEFER_SLOT.with(|slot| {
             let (slot_key, depth) = slot.get();
             slot_key == key && depth != 0
-        }) || DEFER_DEPTH.with(|depth| {
-            depth
-                .borrow()
-                .iter()
-                .any(|(k, n)| *k == key && *n != 0)
-        })
+        }) || (DEFER_LEN.with(|len| len.get() != 0)
+            && DEFER_DEPTH.with(|depth| {
+                depth
+                    .borrow()
+                    .iter()
+                    .any(|(k, n)| *k == key && *n != 0)
+            }))
     }
 
     /// Whether a status may be waiting in the queue. Only errs towards `true`: the end of a
@@ -528,6 +523,37 @@ pub fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     } else {
         "unknown panic".to_string()
     }
+}
+
+/// Stack buffer size for one NUL-terminated status field (`topic`, `peer`, or `message`).
+/// Covers typical topics, `host:port` / IPv6 peers, and `"send queue full"` without heap alloc.
+const STATUS_CSTR_STACK_CAP: usize = 128;
+
+/// Converts `s` to a NUL-terminated `*const i8` valid while `buf` and `heap` live.
+/// Empty strings and strings containing an interior NUL return `empty_cstr()` (matching
+/// `CString::new(s).unwrap_or_default()`). Strings shorter than `STATUS_CSTR_STACK_CAP` are
+/// copied into `buf` without heap allocation; longer strings fall back to `heap`.
+fn cstr_ptr(
+    s: &str,
+    buf: &mut MaybeUninit<[u8; STATUS_CSTR_STACK_CAP]>,
+    heap: &mut Option<CString>,
+) -> *const i8 {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return empty_cstr().as_ptr();
+    }
+    if bytes.len() < STATUS_CSTR_STACK_CAP {
+        let dst = buf.as_mut_ptr().cast::<u8>();
+        // SAFETY: `bytes.len() < STATUS_CSTR_STACK_CAP`, so `bytes.len() + 1` bytes fit in
+        // `buf`, and `bytes` cannot overlap the caller's local stack buffer `buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            dst.add(bytes.len()).write(0);
+        }
+        return dst.cast();
+    }
+    let owned = heap.insert(CString::new(s).unwrap_or_default());
+    owned.as_ptr().cast()
 }
 
 fn empty_cstr() -> &'static CStr {
@@ -1189,5 +1215,122 @@ mod tests {
 
         let other: Box<dyn std::any::Any + Send> = Box::new(42_i32);
         assert_eq!(panic_payload_message(other.as_ref()), "unknown panic");
+    }
+
+    #[test]
+    fn cstr_ptr_handles_empty_stack_boundary_heap_and_nul() {
+        let mut buf = MaybeUninit::<[u8; STATUS_CSTR_STACK_CAP]>::uninit();
+        let mut heap = None;
+        let buf_start = buf.as_ptr() as usize;
+        let buf_end = buf_start + STATUS_CSTR_STACK_CAP;
+
+        let p = cstr_ptr("", &mut buf, &mut heap);
+        assert_eq!(p, empty_cstr().as_ptr());
+        assert!(heap.is_none());
+
+        let p = cstr_ptr("заказы.1", &mut buf, &mut heap);
+        assert!((buf_start..buf_end).contains(&(p as usize)));
+        assert_eq!(unsafe { CStr::from_ptr(p) }.to_str().unwrap(), "заказы.1");
+        assert!(heap.is_none());
+
+        let s127 = "a".repeat(STATUS_CSTR_STACK_CAP - 1);
+        let p = cstr_ptr(&s127, &mut buf, &mut heap);
+        assert!((buf_start..buf_end).contains(&(p as usize)));
+        assert_eq!(unsafe { CStr::from_ptr(p) }.to_str().unwrap(), s127);
+        assert!(heap.is_none());
+
+        let s128 = "b".repeat(STATUS_CSTR_STACK_CAP);
+        let p = cstr_ptr(&s128, &mut buf, &mut heap);
+        assert!(!(buf_start..buf_end).contains(&(p as usize)));
+        assert_eq!(unsafe { CStr::from_ptr(p) }.to_str().unwrap(), s128);
+        assert!(heap.is_some());
+
+        let mut heap = None;
+        let p = cstr_ptr("a\0b", &mut buf, &mut heap);
+        assert_eq!(p, empty_cstr().as_ptr());
+        assert!(heap.is_none());
+
+        let long_nul = format!("{}\0tail", "c".repeat(STATUS_CSTR_STACK_CAP));
+        let p = cstr_ptr(&long_nul, &mut buf, &mut heap);
+        assert_eq!(p, empty_cstr().as_ptr());
+        assert!(heap.is_none());
+    }
+
+    #[test]
+    fn emit_msg_send_queue_full_delivers_expected_fields() {
+        type Captured = std::sync::Mutex<Vec<(i32, String, String, String)>>;
+        extern "C" fn capture_cb(
+            kind: i32,
+            topic: *const i8,
+            peer: *const i8,
+            message: *const i8,
+            udata: *mut libc::c_void,
+        ) {
+            let captured = unsafe { &*(udata as *const Captured) };
+            let to_str = |p: *const i8| {
+                unsafe { CStr::from_ptr(p) }
+                    .to_str()
+                    .expect("utf-8 status field")
+                    .to_owned()
+            };
+            captured
+                .lock()
+                .unwrap()
+                .push((kind, to_str(topic), to_str(peer), to_str(message)));
+        }
+
+        let captured: Captured = std::sync::Mutex::new(Vec::new());
+        let emitter = StatusEmitter::new();
+        emitter.set_callback(
+            Some(capture_cb),
+            UData((&captured as *const Captured) as *mut libc::c_void),
+        );
+
+        let long_topic = "t".repeat(STATUS_CSTR_STACK_CAP + 32);
+        emitter.emit_msg(
+            LNR_SENDER_BUSY,
+            "orders.created",
+            "127.0.0.1:19881",
+            StatusMsg::SendQueueFull,
+            &[],
+        );
+        emitter.emit_msg(
+            LNR_SENDER_BUSY,
+            &long_topic,
+            "127.0.0.1:19882",
+            StatusMsg::SendQueueFull,
+            &[],
+        );
+        emitter.emit_msg(
+            LNR_SENDER_BUSY,
+            "bad\0topic",
+            "",
+            StatusMsg::SendQueueFull,
+            &[],
+        );
+
+        assert_eq!(
+            *captured.lock().unwrap(),
+            vec![
+                (
+                    LNR_SENDER_BUSY,
+                    "orders.created".to_owned(),
+                    "127.0.0.1:19881".to_owned(),
+                    "send queue full".to_owned(),
+                ),
+                (
+                    LNR_SENDER_BUSY,
+                    long_topic,
+                    "127.0.0.1:19882".to_owned(),
+                    "send queue full".to_owned(),
+                ),
+                (
+                    LNR_SENDER_BUSY,
+                    String::new(),
+                    String::new(),
+                    "send queue full".to_owned(),
+                ),
+            ]
+        );
     }
 }
